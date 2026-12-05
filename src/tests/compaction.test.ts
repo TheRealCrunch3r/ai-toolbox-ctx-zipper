@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import type { ChatMessage, LLM } from "@lmstudio/sdk";
+import type { Chat, ChatMessage, LLM } from "@lmstudio/sdk";
+import { createMemoryCache } from "../cache";
 import {
   countLeadingSystemMessages,
   findSplitIndex,
@@ -233,7 +234,9 @@ describe("summarize chunk stability", () => {
   function makeEngine(sizes: Map<string, number>) {
     const prompts: Array<string> = [];
     const respondMock = vi.fn(async (chat: unknown) => {
-      const messages = (chat as { messages?: Array<{ getText(): string }> }).messages ?? [];
+      // Capture through the real SDK surface (Chat.getMessagesArray()): runPrompt hands respond() a
+      // Chat instance, which has no public `.messages` property — only getMessagesArray()/at().
+      const messages = (chat as Chat).getMessagesArray();
       prompts.push(messages.length > 0 ? messages[0].getText() : "");
       return { content: `partial ${prompts.length}` };
     });
@@ -309,5 +312,72 @@ describe("summarize chunk stability", () => {
     await summarize(engine, history, { signal, cache: cache.cache, chunkTokens: 25 });
     const callsAfterSecond = respondMock.mock.calls.length;
     expect(callsAfterSecond).toBe(callsAfterFirst); // cache hit → no extra model call
+  });
+});
+
+describe("prompt structure contract", () => {
+  // summarizePrompt/mergePrompt/briefing are internal on purpose; the contract is pinned here by
+  // capturing what actually reaches the model through a recording stand-in. Any structural change
+  // to the state-document prompt must either keep these assertions passing or be a deliberate,
+  // reviewed decision — silent drift would silently degrade every future summary.
+
+  function recordingEngine(size = 10) {
+    const prompts: Array<string> = [];
+    const engine = {
+      countTokens: vi.fn(async () => size),
+      getContextLength: vi.fn(async () => 1_000_000),
+      applyPromptTemplate: vi.fn(async (chat: unknown) => chat),
+      respond: vi.fn(async (chat: unknown) => {
+        // Same capture path as makeEngine above — the argument is always an SDK Chat instance.
+        const messages = (chat as Chat).getMessagesArray();
+        prompts.push(messages.length > 0 ? messages[0].getText() : "");
+        return { content: "## Objective\nkept." };
+      }),
+    };
+    return { engine: engine as unknown as LLM, prompts };
+  }
+
+  it("summarize prompts carry the fixed section skeleton and every load-bearing rule", async () => {
+    const history = [msg({ role: "user", text: "u1" }), msg({ role: "assistant", text: "a1" })];
+    const { engine, prompts } = recordingEngine();
+    await summarize(engine, history, { signal, cache: createMemoryCache(), chunkTokens: 25 });
+
+    expect(prompts).toHaveLength(1); // single chunk below budget → no merge call
+    const prompt = prompts[0] ?? "";
+    for (const section of [
+      "## Objective",
+      "## State of play",
+      "## Decisions and why",
+      "## Limits and constraints",
+      "## Paths and files",
+      "## Code and commands that matter",
+      "## Problems already solved",
+      "## Unresolved questions",
+    ]) {
+      expect(prompt).toContain(section);
+    }
+    expect(prompt).toContain("only the final version survives");
+    expect(prompt).toContain("Reproduce paths, names, numbers, versions and identifiers exactly as written.");
+    expect(prompt).toContain("No process narrative: exploratory steps, failed attempts and dead ends are dropped unless they explain a decision or constraint that survived.");
+    expect(prompt).toContain("--- CONVERSATION TO COMPACT ---");
+  });
+
+  it("merge prompts carry the same skeleton plus the chronological-override rule", async () => {
+    const history = [
+      msg({ role: "user", text: "u1" }),
+      msg({ role: "assistant", text: "a1" }),
+      msg({ role: "user", text: "u2" }),
+      msg({ role: "assistant", text: "a2" }),
+    ];
+    const { engine, prompts } = recordingEngine();
+    await summarize(engine, history, { signal, cache: createMemoryCache(), chunkTokens: 25 });
+
+    expect(prompts).toHaveLength(3); // two chunk summaries + one merge call (budget 25 vs 10/message)
+    const merged = prompts[2] ?? "";
+    expect(merged).toContain("## Objective");
+    expect(merged).toContain("## Unresolved questions");
+    expect(merged).toContain("later states override earlier ones on any contradiction");
+    expect(merged).toContain("--- PARTIAL STATE 1 ---");
+    expect(merged).toContain("--- PARTIAL STATE 2 ---");
   });
 });

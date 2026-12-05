@@ -224,6 +224,7 @@ function briefing(task: string, material: string): string {
     "",
     "Rules:",
     "- Where a later decision reverses an earlier one, only the final version survives.",
+    "- No process narrative: exploratory steps, failed attempts and dead ends are dropped unless they explain a decision or constraint that survived.",
     "- Reproduce paths, names, numbers, versions and identifiers exactly as written.",
     "- Invent nothing, do not comment, omit sections that hold no content.",
     "- Write in the conversation's language; keep the section headings as given.",
@@ -257,6 +258,13 @@ function mergePrompt(partials: Array<string>): string {
   );
 }
 
+/**
+ * The only model call in this file. Verified against the installed @lmstudio/sdk v1.5.0 d.ts:
+ * `respond()`'s options object carries callbacks, an abort signal and generator-scoped fields
+ * (pluginConfig / workingDirectory) — no per-call generation parameters exist here to tighten the
+ * summary further. Temperature and friends therefore ride on the model/engine settings, which is
+ * where they belong for a state document that must stay factual rather than creative.
+ */
 async function runPrompt(source: TokenSource, prompt: string, signal: AbortSignal): Promise<string> {
   const reply = await source.respond(Chat.from([{ role: "user", content: prompt }]), { signal });
   return reply.content.trim();
@@ -323,6 +331,12 @@ export async function summarize(
   const partials: Array<string> = [];
   let summarized = 0;
 
+  // Sequential by design (not an oversight): compaction targets a single local model. There is no
+  // second engine instance to parallelize across, so fanning the chunk calls out with Promise.all
+  // would not shorten wall-clock time — at best they queue behind one another inside the same
+  // engine, and every in-flight generation holds its own activation plus KV memory on top of what
+  // the live chat already occupies. One call at a time keeps this pass's footprint at exactly one
+  // generation; the content-hash cache above removes most repeat calls without any concurrency.
   for (let position = 0; position < chunks.length; position += 1) {
     const rendered = renderTranscript(chunks[position]);
     const key = hashOf(rendered);
