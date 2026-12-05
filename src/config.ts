@@ -1,0 +1,106 @@
+import { createConfigSchematics } from "@lmstudio/sdk";
+
+// Schema for the settings panel LM Studio renders for ctx-zipper. The field keys below are a persisted
+// contract: users' saved values and every config.get() call in this plugin reference them by name — so
+// keys, ranges and defaults stay frozen here; only labels and help texts may ever be reworded without
+// breaking anything.
+export const configSchematics = createConfigSchematics()
+  .field(
+    "triggerPercent",
+    "numeric",
+    {
+      min: 0.05, max: 0.95, slider: { min: 0.05, max: 0.95, step: 0.05 },
+      displayName: "Context fill threshold",
+      subtitle:
+        "Compaction starts once the conversation has filled this share of the model's context window. " +
+        "A lower value keeps prompts lean and answers snappy, at the price of spending more summarization " +
+        "calls; a higher one compacts rarely until it is almost too late. Tool definitions do not count " +
+        "toward the measurement — keep some margin.",
+    },
+    0.6,
+  )
+  .field(
+    "keepRecentTokens",
+    "numeric",
+    {
+      min: 500, max: 32000, int: true, slider: { min: 500, max: 32000, step: 500 },
+      displayName: "Tail kept verbatim (tokens)",
+      subtitle:
+        "The number of tokens at the end of the conversation that are never summarized. The tail is budgeted " +
+        "in tokens, not messages — a single tool result can outweigh forty ordinary replies, and a recent " +
+        "window measured in messages could overflow the whole context by itself.",
+    },
+    6000,
+  )
+  .field(
+    "chunkTokens",
+    "numeric",
+    {
+      min: 2000, max: 32000, int: true, slider: { min: 2000, max: 32000, step: 1000 },
+      displayName: "Chunk size for summarizing (tokens)",
+      subtitle:
+        "How many tokens of older history each summary covers. Every chunk costs exactly one model call, and " +
+        "reading is far cheaper than writing — smaller chunks therefore slow compaction down instead of speeding " +
+        "it up. Lower this only if you notice summaries losing detail.",
+    },
+    16000,
+  )
+  .field(
+    "stagedCompaction",
+    "boolean",
+    {
+      displayName: "Staged compaction (P3)",
+      subtitle:
+        "Removes empty turns and offloaded tool results before LLM summarization — zero cost, but might save a full round of lossy compression when under threshold after pruning.",
+    },
+    true,
+  )
+  .field(
+    "maxToolResultTokens",
+    "numeric",
+    {
+      min: 500, max: 32000, int: true, slider: { min: 500, max: 32000, step: 500 },
+      displayName: "Per-tool result ceiling (tokens)",
+      subtitle:
+        "A tool's reply is cut to this size before the model ever sees it. The servers ship no such limit of " +
+        "their own — pulling one large file can return more than your whole context holds and kill the turn on " +
+        "the spot. Compaction cannot catch that: it runs ahead of the reply, not inside it.",
+    },
+    4000,
+  )
+  .field(
+    "vaultPath",
+    "string",
+    {
+      displayName: "Archive location (optional)",
+      subtitle:
+        "Where each compaction writes its two artifacts — the verbatim transcript and the consolidated state " +
+        "note. A note app like Obsidian fits this nicely. Leave it empty to keep everything in memory and touch " +
+        "no disk.",
+    },
+    "",
+  )
+  .field(
+    "showStatus",
+    "boolean",
+    {
+      displayName: "Report compaction in chat",
+      subtitle:
+        "Post a short line into the conversation whenever compaction runs, showing how many tokens went in and " +
+        "came out.",
+    },
+    true,
+  )
+  .field(
+    "showStats",
+    "boolean",
+    {
+      displayName: "Stats footer per reply",
+      subtitle:
+        "Tack on one small line under every model reply carrying context usage (used over window, as a percent) " +
+        "plus generation speed. Reply length in tokens and time to first token ride along by default; the label " +
+        "turns amber near 85% of the window and red past roughly 95%.",
+    },
+    true,
+  )
+  .build();

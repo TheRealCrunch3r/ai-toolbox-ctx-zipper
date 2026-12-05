@@ -1,0 +1,806 @@
+// Phase 4: the handler's entire SDK surface goes through ./sdkPort — this file names no SDK
+// type directly. The host's real controller objects satisfy the port interfaces structurally.
+import type { Chat } from "@lmstudio/sdk"; // engine-contract type: compaction.ts owns this signature
+import {
+  type ActOptsPort,
+  type ContentBlockControllerPort,
+  type LoopHandlerControllerPort,
+  type PredictionFragmentPort,
+  type ToolPort,
+  type ToolSessionPort,
+  type ToolStatusControllerPort,
+} from "./sdkPort";
+import { archive, loadRecord, saveRecord } from "./archive";
+import { appendMessages, MAX_STORE_BYTES, storePath } from "./archiveStore";
+import { createCache } from "./cache";
+import { offloadLargeToolResults } from "./toolOffload";
+import {
+  buildChat,
+  countLeadingSystemMessages,
+  findSplitIndex,
+  fingerprint,
+  folderName,
+  isLLM,
+  measure,
+  memoryNote,
+  mergeStates,
+  pruneForSummary,
+  renderTranscript,
+  summarize,
+  type Measurement,
+  type SummarizeResult,
+  type TokenSource,
+} from "./compaction";
+import { configSchematics } from "./config";
+import { capTools } from "./toolCap";
+
+// Phase 4: these came from deriving the SDK's unexported controller types; the ports in
+// ./sdkPort name them directly, so no Awaited<ReturnType<...>> gymnastics are needed.
+type ToolUseSession = ToolSessionPort;
+type SessionTool = ToolPort;
+
+export async function handlePredictionLoop(ctl: LoopHandlerControllerPort) {
+  const signal = ctl.abortSignal;
+  const history = await ctl.pullHistory();
+  if (signal.aborted) throw toAbortError(signal);
+
+  // Compaction is the slow part of this handler — several model calls, minutes on a large vault.
+  // It must finish before the tool session and act() exist, because they are live connections:
+  // anything that aborts while they are open dies mid-round as "Generation failed" in LM Studio's
+  // log with no chance to recover. Compacting first keeps every slow step on the safe side of the
+  // live window; the checks below keep it that way if anyone ever reorders this function.
+  const source = await ctl.tokenSource();
+  const prepared = await prepareChat(ctl, source, history);
+
+  let session: ToolUseSession | undefined;
+  let tools: Array<SessionTool> = [];
+  let sessionOpened = false;
+  // An abort that landed while compaction ran is over: starting a live tool session and a model
+  // round on an already-cancelled task would only burn work the host has stopped wanting.
+  if (signal.aborted) throw toAbortError(signal);
+
+  try {
+    session = await ctl.startToolUseSession();
+    tools = session.tools;
+    sessionOpened = true;
+  } catch (error) {
+    // The tool session API is still experimental. Degrading to a text-only reply is survivable;
+    // doing it silently is not, because tools vanishing would look like the model getting dumber.
+    ctl.debug("Tool use session unavailable:", error);
+    console.log("[CtxZipper][diag] ToolUseSession UNAVAILABLE:", error instanceof Error ? (error.stack || String(error)) : String(error));
+    ctl.createStatus({
+      status: "error",
+      text: "Tools are unavailable for this reply (the tool session was refused).",
+    });
+  }
+
+  ctl.debug(`Tool use session: opened=${sessionOpened}, tools=${tools.length}`);
+  console.log("[CtxZipper][diag] ToolUseSession opened=" + sessionOpened + " tools=" + tools.length + (tools.length ? " first=[" + tools.slice(0, 3).map(t => ((t && t.name) || "?")).join(",") + "]" : ""));
+
+  // A session that opens but hands back nothing is the failure that looks like success: the model
+  // gets no tools, cannot say so, and narrates tool calls it never made. Only worth flagging when
+  // the session itself worked — a refused session already reported above.
+  if (sessionOpened && tools.length === 0) {
+    ctl.createStatus({
+      status: "error",
+      text:
+        "No tools were offered for this reply, so the model has none — anything it says about " +
+        "calling one is invented. Check that your tool plugins are enabled for this chat.",
+    });
+  }
+
+  const maxToolResultTokens = ctl.getPluginConfig(configSchematics).get<number>("maxToolResultTokens");
+  const budget = await toolBudget(source, prepared.chat);
+
+  // And once more right before the live window opens: aborting is cheap here, mid-round it costs a
+  // logged "Generation failed".
+  if (signal.aborted) throw toAbortError(signal);
+
+  try {
+    await runPrediction(
+      ctl,
+      source,
+      prepared.chat,
+      capTools(tools, { maxPerResult: maxToolResultTokens, budget }),
+      prepared.ctx,
+    );
+  } catch (error) {
+    const name = error instanceof Error ? error.name : "";
+    const message = error instanceof Error ? error.message : String(error);
+
+    // Cancellation is not a failure. The SDK wrapper logs "Generation failed" for every rejection
+    // whose name is not exactly "AbortError", so an abort that surfaces as the SDK's plain
+    // Error("Operation aborted") would be reported as a crash. Normalizing it keeps the log clean
+    // and lets LM Studio mark the reply as stopped instead of errored.
+    if (signal.aborted) throw toAbortError(signal);
+
+    // A malformed tool call is not a plugin failure — it is the model, usually one running out of
+    // room to finish the call and truncating it mid-JSON. LM Studio's own loop absorbs this and lets
+    // the model try again; if it propagates here, it kills a reply that was otherwise fine. Report it
+    // and swallow it. The wider reserve below makes the underlying truncation rarer.
+    //
+    // One trap: when the connection dies mid-round while a tool call is being generated, the SDK
+    // wraps the transport error in this very class ("Generation failed: <ws error>"), so a dead
+    // socket can masquerade as a sloppy model. The prefix is what tells them apart — and it should
+    // only be reachable after runPrediction's one retry has already been spent, which means the
+    // connection is still not coming back on its own.
+    if (/Generation failed:/.test(message)) {
+      ctl.createStatus({
+        status: "error",
+        text:
+          "The model connection dropped mid-reply while a tool call was being generated — this reply " +
+          "was stopped. Send the message again; LM Studio reconnects between sends.",
+      });
+      return;
+    }
+
+    if (name === "ToolCallRequestError" || /ToolCallRequest/.test(message)) {
+      ctl.debug("Malformed tool call from the model:", message);
+      console.log("[CtxZipper][diag] MalformedToolCall: " + String(message).slice(0, 300));
+      ctl.createStatus({
+        status: "error",
+        text:
+          "The model produced a malformed tool call — often a sign it ran out of room to finish it. " +
+          "This reply was stopped; send another message to continue.",
+      });
+      return;
+    }
+
+    if (/exceed_context_size|exceeds the available context size/.test(message)) {
+      ctl.createStatus({
+        status: "error",
+        text:
+          "The context overflowed during this reply. Tool results accumulate while the model works, " +
+          "after compaction has already run — so several large ones in a single turn can still " +
+          `fill the window. Lower "Maximum size of a tool result" (currently ${maxToolResultTokens} ` +
+          "tokens) or ask for less at a time.",
+      });
+      return;
+    }
+
+    // Anything else is unexpected: surface it rather than swallow it.
+    throw error;
+  } finally {
+    session?.[Symbol.dispose]();
+  }
+}
+
+/**
+ * How many tokens of tool output this reply can afford: whatever the window has left once the prompt
+ * is in it, minus room for the model's own answer and for the tool definitions.
+ *
+ * Tool definitions are the awkward part. They are injected downstream of `applyPromptTemplate`, so
+ * the measurement never sees them, and with several MCP servers loaded they are worth thousands of
+ * tokens on every single request. The reserve below is a guess at their weight, and a deliberately
+ * generous one: overestimating costs a little verbatim tool output, underestimating costs the reply.
+ */
+async function toolBudget(source: TokenSource, chat: Chat): Promise<number> {
+  if (!isLLM(source)) {
+    return 4000;
+  }
+  // A quarter of the window, floor 8k. The reserve has to cover the model's whole reply, and an
+  // agentic reply is many rounds of thinking plus tool calls, not one paragraph. Too thin and the
+  // model runs out of room mid-tool-call, truncating it into a ToolCallRequestError. Overestimating
+  // only costs some verbatim tool output; underestimating costs the reply.
+  const { used, limit } = await measure(source, chat);
+  const reserve = Math.max(8000, Math.floor(limit * 0.25));
+  return Math.max(0, limit - used - reserve);
+}
+
+/**
+ * Decides what the model actually sees. The chat displayed to the user is never touched: pullHistory
+ * hands back a copy, so shrinking it here shortens the prompt while leaving every message on screen.
+ */
+/** Human-readable bytes for the status line — P4a observability lines name archive sizes in KiB/MiB. */
+function formatKiB(bytes: number): string {
+  const kib = Math.max(1, Math.round(bytes / 1024));
+  return kib >= 1024 ? `${(kib / 1024).toFixed(1)} MiB` : `${kib} KiB`;
+}
+
+/** What actually goes to the window this round — plus its measurement when one is available (a real
+ * model handle), because that is what the stats footer reports: the state AFTER compaction decided,
+ * not the pre-compaction prompt. */
+interface PreparedChat {
+  chat: Chat;
+  ctx?: Measurement;
+}
+
+async function prepareChat(
+  ctl: LoopHandlerControllerPort,
+  source: TokenSource,
+  history: Chat,
+): Promise<PreparedChat> {
+  const config = ctl.getPluginConfig(configSchematics);
+  const triggerPercent = config.get<number>("triggerPercent");
+  const keepRecentTokens = config.get<number>("keepRecentTokens");
+  const vaultPath = config.get<string>("vaultPath").trim();
+  const showStatus = config.get<boolean>("showStatus");
+  const archiving = vaultPath !== "";
+
+  if (!isLLM(source)) {
+    // A generator plugin carries no tokenizer or context length, so there is nothing to measure —
+    // the footer will show its generation numbers only.
+    return { chat: history };
+  }
+
+  const messages = history.getMessagesArray();
+  const systemCount = countLeadingSystemMessages(messages);
+  const key = fingerprint(messages);
+  const folder = folderName(messages);
+
+  // Announced on every turn, not just after a compaction: the model has to know its memory exists
+  // before it has one, or it will never think to read anyone else's. The fingerprint rides along so the
+  // note can also point at this conversation's verbatim log (see archiveStore.ts).
+  const note = archiving ? memoryNote(vaultPath, folder, key) : undefined;
+  const saved = await loadRecord(vaultPath, key);
+
+  // Phase-2 offload runs BEFORE anything measures or decides: a tool dump of tens of thousands of tokens
+  // inside the verbatim window is exactly what pushes chats over the trigger, so shedding it first can
+  // save an entire compaction round. Two rules keep this honest: (1) every decision downstream — split
+  // index, summaries, archive, store — still works off the ORIGINAL `messages`, so nothing durable ever
+  // sees a pointer; only the window that reaches the model gets the slimmed `windowMessages` copy.
+  // (2) Failure degrades to verbatim messages and is logged, never thrown.
+  const offloaded = await offloadLargeToolResults(vaultPath, messages, systemCount);
+  if (offloaded.stats.offloaded > 0 || offloaded.stats.degraded) {
+    console.log(
+      `[CtxZipper][diag] Tool offload: ${offloaded.stats.offloaded} result(s), ~${offloaded.stats.savedBytes} bytes left the window` +
+        (offloaded.stats.degraded ? " — DEGRADED, verbatim fallback" : ""),
+    );
+  }
+  const windowMessages = offloaded.messages;
+
+  // Reuse the previous compaction verbatim while it still fits: an identical prefix is what lets the
+  // KV cache survive between messages. Re-summarizing every turn would reprocess the whole prompt.
+  let candidate = buildChat(history, windowMessages, systemCount, {
+    memoryNote: note,
+    ...(saved !== undefined && saved.splitIndex < messages.length
+      ? { splitIndex: saved.splitIndex, summary: saved.summary }
+      : {}),
+  });
+
+  const before = await measure(source, candidate);
+  if (before.used <= before.limit * triggerPercent) {
+    return { chat: candidate, ctx: before };
+  }
+
+  const splitIndex = await findSplitIndex(messages, systemCount, keepRecentTokens, message =>
+    source.countTokens(renderTranscript([message])),
+  );
+  if (splitIndex < 0) {
+    // Nothing can be cut without orphaning a tool exchange; let the backend deal with it.
+    ctl.debug("Compaction skipped: no safe split point found.");
+    console.log("[CtxZipper][diag] Compaction SKIPPED: no safe split point (tool-exchange boundary).");
+    return { chat: candidate, ctx: before };
+  }
+
+  // How much is actually NEW since the last compaction. Zero means everything in this window already
+  // lives inside saved.summary, and the gate above still fired because that summary itself counts
+  // against the trigger threshold — re-running a pass would summarize nothing, "merge" one state with
+  // itself, and print an announcement on top of work that changed no token. That self-perpetuating
+  // per-post compaction is exactly the bug this plugin must not have; the honest answer to an empty
+  // delta is to send the candidate as-is (its summary carries everything) and stay silent about it.
+  const baseIndex = saved !== undefined ? Math.max(systemCount, saved.splitIndex) : systemCount;
+  if (messages.slice(baseIndex, splitIndex).length === 0) {
+    ctl.debug(
+      `Compaction skipped: no new content since the last compaction (base=${baseIndex}, cut=${splitIndex}, ` +
+        `used=${before.used}/${before.limit}).`,
+    );
+    console.log("[CtxZipper][diag] Compaction SKIPPED (empty delta): base=" + baseIndex + " cut=" + splitIndex + " used=" + before.used + "/" + before.limit);
+    return { chat: candidate, ctx: before };
+  }
+
+  // A content block rather than a status step: only these carry a colour, and compaction should read
+  // as part of the conversation in the app's own blue, the way tool calls do. includeInContext keeps
+  // it off the model's plate — it is a note to the user, not to the model.
+  const announce = showStatus
+    ? ctl.createContentBlock({
+        includeInContext: false,
+        style: { type: "customLabel", label: "Context", color: "blue" },
+      })
+    : undefined;
+  announce?.appendText("Compacting context…");
+
+  try {
+    // Incremental by design: when a compaction is on record we only summarize what was written
+    // since its split point and fold it into the standing summary. Re-deriving state from the whole
+    // history every time would re-summarize material that is already consolidated — exactly the
+    // "compacted 85k → 5k" announcement on every post this plugin must not produce. The chunk
+    // cache makes even genuinely new chunks cheap on repeats, and advancing splitIndex to the
+    // current cut keeps the "already summarized" half from ever going stale again.
+    // baseIndex was computed before the gate above so the empty-delta check could use it.
+    // P3b (S1) staged compaction: drop degenerate turns and already-offloaded tool-result
+    // placeholders from the delta BEFORE any model call — pure filtering, zero LLM cost. Gated by
+    // config.stagedCompaction so it can be A/B'd; when on, only noise-free material reaches S2,
+    // which both shortens the prompt and shrinks what the lossy pass has to carry. The kept
+    // original stays untouched for the verbatim archive below (reversibility first); dropped
+    // messages are empty or offload pointers whose content already lives in the vault.
+    const toCompact = messages.slice(baseIndex, splitIndex);
+    let summaryInput = toCompact;
+    if (config.get<boolean>("stagedCompaction") && toCompact.length > 0) {
+      const pruned = pruneForSummary(toCompact);
+      console.log(
+        `[CtxZipper][P3b] S1 prune: kept=${pruned.kept.length}/${toCompact.length}, dropped=${pruned.droppedCount}`,
+      );
+      summaryInput = pruned.kept;
+    }
+
+    // P3c per-stage logging. Token figures reuse the measurements already taken around this block
+    // (before/after) instead of adding a measure() call — token counting exists only on real LLM
+    // handles and one more prompt-template render is exactly the cost S1 promised not to add.
+    console.log(
+      `[CtxZipper][P3b] stage input: ${summaryInput.length}/${toCompact.length} messages reach S2` +
+        (summaryInput.length === 0 ? " (nothing left to summarize after S1)" : ""),
+    );
+
+    let result: SummarizeResult = { summary: "", chunksTotal: 0, chunksSummarized: 0 };
+    if (summaryInput.length > 0) {
+      announce?.replaceText("Compacting context…");
+      result = await summarize(source, summaryInput, {
+        signal: ctl.abortSignal,
+        cache: createCache(vaultPath),
+        chunkTokens: config.get<number>("chunkTokens"),
+        onProgress: text => announce?.replaceText(text),
+      });
+    }
+
+    const summary =
+      saved !== undefined && saved.summary.trim() !== ""
+        ? await mergeStates(source, [saved.summary, result.summary], ctl.abortSignal)
+        : result.summary;
+
+    let archivedTo: string | undefined;
+    // P4a observability: remember the transcript's byte size so the status line can name it. Read
+    // before the await boundary below; `archive` returns the sum it just wrote — no re-stat, no TOCTOU.
+    let archivedBytes = 0;
+    if (archiving) {
+      const written = await archive(vaultPath, folder, summary, toCompact);
+      archivedTo = written.stateFile;
+      archivedBytes = written.bytesWritten;
+    }
+
+    // INVARIANT — the verbatim log must exist before state claims it does. saveRecord below advances
+    // splitIndex, i.e. marks these messages "already compacted"; a crash between the two would leave a
+    // conversation whose original wording reached no durable copy at all. So the store append runs first,
+    // and its failure is reported rather than thrown: losing the log costs reversibility, but it must
+    // never cost the user their reply (same best-effort rule as saveRecord's disk write).
+    let storeDegraded = false;
+    // P4b retention pause: once a conversation's verbatim log reaches the per-store cap, archiving for
+    // this chat pauses until records age out below it. Not an error — but never silent either: the flag
+    // rides into the status line so "archive paused" is visible in-chat.
+    let storePaused = false;
+    if (archiving) {
+      const stored = await appendMessages(storePath(vaultPath, key), key, toCompact, baseIndex);
+      storeDegraded = !stored.ok;
+      // A capped file still returns ok:true — it was an intentional pause, not a degradation.
+      storePaused = stored.paused === true && stored.ok;
+      if (storeDegraded) {
+        console.log("[CtxZipper][diag] Archive store DEGRADED: " + (stored.reason ?? "unknown"));
+      } else if (storePaused) {
+        console.log(`[CtxZipper][diag] Retention: archive paused for ${key} at the ${(50 * 1024 * 1024) / (1024 * 1024)}-MiB cap`);
+      }
+    }
+
+    // Remembered either way — with the ADVANCED split index — so the next message starts from this
+    // cut instead of re-walking everything that was already summarized.
+    await saveRecord(vaultPath, key, {
+      splitIndex,
+      summary,
+      compactedAt: new Date().toISOString(),
+    });
+
+    // windowMessages again — same length and order as `messages`, so the split index still lines up;
+    // only oversized tool results inside the kept tail arrive as pointers instead of raw bytes.
+    candidate = buildChat(history, windowMessages, systemCount, {
+      memoryNote: note,
+      splitIndex,
+      summary,
+    });
+    const after = await measure(source, candidate);
+    const reused = result.chunksTotal - result.chunksSummarized;
+
+    // P3c [measured] — the one per-stage line that carries tokens, taken from measurements this
+    // pass already paid for. Shows what each stage did end to end: S1 filtering, S2 chunk work,
+    // and the window before/after.
+    console.log(
+      `[CtxZipper][P3b][measured] ${before.used} → ${after.used}/${after.limit} tokens; ` +
+        `S1 kept ${summaryInput.length}/${toCompact.length}, ` +
+        `S2 chunks ${result.chunksSummarized}/${result.chunksTotal}` +
+        (reused > 0 ? ` (${reused} reused)` : ""),
+    );
+
+    // Compacting is pointless if the result still does not fit, and saying "compacted" while the
+    // prediction is about to die of overflow is worse than pointless. The tail is the only thing
+    // that can still be too big — everything before it is now a summary.
+    if (after.used >= after.limit) {
+      announce?.setStyle({ type: "customLabel", label: "Context", color: "red" });
+      announce?.replaceText(
+        `Compacted to ${after.used} tokens, which still exceeds the ${after.limit} the model ` +
+          'holds. The recent messages kept verbatim are too large on their own — lower "Recent ' +
+          'context kept verbatim", or ask the tools for less output.',
+      );
+      return { chat: candidate, ctx: after };
+    }
+
+    // P3c announce: when S1 actually removed something, the line says so — "24 messages summarized"
+    // hides the cheaper path that got there, and users A/B'ing stagedCompaction need to see it.
+    announce?.replaceText(
+      `Context compacted: ${before.used} → ${after.used} tokens ` +
+        (summaryInput.length === toCompact.length
+          ? `(${toCompact.length} messages summarized`
+          : `(S1 pruned ${toCompact.length - summaryInput.length}/${toCompact.length}, S2 summarized ${summaryInput.length}`) +
+        (reused > 0 ? `, ${reused}/${result.chunksTotal} parts reused from cache` : "") +
+        ")" +
+        // P4a: size first — "how big was what left the window" is the question this line exists for.
+        (archivedTo === undefined ? "" : ` · archived ${formatKiB(archivedBytes)} → ${archivedTo}`) +
+        // Offload stats belong to the same story this line already tells ("how much left the
+        // window before summarizing"), so they join it instead of becoming a second number to find.
+        (offloaded.stats.offloaded > 0
+          ? ` · offloaded ${offloaded.stats.offloaded} tool result${offloaded.stats.offloaded === 1 ? "" : "s"} (~${Math.round(offloaded.stats.savedBytes / 1024)} KiB)`
+          : "") +
+        // P4b: a capped store pauses archiving instead of degrading — report it as its own, visible state.
+        (storePaused
+          ? ` · archive paused at the ${Math.round(MAX_STORE_BYTES / (1024 * 1024))}-MiB cap`
+          : storeDegraded
+            ? " · archive degraded"
+            : ""),
+    );
+    // The post-compaction measurement is what the model actually receives — that is the number the
+    // footer should show, not the pre-compaction prompt.
+    return { chat: candidate, ctx: after };
+  } catch (error) {
+    // A failed compaction must not cost the user their message. Sending the full history may
+    // overflow, but that is the behaviour they had before this plugin existed.
+    ctl.debug("Compaction failed:", error);
+    console.log("[CtxZipper][diag] Compaction FAILED:", error instanceof Error ? (error.stack || String(error)) : String(error));
+    announce?.setStyle({ type: "customLabel", label: "Context", color: "red" });
+    announce?.replaceText("Could not compact the context — sending the full history instead.");
+    // Degraded path: no measurement travels along. Measuring the un-compacted history here would be
+    // exactly the expensive call compaction failed to make, so the footer skips its ctx part.
+    return { chat: history };
+  }
+}
+
+async function runPrediction(
+  ctl: LoopHandlerControllerPort,
+  source: TokenSource,
+  chat: Chat,
+  tools: Array<SessionTool>,
+  ctx?: Measurement,
+): Promise<void> {
+  if (tools.length === 0) {
+    const block = ctl.createContentBlock();
+    // Fragments flow through the same stats tracker as the act() path below, so a tool-less reply
+    // reports exactly the same numbers with the same meaning. pipeFrom only renders; it cannot be
+    // timed, which is why the callbacks do the measuring.
+    const gen = createGenStats();
+    if (isLLM(source)) {
+      await block.pipeFrom(
+        source.respond(chat, { signal: ctl.abortSignal, onPredictionFragment: fragment => gen.track(fragment) }),
+      );
+    } else {
+      // A generator plugin as token source cannot be piped; fall back to appending the result.
+      const prediction = source.respond(chat, { signal: ctl.abortSignal });
+      for await (const fragment of prediction) {
+        gen.track(fragment);
+        block.appendText(fragment.content);
+      }
+    }
+    void emitStatsFooter(ctl, ctx, gen.finish());
+    return;
+  }
+
+  let content: ContentBlockControllerPort | undefined;
+  let reasoning: ContentBlockControllerPort | undefined;
+  const contentBlock = () => (content ??= ctl.createContentBlock());
+  // Whether act() has already put anything on screen. A retry is only possible while the content
+  // blocks are still empty — once text or tool calls are visible, a second run would append a
+  // duplicate reply to the same message, which reads as a glitch rather than a recovery.
+  let emitted = false;
+  let fragCount = 0;
+  let nonTextFragSamples: string[] = [];
+  // One tracker across all rounds of this reply: tool executions between rounds show up as gaps
+  // larger than the active threshold and are excluded from the speed denominator, so "gen" is the
+  // model's streaming throughput for this turn, not an average diluted by waiting on tools.
+  const gen = createGenStats();
+  // One open status per in-flight tool call, keyed by the numeric callId. LM Studio's own loop
+  // persists a tool-status step for every call and the chat UI keys its card state off those steps —
+  // a custom loop that never opens them renders requests but no live card (the "tools only show
+  // with the plugin off" symptom). Opened on the request, closed when the result lands.
+  // Opened at request arrival; the timestamp doubles as the start of the duration reported when the
+  // result lands (toolCallSucceeded requires timeMs).
+  const toolStatuses = new Map<number, { status: ToolStatusControllerPort; openedAt: number }>();
+
+  // callId must be a number, while a tool call's id is a model-supplied string ("call_a1b2c3").
+  // Coercing it with Number() yields NaN and the SDK rejects the whole update, which aborts the
+  // tool loop mid-flight. Hand out our own numbers instead, keyed by the string so that a request
+  // and its result land on the same id and the UI can pair them.
+  const callIds = new Map<string, number>();
+  const callIdFor = (id: string | undefined): number => {
+    const key = id ?? `anonymous-${callIds.size}`;
+    let assigned = callIds.get(key);
+    if (assigned === undefined) {
+      assigned = callIds.size;
+      callIds.set(key, assigned);
+    }
+    return assigned;
+  };
+
+  // Typed against both token-source kinds so the shared callback object stays usable for either one;
+  // inline in the act() call it would be contextually typed and this annotation was not needed.
+  const actOptions: ActOptsPort = {
+    signal: ctl.abortSignal,
+    onRoundStart: () => {
+      console.log("[CtxZipper][diag] act.onRoundStart");
+      content = undefined;
+      reasoning = undefined;
+    },
+    onPredictionFragment: fragment => {
+      fragCount++;
+      gen.track(fragment);
+      switch (fragment.reasoningType) {
+        case "reasoningStartTag":
+          // Delimiters, not content: their text is LM Studio's internal separator. Appending them
+          // is what leaks LM_STUDIO_INTERNAL_LSEP_… into the chat — the default loop consumes them
+          // to open and close a collapsible thinking block instead.
+          return;
+        case "reasoningEndTag":
+          reasoning?.setStyle({ type: "thinking", ended: true });
+          return;
+        case "reasoning":
+          reasoning ??= ctl.createContentBlock({ style: { type: "thinking" } });
+          reasoning.appendText(fragment.content);
+          return;
+        default:
+          const rtKey = String(fragment.reasoningType);
+          if (!nonTextFragSamples.includes(rtKey) && rtKey !== "text") {
+            nonTextFragSamples.push(rtKey);
+            console.log("[CtxZipper][diag] fragment type sample:", JSON.stringify({ rt: fragment.reasoningType, contentLen: (fragment.content || "").length }));
+          }
+          if (fragment.content.length > 0) {
+            emitted = true;
+          }
+          contentBlock().appendText(fragment.content);
+      }
+    },
+    onMessage: message => {
+      const diagTreqs = message.getToolCallRequests();
+      const diagTres = message.getToolCallResults();
+      console.log("[CtxZipper][diag] act.onMessage fired role=" + (message.getRole ? String(message.getRole()) : "?") + " toolReqs=" + diagTreqs.length + (diagTreqs.length ? " names=[" + diagTreqs.slice(0, 4).map(r => r.name).join(",") + "]" : "") + " toolResults=" + diagTres.length);
+      // Text already arrived through fragments; only the tool traffic still needs rendering.
+      for (const request of message.getToolCallRequests()) {
+        const callId = callIdFor(request.id);
+        contentBlock().appendToolRequest({
+          callId,
+          toolCallRequestId: request.id,
+          name: request.name,
+          parameters: request.arguments ?? {},
+        });
+        // Defensive by design: the prediction-loop surface is still experimental in LM Studio, and
+        // a throw inside this callback would kill the whole reply over a missing status step. The
+        // card-less behaviour of before is the fallback; an error here must not become a crash.
+        try {
+          const status = ctl.createToolStatus(callId, { type: "callingTool" });
+          toolStatuses.set(callId, { status, openedAt: Date.now() });
+        } catch (statusError) {
+          console.log("[CtxZipper][diag] createToolStatus unavailable:", statusError instanceof Error ? statusError.message : String(statusError));
+          ctl.debug("Tool status step unavailable:", statusError);
+        }
+      }
+
+      // Results belong to a tool-role block; the SDK refuses to take them on an assistant one.
+      const results = message.getToolCallResults();
+      if (results.length > 0) {
+        const toolBlock = ctl.createContentBlock({ roleOverride: "tool" });
+        for (const result of results) {
+          const callId = callIdFor(result.toolCallId);
+          toolBlock.appendToolResult({
+            callId,
+            toolCallRequestId: result.toolCallId,
+            content: String(result.content),
+          });
+          // Close the status opened when this request was seen. A result proves the call ran; the
+          // SDK's ToolCallResult carries no error flag on this surface, so "succeeded" marks
+          // completion — a failed tool still reports its own error text in the content above.
+          const pending = toolStatuses.get(callId);
+          if (pending !== undefined) {
+            toolStatuses.delete(callId);
+            try {
+              // timeMs is mandatory in this status shape; measured from request arrival to result,
+              // i.e. queue + execution as seen by this loop — the duration the card displays.
+              pending.status.setStatus({ type: "toolCallSucceeded", timeMs: Math.max(0, Date.now() - pending.openedAt) });
+            } catch (statusError) {
+              console.log("[CtxZipper][diag] setStatus unavailable:", statusError instanceof Error ? statusError.message : String(statusError));
+              ctl.debug("Tool status update unavailable:", statusError);
+            }
+          }
+        }
+      }
+    },
+  };
+
+  // The live window: everything above runs on open connections, which is exactly where an abort or a
+  // dropped socket becomes the SDK's logged "Generation failed". One guarded retry covers the
+  // transient case — first attempt died before anything reached the screen and nobody cancelled. A
+  // second failure is no longer transient; visible output makes a retry a duplication (see emitted).
+  try {
+    // Boundary cast: the SDK's act() demands its own Tool[] (a union that includes the
+    // non-exported RemoteTool). The port shape is the structural minimum every real tool
+    // satisfies, so the cast is audited rather than accidental — see sdkPort.ts ToolPort.
+    await source.act(chat, tools as unknown as Parameters<typeof source.act>[1], actOptions);
+  } catch (error) {
+    if (ctl.abortSignal.aborted) throw toAbortError(ctl.abortSignal);
+
+    const name = error instanceof Error ? error.name : "";
+    const message = error instanceof Error ? error.message : String(error);
+    // frags = how many prediction fragments had already arrived when the connection died — 0 means a
+    // clean pre-first-token drop (retry candidate), anything higher narrows where it broke.
+    console.log("[CtxZipper][diag] act FAILED: name=" + name + " msg=" + String(message).slice(0, 300) + " emitted=" + String(emitted) + " frags=" + fragCount);
+
+    if (emitted || isOverflowError(error)) {
+      // Visible output makes a retry duplication; an overflow will simply overflow again. Hand both
+      // to handlePredictionLoop, which phrases each case for the user.
+      throw error;
+    }
+
+    ctl.debug("Connection dropped before anything was shown — retrying once:", message);
+    console.log("[CtxZipper][diag] act RETRY (1/1) after: " + String(message).slice(0, 300));
+    // Brief pause: a host wobble that drops the socket usually needs a moment to settle, and acting
+    // immediately would just hit it again while it is still down.
+    await new Promise(resolve => setTimeout(resolve, 750));
+    try {
+      // Same audited boundary cast as the first attempt above (see ToolPort note).
+      await source.act(chat, tools as unknown as Parameters<typeof source.act>[1], actOptions);
+    } catch (retryError) {
+      if (ctl.abortSignal.aborted) throw toAbortError(ctl.abortSignal);
+      const retryMessage = retryError instanceof Error ? retryError.message : String(retryError);
+      console.log("[CtxZipper][diag] act RETRY FAILED: " + String(retryMessage).slice(0, 300));
+      ctl.createStatus({
+        status: "error",
+        text:
+          "The model connection dropped twice in a row before this reply could start — it never " +
+          "reached the model. Check that LM Studio is running and try sending again.",
+      });
+      return;
+    }
+  }
+
+  // Reaching here means a complete reply (first attempt or its one guarded retry finished cleanly);
+  // every failure path above either returned, rethrew to handlePredictionLoop's phrasing, or turned
+  // an abort into an AbortError. The footer is the last thing this loop owns.
+  void emitStatsFooter(ctl, ctx, gen.finish());
+}
+
+/** The overflow errors LM Studio raises when even the (already compacted) prompt no longer fits. */
+function isOverflowError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /exceed_context_size|exceeds the available context size/.test(message);
+}
+
+/**
+ * Normalizes a cancellation into an error the SDK's wrapper recognizes as a clean abort. It logs
+ * "Generation failed" for any rejection whose name is not exactly "AbortError", and parts of the SDK
+ * raise plain Error("Operation aborted") — so without this, a stop clicked mid-compaction would land
+ * in the log looking like a crash.
+ */
+function toAbortError(signal: AbortSignal): Error {
+  // Annotated unknown: the lib types AbortSignal["reason"] as any here, and an explicit unknown
+  // is the sanctioned narrowing point (the instanceof check below does the real work).
+  const reason: unknown = signal.reason;
+  if (reason instanceof Error && reason.name === "AbortError") return reason;
+  const error = new Error("The prediction was aborted.");
+  error.name = "AbortError";
+  return error;
+}
+
+
+/** The stats footer is a note to the user, never to the model — a status step that LM Studio renders as a
+ * muted line under our plugin id after every successful reply — purely cosmetic (see below). */
+function emitStatsFooter(
+  ctl: LoopHandlerControllerPort,
+  ctx: Measurement | undefined,
+  gen: GenStats,
+): void {
+  try {
+    if (!ctl.getPluginConfig(configSchematics).get("showStats")) return;
+
+    const parts: Array<string> = [];
+    let pct: number | undefined;
+    if (ctx !== undefined && ctx.limit > 0) {
+      pct = Math.min(1, ctx.used / ctx.limit);
+      // Tight form "8.5k/32k (27%)": one part per metric, parentheses keep the derived value with
+      // its source so a single separator style (" · ") can join everything evenly.
+      parts.push(`ctx ${formatK(ctx.used)}/${formatK(ctx.limit)} (${Math.round(pct * 100)}%)`);
+    }
+
+    const spanSec = gen.spanMs / 1000;
+    if (gen.tokens > 0 && spanSec >= 0.05) {
+      // "48,2 t/s" instead of "tok/s", token count collapses to "(+512)": the footer is a glanceable
+      // strip, not a log line — unit clarity comes from the key ("gen"), not from spelled-out units.
+      parts.push(`gen ${formatSpeed(gen.tokens / spanSec)} t/s (+${gen.tokens})`);
+    } else if (gen.tokens > 0) {
+      parts.push(`+${gen.tokens} tok`);
+    }
+
+    // The first-token gap is only reported once it means something: under ~150 ms the number is
+    // mostly timer noise, and a reply that produced nothing has no stats worth announcing at all.
+    if (parts.length === 0) return;
+    if (gen.firstTokenMs !== undefined && gen.firstTokenMs >= 150) {
+      // Human units: sub-second stays ms, from one second up we switch to s — "11,2 s" reads far
+      // better than "11222 ms".
+      parts.push(
+        `ttft ${gen.firstTokenMs >= 1000 ? (gen.firstTokenMs / 1000).toLocaleString("de-DE", { maximumFractionDigits: 1 }) + " s" : Math.round(gen.firstTokenMs) + " ms"}`,
+      );
+    }
+
+    // Not a content block: content blocks render as full-size message text, and a tool role without
+    // a real tool call renders as nothing. The ProcessingController status step (same mechanism the
+    // Troglodyte uses for its status line) renders exactly the compact, muted look we want: one step
+    // under the plugin id; status "done" carries the leading check mark from the reference design.
+    // One thin separator for everything — " | " mixed with the inner "·" looked busy; a single
+    // style reads as one strip, not a list. (No space-padding: proportional font makes alignment unreliable.)
+    const line = `${statsMark(pct)} ${parts.join(" · ")}`.trim();
+    ctl.createStatus({ status: "waiting", text: "gathering stats…" }).setState({ status: "done", text: line });
+  } catch (error) {
+    // The footer is strictly cosmetic. A content-block API surprise (this surface is experimental)
+    // must degrade to no footer, never kill a reply that has already been delivered.
+    console.log("[CtxZipper][diag] stats footer skipped:", error instanceof Error ? String(error.stack ?? error) : String(error));
+  }
+}
+
+function formatK(tokens: number): string {
+  return (Math.round((tokens / 1000) * 10) / 10).toLocaleString("de-DE") + "k";
+}
+
+function formatSpeed(tokensPerSec: number): string {
+  return (Math.round(tokensPerSec * 10) / 10).toLocaleString("de-DE");
+}
+
+/** Plain text has no palette, so the threshold state rides on a leading symbol instead of a label
+ * color — same thresholds as before ("fine / watch / you need to act now"). */
+function statsMark(pct: number | undefined): string {
+  if (pct !== undefined && pct >= 0.95) return "✗";
+  if (pct !== undefined && pct >= 0.85) return "⚠";
+  // No prefix in the ok state on purpose: LM Studio already renders the status step with its own
+  // green "done" check mark, and a second ✓ from us would just be visual noise.
+  return "";
+}
+
+interface GenStats {
+  /** Sum of fragment.tokensCount over all non-structural fragments — the model's own count, which
+   * drifts slightly at individual fragment boundaries but is exact in total. */
+  tokens: number;
+  /** Wall-clock span of the whole model output for this reply — first non-structural fragment to
+   * last, prefill excluded; same token population and time base llama.cpp reports as "tg". */
+  spanMs: number;
+  /** Gap from generation start to the very first fragment — prefill + queue as seen by the loop. */
+  firstTokenMs?: number;
+}
+
+function createGenStats(): { track(fragment: PredictionFragmentPort): void; finish(): GenStats } {
+  const startedAt = Date.now();
+  let tokens = 0;
+  // Whole-generation span (llama.cpp tg semantics): first model fragment — reasoning included — to
+  // the last one. The visibility distinction below only serves the ttft gate, not "gen" anymore.
+  let lastFragmentAt: number | undefined;
+  let firstTokenMs: number | undefined;
+
+  return {
+    track(fragment) {
+      if (fragment.isStructural) return; // internal separators, not model output
+      const now = Date.now();
+      tokens += fragment.tokensCount;
+      if (firstTokenMs === undefined) firstTokenMs = Math.max(0, now - startedAt);
+      lastFragmentAt = now; // every model fragment, reasoning included — same population as llama.cpp's tg
+    },
+    finish() {
+      return {
+        tokens,
+        spanMs:
+          lastFragmentAt !== undefined && firstTokenMs !== undefined
+            ? Math.max(0, lastFragmentAt - (startedAt + firstTokenMs))
+            : 0,
+        firstTokenMs,
+      };
+    },
+  };
+}

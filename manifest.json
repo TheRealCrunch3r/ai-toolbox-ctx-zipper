@@ -1,0 +1,8 @@
+{
+  "type": "plugin",
+  "runner": "node",
+  "owner": "crunch3r",
+  "name": "ai-toolbox-ctx-zipper",
+  "version": "v0.1.0",
+  "revision": 0
+}

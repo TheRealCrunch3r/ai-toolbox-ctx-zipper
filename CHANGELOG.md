@@ -1,0 +1,44 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+### Changed
+
+- **Phase 4: SDK decoupling via port layer** (`src/sdkPort.ts`, new). `predictionLoopHandler.ts` no longer names the seven `@lmstudio/sdk` types directly; every SDK surface (controller, content-block controller, tool-status controller, prediction fragments, act options, tools, config reader) now flows through structural port types describing only the members the handler consumes. The single deliberate SDK reference left is `ChatPort = Chat` (the SDK `Chat` class has private members, so no structural shape can stand in, and `Chat` values cross into `compaction.ts` public signatures anyway). The two `source.act` boundaries use one audited, commented cast to the SDK's non-exported `Tool[]` union.
+
+### Fixed
+
+- **Engine-side template failures no longer kill the loop.** `measure()` (`src/compaction.ts`) now catches probe failures — e.g. the engine's 500 `Conflicting thinking settings: enable_thinking=false with reasoning_effort=high` Jinja rejection — and degrades to an unmeasured pass (`{ used: 0, limit: 0 }`): the trigger heuristic no-ops, `chunkTokens` still governs compaction, and a `[CtxZipper][diag] measure() failed` line makes the fallback observable.
+### Changed
+- compaction.ts public signatures moved behind port-layer aliases (EngineMessage / EngineLLM / TokenSourcePort / ChatPort in sdkPort.ts); SDK type names no longer appear in compaction.ts. Gates green: typecheck, lint, build, 36/36 tests.
+## [Unreleased]
+### Added
+- stats footer boundary tests: showStats on/off coverage for emitStatsFooter (suite now 38/38)
+
+- **Port boundary tests** (`src/tests/sdkPort.boundary.test.ts`, 10 tests): the handler's sdkPort contract verified with plain fakes — AbortError normalisation on pre-cancel, tool-session refusal degradation, empty-session warning, exactly-one retry on pre-emission transport failure, double-failure phrasing, overflow swallow, malformed-tool-call swallow, `measure()` engine-500 fallback end-to-end, and the tool-status lifecycle (`callingTool` → `toolCallSucceeded`). Suite total: 36 tests, all passing. cache.ts independence gate checked: only trivial structural blocks vs upstream (PASS).
+
+
+### Added
+
+- Boundary tests for the rewritten compaction engine (`src/tests/compaction.test.ts`, 22 tests): cut-rule safety (`isSafeCut`), split selection (`findSplitIndex`: system-floor, user-cut preference, -1 fallbacks), fingerprint/hash/folder-name contracts, `pruneForSummary` purity, `mergeStates` pass-through rules, `memoryNote` paths, and chunk stability of `summarize` (sealed-chunk cache keys stay prefix-stable across append-only growth; cache hit suppresses repeat model calls). Suite total: 26 tests, all passing.
+
+### Added
+
+- **P4b: Per-conversation retention cap with pause-on-cap** (`d117f92`). Conversation archive stores now enforce a hard `MAX_STORE_BYTES = 50 * 1024 * 1024` (50 MiB) limit per conversation (`src/archiveStore.ts`). When a store reaches the cap it is **paused, not deleted** — paused stores are the only verbatim copy, so they surface via `{ ok: true, paused: true }` and the status line suffix `· archive paused at the 50-MiB cap`, taking precedence over `· archive degraded`.
+
+### Validation (P4b)
+
+- Gates green at merge: `npm run typecheck`, `npm run lint`, `npm run build` all exit 0.
+- Compiled marker confirmed in `dist/archiveStore.js:62` (`exports.MAX_STORE_BYTES = 50 * 1024 * 1024;`).
+- Live-fire verified on the installed runtime bundle (`.lmstudio/production.js`, plugin entry used by LM Studio) via server-log inspection: cap/pause logic present and `[CtxZipper]` diagnostics (tool-offload events, retention messages) observed in `%USERPROFILE%/.lmstudio/server-logs/2026-12/2026-12-05.1.log`.
+- Note: no conversation is expected to reach the 50 MiB cap during normal use; the paused branch is covered by design (pause-before-delete).
+- **Regression coverage landed** (`src/tests/archiveStore.test.ts`, vitest): the paused branch is now test-verified — cap hit returns `{ ok: true, paused: true, appended: 0 }` with the file byte-identical, empty passes never pause, and appending resumes once under the cap. The cap is exercised via a `fs/promises` mock that fakes `stat` for the designated store file (no 50 MiB writes in the test run).
+
+## [0.1.0]
+
+### Added
+
+- Initial release: context-window compaction plugin for LM Studio (`zipperEnabled`, `triggerPercent`, `keepRecentTokens`, `chunkTokens` settings; prediction-loop handler; conversation archive store).

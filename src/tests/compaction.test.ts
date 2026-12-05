@@ -1,0 +1,313 @@
+import { describe, expect, it, vi } from "vitest";
+import type { ChatMessage, LLM } from "@lmstudio/sdk";
+import {
+  countLeadingSystemMessages,
+  findSplitIndex,
+  fingerprint,
+  folderName,
+  hashOf,
+  isSafeCut,
+  mergeStates,
+  memoryNote,
+  pruneForSummary,
+  renderTranscript,
+  summarize,
+} from "../compaction";
+
+type Turn = {
+  role: "user" | "assistant" | "system" | "tool";
+  text: string;
+  calls?: Array<{ id?: string; name: string; arguments?: unknown }>;
+  results?: Array<{ content: string }>;
+};
+
+/** Minimal stand-in for the SDK's ChatMessage class — compaction only reads through these four getters. */
+function msg(turn: Turn): ChatMessage {
+  const standIn = {
+    getRole: () => turn.role,
+    getText: () => turn.text,
+    getToolCallRequests: () => (turn.calls ?? []).map(call => ({ ...call })),
+    getToolCallResults: () => (turn.results ?? []).map(result => ({ ...result })),
+  };
+  return standIn as unknown as ChatMessage;
+}
+
+const signal = new AbortController().signal;
+
+describe("isSafeCut", () => {
+  const history = [
+    msg({ role: "system", text: "s" }),
+    msg({ role: "user", text: "q" }),
+    msg({ role: "assistant", text: "a", calls: [{ name: "lookup" }] }),
+    msg({ role: "tool", text: "", results: [{ content: "r" }] }),
+    msg({ role: "assistant", text: "final" }),
+  ];
+
+  it("rejects indices outside the interior of the history", () => {
+    expect(isSafeCut(history, 0)).toBe(false);
+    expect(isSafeCut(history, history.length)).toBe(false);
+    expect(isSafeCut(history, history.length + 5)).toBe(false);
+  });
+
+  it("rejects a window that opens on an orphaned tool result", () => {
+    expect(isSafeCut(history, 3)).toBe(false);
+  });
+
+  it("rejects a cut whose predecessor still awaits a tool result", () => {
+    expect(isSafeCut(history, 3 - 0)).toBe(false); // window opens on the tool result
+    const pendingBefore = [
+      msg({ role: "user", text: "q" }),
+      msg({ role: "assistant", text: "a", calls: [{ name: "lookup" }] }),
+      msg({ role: "user", text: "next" }),
+    ];
+    expect(isSafeCut(pendingBefore, 2)).toBe(false);
+  });
+
+  it("accepts a completed turn boundary", () => {
+    expect(isSafeCut(history, 2)).toBe(true); // user → assistant with no pending call
+    expect(isSafeCut(history, 4)).toBe(true); // tool result answered, cut after it
+  });
+});
+
+describe("findSplitIndex", () => {
+  const tokenCount = async (message: ChatMessage): Promise<number> => message.getText().length;
+
+  it("never cuts at or before the leading system turns", async () => {
+    const history = [
+      msg({ role: "system", text: "s" }),
+      msg({ role: "user", text: "q1" }),
+      msg({ role: "assistant", text: "a1" }),
+      msg({ role: "user", text: "q2" }),
+      msg({ role: "assistant", text: "a2" }),
+    ];
+    const split = await findSplitIndex(history, 1, 10_000, tokenCount);
+    expect(split).toBe(3); // earliest user safe cut inside the feasible window
+  });
+
+  it("prefers the earliest user cut over an earlier assistant cut", async () => {
+    const history = [
+      msg({ role: "user", text: "q1" }),
+      msg({ role: "assistant", text: "a1" }),
+      msg({ role: "user", text: "q2" }),
+      msg({ role: "assistant", text: "a2" }),
+    ];
+    const split = await findSplitIndex(history, 0, 10_000, tokenCount);
+    expect(split).toBe(2);
+  });
+
+  it("falls back to the earliest safe cut when no user turn remains", async () => {
+    const history = [
+      msg({ role: "user", text: "q" }),
+      msg({ role: "assistant", text: "a" }),
+      msg({ role: "assistant", text: "", calls: [{ name: "t" }] }),
+      msg({ role: "tool", text: "", results: [{ content: "r" }] }),
+      msg({ role: "assistant", text: "done" }),
+    ];
+    const split = await findSplitIndex(history, 0, 10_000, tokenCount);
+    // index 1 (completed assistant turn) is the earliest safe cut; no user turn follows it
+    expect(split).toBe(1);
+  });
+
+  it("returns -1 when a single trailing message alone exceeds the tail budget", async () => {
+    const history = [
+      msg({ role: "user", text: "q" }),
+      msg({ role: "assistant", text: "aaaaaaaaaa" }),
+    ];
+    const split = await findSplitIndex(history, 0, 4, tokenCount);
+    expect(split).toBe(-1);
+  });
+
+  it("returns -1 when every interior boundary is unsafe", async () => {
+    // Every interior message is an orphaned tool result: no interior index opens a safe window.
+    const history = [
+      msg({ role: "user", text: "q" }),
+      msg({ role: "tool", text: "", results: [{ content: "r" }] }),
+      msg({ role: "tool", text: "", results: [{ content: "r" }] }),
+    ];
+    const split = await findSplitIndex(history, 0, 10_000, tokenCount);
+    expect(split).toBe(-1);
+  });
+});
+
+describe("fingerprint / hashOf / folderName", () => {
+  it("hashOf yields the first 16 hex chars of sha256 and is content-stable", () => {
+    const digest = hashOf("hello");
+    expect(digest).toMatch(/^[0-9a-f]{16}$/);
+    expect(hashOf("hello")).toBe(digest);
+    expect(hashOf("hello ")).not.toBe(digest);
+  });
+
+  it("fingerprint ignores system turns and survives append-only growth", () => {
+    // The fingerprint covers the first three conversation turns; growth past them must not rotate it.
+    const opening = [
+      msg({ role: "system", text: "persona" }),
+      msg({ role: "user", text: "first question" }),
+      msg({ role: "assistant", text: "first answer" }),
+      msg({ role: "user", text: "second question" }),
+    ];
+    const grown = [
+      ...opening,
+      msg({ role: "assistant", text: "more" }),
+      msg({ role: "user", text: "even later" }),
+    ];
+    expect(fingerprint(grown)).toBe(fingerprint(opening));
+    // Growth inside the first three conversation turns does rotate the key — by design.
+    const rewritten = [opening[0], msg({ role: "user", text: "different opening" }), opening[2], opening[3]];
+    expect(fingerprint(rewritten)).not.toBe(fingerprint(opening));
+  });
+
+  it("folderName slugifies the first user turn and always carries a hash suffix", () => {
+    const history = [msg({ role: "user", text: "Fix the Build!" })];
+    const name = folderName(history);
+    expect(name.endsWith(`-${fingerprint(history).slice(0, 8)}`)).toBe(true);
+    expect(name.startsWith("fix-the-build-")).toBe(true);
+  });
+
+  it("folderName falls back to the bare digest when no user turn exists", () => {
+    const history = [msg({ role: "assistant", text: "only assistant" })];
+    const name = folderName(history);
+    expect(name).toBe(fingerprint(history).slice(0, 8));
+  });
+
+  it("countLeadingSystemMessages counts the contiguous system prefix", () => {
+    expect(countLeadingSystemMessages([msg({ role: "system", text: "a" }), msg({ role: "user", text: "b" })])).toBe(1);
+    expect(countLeadingSystemMessages([msg({ role: "user", text: "b" })])).toBe(0);
+    expect(countLeadingSystemMessages([msg({ role: "system", text: "a" })])).toBe(1);
+    expect(countLeadingSystemMessages([])).toBe(0);
+  });
+});
+
+describe("pruneForSummary", () => {
+  it("drops empty non-tool turns but keeps empty tool traffic and offload pointers out of the way", () => {
+    const history = [
+      msg({ role: "user", text: "q" }),
+      msg({ role: "assistant", text: "" }), // empty, no traffic → dropped
+      msg({ role: "assistant", text: "", calls: [{ name: "t" }] }), // empty but traffic → kept
+      msg({ role: "tool", text: "", results: [{ content: "[tool output offloaded — 99 bytes, content-hash abcd1234]" }] }), // pure pointer → dropped
+      msg({ role: "tool", text: "", results: [{ content: "real result" }] }), // real result → kept
+    ];
+    const pruned = pruneForSummary(history);
+    expect(pruned.droppedCount).toBe(2);
+    expect(pruned.kept).toHaveLength(3);
+  });
+
+  it("never mutates the input messages", () => {
+    const history = [msg({ role: "user", text: "q" }), msg({ role: "assistant", text: "" })];
+    const before = history.map(message => message.getText());
+    pruneForSummary(history);
+    expect(history.map(message => message.getText())).toEqual(before);
+    expect(history).toHaveLength(2);
+  });
+});
+
+describe("mergeStates", () => {
+  const respondMock = vi.fn(async () => ({ content: "merged" }));
+  const engine = { respond: respondMock } as unknown as LLM;
+
+  it("returns empty string for zero states without touching the model", async () => {
+    await expect(mergeStates(engine, [], signal)).resolves.toBe("");
+    expect(respondMock).not.toHaveBeenCalled();
+  });
+
+  it("passes a single non-empty state through untouched", async () => {
+    await expect(mergeStates(engine, ["  state one  ", ""], signal)).resolves.toBe("state one");
+    expect(respondMock).not.toHaveBeenCalled();
+  });
+
+  it("folds several states through one model call", async () => {
+    const merged = await mergeStates(engine, ["one", "two"], signal);
+    expect(merged).toBe("merged");
+    expect(respondMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("memoryNote", () => {
+  it("announces the vault state and archive paths the plugin maintains", () => {
+    const note = memoryNote(String.raw`C:\vault`, "fix-the-build-abcd1234", "abcd1234ef012345");
+    expect(note).toContain(String.raw`C:\vault\fix-the-build-abcd1234\state.md`);
+    expect(note).toContain(String.raw`C:\vault\.context-zipper-archive\abcd1234ef012345.jsonl`);
+  });
+});
+
+describe("summarize chunk stability", () => {
+  function makeEngine(sizes: Map<string, number>) {
+    const prompts: Array<string> = [];
+    const respondMock = vi.fn(async (chat: unknown) => {
+      const messages = (chat as { messages?: Array<{ getText(): string }> }).messages ?? [];
+      prompts.push(messages.length > 0 ? messages[0].getText() : "");
+      return { content: `partial ${prompts.length}` };
+    });
+    const engine = {
+      countTokens: vi.fn(async (text: string) => sizes.get(text) ?? 10),
+      getContextLength: vi.fn(async () => 1000),
+      applyPromptTemplate: vi.fn(async (chat: unknown) => chat),
+      respond: respondMock,
+    };
+    return { engine: engine as unknown as LLM, prompts, respondMock };
+  }
+
+  function keyRecordingCache() {
+    const keys: Array<string> = [];
+    const store = new Map<string, string>();
+    return {
+      keys,
+      cache: {
+        get: vi.fn(async (key: string) => store.get(key)),
+        set: vi.fn(async (key: string, value: string) => {
+          keys.push(key);
+          store.set(key, value);
+        }),
+      },
+    };
+  }
+
+  it("splits deterministically by token budget and keeps sealed chunk keys stable across growth", async () => {
+    // Each rendered single-message transcript gets a fixed fake size; budget 25 tokens per chunk.
+    const renderedOf = (messages: Array<ChatMessage>): string => renderTranscript(messages);
+    const sizes = new Map<string, number>();
+    const history = [
+      msg({ role: "user", text: "u1" }),
+      msg({ role: "assistant", text: "a1" }),
+      msg({ role: "user", text: "u2" }),
+      msg({ role: "assistant", text: "a2" }),
+      msg({ role: "user", text: "u3" }),
+    ];
+    const { engine, prompts } = makeEngine(sizes);
+    // Precompute the rendered form of each single-message chunk to size it.
+    for (const message of history) {
+      sizes.set(renderedOf([message]), 10);
+    }
+    const first = keyRecordingCache();
+    const result1 = await summarize(engine, history, { signal, cache: first.cache, chunkTokens: 25 });
+    // Greedy packing at 10 tokens/message vs a 25-token budget: [u1,a1], [u2,a2], [u3].
+    expect(result1.chunksTotal).toBe(3);
+    expect(prompts).toHaveLength(4); // 3 chunk summaries + 1 merge call
+
+    // Append-only growth: earlier chunks re-hit the cache; only the new material reaches the model.
+    const grown = [...history, msg({ role: "assistant", text: "a3" }), msg({ role: "user", text: "u4" })];
+    sizes.set(renderedOf([grown[5]]), 10);
+    sizes.set(renderedOf([grown[6]]), 10);
+    const second = keyRecordingCache();
+    const result2 = await summarize(engine, grown, { signal, cache: second.cache, chunkTokens: 25 });
+    expect(result2.chunksTotal).toBe(4); // [u1,a1], [u2,a2], [u3,a3], [a4,u4]
+    // Append-only growth never moves a sealed chunk: the sealed keys of the first run are a prefix
+    // of the grown run's keys. Only the final (still-open) chunk changes shape as the chat grows.
+    expect(second.keys.slice(0, first.keys.length - 1)).toEqual(first.keys.slice(0, first.keys.length - 1));
+  });
+
+  it("serves a repeated chunk from cache without another model call", async () => {
+    const renderedOf = (messages: Array<ChatMessage>): string => renderTranscript(messages);
+    const sizes = new Map<string, number>();
+    const history = [msg({ role: "user", text: "u1" }), msg({ role: "assistant", text: "a1" })];
+    for (const message of history) {
+      sizes.set(renderedOf([message]), 10);
+    }
+    const { engine, respondMock } = makeEngine(sizes);
+    const cache = keyRecordingCache();
+    await summarize(engine, history, { signal, cache: cache.cache, chunkTokens: 25 });
+    const callsAfterFirst = respondMock.mock.calls.length;
+    await summarize(engine, history, { signal, cache: cache.cache, chunkTokens: 25 });
+    const callsAfterSecond = respondMock.mock.calls.length;
+    expect(callsAfterSecond).toBe(callsAfterFirst); // cache hit → no extra model call
+  });
+});

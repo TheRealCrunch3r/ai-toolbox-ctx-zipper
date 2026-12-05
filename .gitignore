@@ -1,0 +1,12 @@
+node_modules/
+dist/
+.lmstudio/
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+.session_context/
+.tmp/
+
+# Editor/tooling backup files (e.g. replace_text_in_file creates *.ts.bak next to the source)
+*.bak

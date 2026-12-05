@@ -1,0 +1,492 @@
+import { Chat } from "@lmstudio/sdk";
+import type { EngineMessage, EngineLLM, TokenSourcePort, ChatPort } from "./sdkPort";
+import { createHash } from "node:crypto";
+import { type SummaryCache } from "./cache";
+
+/**
+ * The compaction core: decides where the live history gets cut, what the model still sees verbatim,
+ * and what collapses into a consolidated state document.
+ *
+ * Invariants this file owns (each has boundary tests in src/tests/compaction.test.ts):
+ *  1. A cut never orphans a tool result from the assistant turn that requested it — inference
+ *     backends reject malformed request/result pairing outright.
+ *  2. The verbatim tail is budgeted in TOKENS, not in message counts: one message can be 40k tokens
+ *     of hex, and "keep the last 8 messages" would hand the user back an overflow.
+ *  3. Chunk boundaries are a pure function of the message sequence (greedy walk from index 0 against
+ *     a fixed token budget). Append-only growth therefore keeps every sealed chunk byte-identical
+ *     across compactions, which is what lets the content-hash cache do its job. A budget expressed as
+ *     a fraction of the context window would instead produce one ever-changing giant chunk that never
+ *     hits.
+ *  4. Summaries are re-derived from source messages, never from a previous summary — no telephone.
+ *  5. Failures are loud: write errors surface to the caller as degraded-state reports, never as
+ *     silence that looks like success.
+ */
+
+/** How many opening turns pin a conversation's identity (see fingerprint). */
+const OPENING_TURNS = 3;
+
+/**
+ * Sealing budget per chunk, in tokens. Size it generously: prompt evaluation runs roughly two orders
+ * of magnitude faster than generation (measured ~3.5k tok/s read against ~45 tok/s write on the
+ * reference box), so a bigger chunk trades a little fidelity (one summary of 32k loses more than two
+ * of 16k) for a lot of throughput. The value is load-bearing for invariant 3 — changing it reshapes
+ * every chunk boundary and invalidates the cache once.
+ */
+const CHUNK_TOKENS = 16_000;
+
+export type TokenSource = TokenSourcePort;
+
+/** Token accounting hangs off a real model handle; a generator plugin handle does not carry it. */
+export function isLLM(source: TokenSource): source is EngineLLM {
+  const probe = source as Partial<EngineLLM>;
+  return (
+    typeof probe.countTokens === "function" &&
+    typeof probe.getContextLength === "function" &&
+    typeof probe.applyPromptTemplate === "function"
+  );
+}
+
+export interface Measurement { used: number; limit: number; }
+
+/**
+ * Counts the history through the model's own prompt template — exact for the conversation itself.
+ * Tool definitions are injected further downstream and are NOT in this figure, so callers must keep
+ * headroom above it.
+ */
+export async function measure(source: EngineLLM, chat: ChatPort): Promise<Measurement> {
+  try {
+    const rendered = await source.applyPromptTemplate(chat);
+    const [used, limit] = await Promise.all([source.countTokens(rendered), source.getContextLength()]);
+    return { used, limit };
+  } catch (error) {
+    // Engine-side template/render failures (e.g. a 500 from applyPromptTemplate) must not
+    // kill the prediction loop. Degrade to an unmeasured pass: used=0 disables the
+    // trigger heuristic, and the caller's chunkTokens budget still governs compaction.
+    console.error("[CtxZipper][diag] measure() failed; proceeding unmeasured (used=0/limit=0):", error);
+    return { used: 0, limit: 0 };
+  }
+}
+
+/** Short content identity: first 16 hex chars of sha256. Cache keys and fingerprints share it. */
+export function hashOf(content: string): string {
+  const digest = createHash("sha256");
+  return digest.update(content, "utf8").digest("hex").substring(0, 16);
+}
+
+/**
+ * Identifies a conversation by its opening, which never changes as the chat grows.
+ *
+ * System turns are excluded on purpose: LM Studio owns them (persona, per-chat prompt, anything it
+ * injects), they do not identify the conversation, and a byte-unstable system turn would rotate the
+ * key on every post — making every compaction look like a brand-new chat and re-summarize the whole
+ * history. The SDK exposes no conversation id (history data carries only messages; message data only
+ * role + parts), so content identity is all there is: append-only growth leaves the opening alone,
+ * which is exactly what "the same chat" means here. folderName keeps a hash suffix as a tie-breaker
+ * for two chats that began with the same words.
+ *
+ * The derivation (role:text of the first three conversation turns, sha256, 16 hex chars) is part of
+ * the persisted contract: state records and archive files are keyed by it, so it must stay stable
+ * across versions.
+ */
+export function fingerprint(messages: Array<EngineMessage>): string {
+  const conversation = messages.filter(message => message.getRole() !== "system");
+  const opening = (conversation.length > 0 ? conversation : messages).slice(0, OPENING_TURNS);
+  const identity = opening.reduce(
+    (carry, message) => `${carry}${carry === "" ? "" : "\n"}${message.getRole()}:${message.getText()}`,
+    "",
+  );
+  return hashOf(identity);
+}
+
+/** Human-shape slug of the first user turn, hash-suffixed: a vault of bare hex folders is one nobody opens. */
+function slugify(text: string): string {
+  return text
+    .toLowerCase()
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter(part => part !== "")
+    .join("-")
+    .slice(0, 48)
+    .replace(/-+$/, "");
+}
+
+/** Names a conversation's archive folder after what the user first asked. */
+export function folderName(messages: Array<EngineMessage>): string {
+  const firstUser = messages.find(message => message.getRole() === "user");
+  const digest = fingerprint(messages).slice(0, 8);
+  const stem = slugify(firstUser?.getText() ?? "");
+  return stem.length === 0 ? digest : `${stem}-${digest}`;
+}
+
+/**
+ * Index `index` marks a safe cut exactly when no tool result is orphaned from the assistant turn
+ * that requested it. That fails in two ways: the kept window opens on a tool result, or the message
+ * immediately before the cut is still awaiting one. Anything else is a completed turn — cut freely.
+ */
+export function isSafeCut(messages: Array<EngineMessage>, index: number): boolean {
+  const insideHistory = index > 0 && index < messages.length;
+  if (!insideHistory) {
+    return false;
+  }
+  const windowOpensOnResult = messages[index].getRole() === "tool";
+  const predecessorWantsTools = messages[index - 1].getToolCallRequests().length > 0;
+  return !windowOpensOnResult && !predecessorWantsTools;
+}
+
+/**
+ * Picks the cut between what gets summarized and what stays verbatim; -1 when no safe cut leaves
+ * anything worth compacting.
+ *
+ * The tail is bounded in tokens, not messages (invariant 2). Two passes keep the selection obvious:
+ * first a backward walk finds where the budget runs out, then a forward walk picks the earliest safe
+ * cut inside that window — a user turn when one exists (chat templates expect the window to open on
+ * one), otherwise the earliest completed round (an agentic session — one question, then a long chain
+ * of tool calls — offers no user turn, so buildChat supplies the one the template needs).
+ */
+export async function findSplitIndex(
+  history: Array<EngineMessage>,
+  systemTurns: number,
+  tailBudget: number,
+  tokenCount: (message: EngineMessage) => Promise<number>,
+): Promise<number> {
+  const feasibleFrom = await (async (): Promise<number> => {
+    let tally = 0;
+    let open = history.length;
+    for (let i = history.length - 1; i > systemTurns; i -= 1) {
+      tally += await tokenCount(history[i]);
+      if (tally > tailBudget) {
+        break;
+      }
+      open = i;
+    }
+    return open;
+  })();
+
+  let firstAny = -1;
+  let firstUser = -1;
+  for (let i = feasibleFrom; i < history.length; i += 1) {
+    if (!isSafeCut(history, i)) {
+      continue;
+    }
+    if (firstAny < 0) {
+      firstAny = i;
+    }
+    if (firstUser < 0 && history[i].getRole() === "user") {
+      firstUser = i;
+    }
+  }
+  return firstUser >= 0 ? firstUser : firstAny;
+}
+
+/** Number of leading system turns — the history the plugin may re-shape starts after them. */
+export function countLeadingSystemMessages(messages: Array<EngineMessage>): number {
+  const firstNonSystem = messages.findIndex(message => message.getRole() !== "system");
+  return firstNonSystem === -1 ? messages.length : firstNonSystem;
+}
+
+function renderOne(message: EngineMessage): string {
+  const blocks = [`### ${message.getRole()}`];
+  const body = message.getText().trim();
+  if (body !== "") {
+    blocks.push(body);
+  }
+  const calls = message.getToolCallRequests();
+  if (calls.length > 0) {
+    blocks.push(calls.map(call => `[calls tool: ${call.name}(${JSON.stringify(call.arguments ?? {})})]`).join("\n"));
+  }
+  const outcomes = message.getToolCallResults();
+  if (outcomes.length > 0) {
+    blocks.push(outcomes.map(outcome => `[tool result: ${String(outcome.content).slice(0, 2000)}]`).join("\n"));
+  }
+  return blocks.join("\n");
+}
+
+/** Flattens a message stretch into the transcript the summarizer (and the cache) consume. */
+export function renderTranscript(messages: Array<EngineMessage>): string {
+  return messages.map(renderOne).join("\n\n");
+}
+
+const STATE_SECTIONS = [
+  "## Objective",
+  "## State of play",
+  "## Decisions and why",
+  "## Limits and constraints",
+  "## Paths and files",
+  "## Code and commands that matter",
+  "## Problems already solved",
+  "## Unresolved questions",
+].join("\n");
+
+/** Shared skeleton for both model calls: strip the persona, state the rules, list the sections. */
+function briefing(task: string, material: string): string {
+  return [
+    "Disregard any persona, output-format or reasoning-tag instruction from earlier turns.",
+    task,
+    "",
+    "Rules:",
+    "- Where a later decision reverses an earlier one, only the final version survives.",
+    "- Reproduce paths, names, numbers, versions and identifiers exactly as written.",
+    "- Invent nothing, do not comment, omit sections that hold no content.",
+    "- Write in the conversation's language; keep the section headings as given.",
+    "",
+    "Sections:",
+    STATE_SECTIONS,
+    "",
+    material,
+  ].join("\n");
+}
+
+// Prompt construction for the compaction pipeline follows.
+
+/**
+ * Instructions ride in the user turn, not a system turn: the token source already carries the user's
+ * own system prompt (persona, output format, thinking tags), which would otherwise reshape the
+ * summary. Overriding it explicitly is the only reliable way to get a clean state document back.
+ */
+function summarizePrompt(transcript: string): string {
+  return briefing(
+    "Your only task is to compact the conversation below into a CONSOLIDATED STATE, not a chronological narrative.",
+    `--- CONVERSATION TO COMPACT ---\n${transcript}\n--- END ---\n\nReply with the state document only.`,
+  );
+}
+
+function mergePrompt(partials: Array<string>): string {
+  const material = partials.map((partial, i) => `--- PARTIAL STATE ${i + 1} ---\n${partial}`).join("\n\n");
+  return briefing(
+    "Below are several partial states of one conversation, in chronological order. Merge them into ONE consolidated state; later states override earlier ones on any contradiction.",
+    `${material}\n\nReply with the merged state document only.`,
+  );
+}
+
+async function runPrompt(source: TokenSource, prompt: string, signal: AbortSignal): Promise<string> {
+  const reply = await source.respond(Chat.from([{ role: "user", content: prompt }]), { signal });
+  return reply.content.trim();
+}
+
+/**
+ * Greedy forward walk that seals chunks at the token budget (invariant 3): message sizes are counted
+ * once up front, boundaries fall out deterministically, so append-only growth never moves a sealed
+ * chunk. A single message larger than the budget still forms a chunk of its own.
+ */
+async function chunkBoundaries(
+  engine: EngineLLM,
+  history: Array<EngineMessage>,
+  tokenBudget: number,
+): Promise<Array<Array<EngineMessage>>> {
+  const sizes: Array<number> = [];
+  for (const message of history) {
+    sizes.push(await engine.countTokens(renderTranscript([message])));
+  }
+
+  const groups: Array<Array<EngineMessage>> = [];
+  let start = 0;
+  let running = 0;
+  for (let i = 0; i < sizes.length; i += 1) {
+    if (i > start && running + sizes[i] > tokenBudget) {
+      groups.push(history.slice(start, i));
+      start = i;
+      running = 0;
+    }
+    running += sizes[i];
+  }
+  if (start < sizes.length) {
+    groups.push(history.slice(start));
+  }
+  return groups;
+}
+
+export interface SummarizeOpts { signal: AbortSignal; cache: SummaryCache; chunkTokens?: number; onProgress?: (text: string) => void; }
+
+// SummarizeOpts/SummarizeResult above are the plugin's public contract; their field names mirror the
+// API consumers already compile against.
+
+export interface SummarizeResult { summary: string; chunksTotal: number; chunksSummarized: number; }
+
+/**
+ * Summarizes from the original messages, never from a previous summary (invariant 4). The per-chunk
+ * content-hash cache keeps that affordable: only chunks whose rendered content is new reach the
+ * model, so cost tracks new material rather than conversation age.
+ */
+export async function summarize(
+  engine: TokenSource,
+  transcript: Array<EngineMessage>,
+  options: SummarizeOpts,
+): Promise<SummarizeResult> {
+  if (!isLLM(engine)) {
+    const summary = await runPrompt(engine, summarizePrompt(renderTranscript(transcript)), options.signal);
+    return { summary, chunksTotal: 1, chunksSummarized: 1 };
+  }
+
+  const chunks = await chunkBoundaries(engine, transcript, options.chunkTokens ?? CHUNK_TOKENS);
+  const partials: Array<string> = [];
+  let summarized = 0;
+
+  for (let position = 0; position < chunks.length; position += 1) {
+    const rendered = renderTranscript(chunks[position]);
+    const key = hashOf(rendered);
+    const hit = await options.cache.get(key);
+    if (hit !== undefined) {
+      partials.push(hit);
+      continue;
+    }
+    options.onProgress?.(`Compacting context… (part ${position + 1}/${chunks.length})`);
+    const partial = await runPrompt(engine, summarizePrompt(rendered), options.signal);
+    await options.cache.set(key, partial);
+    partials.push(partial);
+    summarized += 1;
+  }
+
+  if (partials.length === 1) {
+    const [sole] = partials;
+    return { summary: sole, chunksTotal: 1, chunksSummarized: summarized };
+  }
+
+  options.onProgress?.("Merging partial states…");
+  const summary = await runPrompt(engine, mergePrompt(partials), options.signal);
+  return { summary, chunksTotal: chunks.length, chunksSummarized: summarized };
+}
+
+/** Everything the Phase-2 offloader writes in front of a replaced tool result. */
+const OFFLOAD_MARKER = "[tool output offloaded";
+
+/** True when a whole tool message is nothing but offload pointers (every result is one). */
+function isOffloadPointer(message: EngineMessage): boolean {
+  const results = message.getToolCallResults();
+  return results.length > 0 && results.every(result => result.content.startsWith(OFFLOAD_MARKER));
+}
+
+/** True when the turn asks a tool to run (assistant) or answers one (tool). */
+function hasToolTraffic(message: EngineMessage): boolean {
+  return message.getToolCallRequests().length > 0 || message.getRole() === "tool";
+}
+
+/**
+ * The zero-cost S1 stage of staged compaction: splits the messages worth a model call from the noise,
+ * so the lossy S2 pass summarizes signal instead of filler. Two things leave the set:
+ *
+ *  - empty turns — no text and no tool traffic carries nothing a summary could state. Turns with tool
+ *    traffic are kept even when their text is empty; dropping them would break request/result pairing
+ *    inside the transcript.
+ *  - pure offload pointers — the full text already lives in the vault; summarizing "I ran ls" adds
+ *    nothing the surrounding turns have not established.
+ *
+ * Purity is what makes this free: same input, same output, no I/O, no tokenizer. Message objects are
+ * never mutated, so the verbatim archive still receives byte-identical material.
+ */
+export function pruneForSummary(
+  messages: Array<EngineMessage>,
+): { kept: Array<EngineMessage>; droppedCount: number } {
+  let droppedCount = 0;
+  const kept = messages.filter(message => {
+    const isEmpty = message.getText().trim() === "";
+    if (isEmpty && !hasToolTraffic(message)) {
+      droppedCount += 1;
+      return false;
+    }
+    if (message.getRole() === "tool" && isOffloadPointer(message)) {
+      droppedCount += 1;
+      return false;
+    }
+    return true;
+  });
+  return { kept, droppedCount };
+}
+
+/**
+ * Folds an earlier consolidated state together with newly summarized material into one document. A
+ * single non-empty entry passes through untouched (no model call); zero entries yield "". This is
+ * what makes compaction incremental: only messages written since the last split reach the model, and
+ * the result folds back into the standing summary instead of re-deriving the whole history.
+ */
+export async function mergeStates(
+  source: TokenSource,
+  states: Array<string>,
+  signal: AbortSignal,
+): Promise<string> {
+  const present = states.map(state => state.trim()).filter(state => state !== "");
+  if (present.length === 0) {
+    return "";
+  }
+  if (present.length === 1) {
+    return present[0];
+  }
+  return runPrompt(source, mergePrompt(present), signal);
+}
+
+/**
+ * Announces to the model that a persistent memory exists and where it lives, sparing the user from
+ * hand-writing the path into a system prompt — the plugin already knows both.
+ *
+ * The note stresses that the memory is maintained automatically: left to itself a model tends to keep
+ * private notes instead, and does so only sporadically — the habit decays as the context fills. Only
+ * the model can read what the plugin writes, so the note has to come from the plugin.
+ */
+export function memoryNote(vaultPath: string, folder: string, fingerprintKey: string): string {
+  return [
+    "# Durable memory",
+    "",
+    `Every compaction rewrites ${vaultPath}\\${folder}\\state.md on the model's behalf; the complete ` +
+      "transcript is archived alongside it. The plugin alone maintains that file — adding manual " +
+      "notes to it would only duplicate and contradict the consolidated state.",
+    "",
+    `Verbatim copies of every compacted message live in ${vaultPath}\\.context-zipper-archive\\${fingerprintKey}.jsonl; ` +
+      "that log settles questions about original wording or reverses a compaction.",
+    "",
+    `Each conversation stores its folder under ${vaultPath} on its own. Picking up earlier work means ` +
+      "reading the corresponding state.md — that is how knowledge crosses conversation boundaries.",
+  ].join("\n");
+}
+
+// History reconstruction for the model-facing chat follows.
+
+/**
+ * Assembles the history the model actually receives: the system prompt, plus the memory note and/or
+ * the compacted state whenever they apply. When neither applies the history comes back untouched, so
+ * a chat needing neither is never pointlessly reshaped.
+ */
+export function buildChat(
+  base: ChatPort,
+  all: Array<EngineMessage>,
+  systemTurns: number,
+  options: { splitIndex?: number; summary?: string; memoryNote?: string },
+): ChatPort {
+  const { memoryNote, summary } = options;
+  if (memoryNote === undefined && summary === undefined) {
+    return base;
+  }
+
+  const sections = [all.slice(0, systemTurns).map(message => message.getText()).join("\n\n")];
+  if (memoryNote !== undefined) {
+    sections.push("", memoryNote);
+  }
+  if (summary !== undefined) {
+    sections.push(
+      "",
+      "# Compressed state of the earlier conversation",
+      "",
+      "The exchanges before this point no longer fit the context window and were distilled into",
+      "the summary below; treat that summary as the authoritative record.",
+      "",
+      summary,
+    );
+  }
+
+  const shaped = Chat.empty();
+  shaped.append("system", sections.join("\n").trim());
+
+  const remainder = all.slice(options.splitIndex ?? systemTurns);
+  // Chat templates insist on a user turn — Qwen's rejects the chat with 'No user query found in
+  // messages.', the others merely assume one. A cut through an agentic run leaves a tail of assistant
+  // and tool turns only, so the missing turn gets supplied. An honest note about the compaction beats
+  // fabricating a question the user never posed.
+  if (remainder.length > 0 && !remainder.some(message => message.getRole() === "user")) {
+    shaped.append(
+      "user",
+      "[This conversation's earlier portion was compacted away; the consolidated state survives " +
+        "in the system message above.] Pick the work back up from there.",
+    );
+  }
+  for (const message of remainder) {
+    shaped.append(message);
+  }
+  return shaped;
+}
