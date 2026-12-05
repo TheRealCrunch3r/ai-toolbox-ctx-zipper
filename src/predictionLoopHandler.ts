@@ -90,7 +90,7 @@ export async function handlePredictionLoop(ctl: LoopHandlerControllerPort) {
   }
 
   const maxToolResultTokens = ctl.getPluginConfig(configSchematics).get<number>("maxToolResultTokens");
-  const budget = await toolBudget(source, prepared.chat);
+  const budget = await toolBudget(source, prepared.chat, prepared.ctx);
 
   // And once more right before the live window opens: aborting is cheap here, mid-round it costs a
   // logged "Generation failed".
@@ -174,7 +174,7 @@ export async function handlePredictionLoop(ctl: LoopHandlerControllerPort) {
  * tokens on every single request. The reserve below is a guess at their weight, and a deliberately
  * generous one: overestimating costs a little verbatim tool output, underestimating costs the reply.
  */
-async function toolBudget(source: TokenSource, chat: Chat): Promise<number> {
+async function toolBudget(source: TokenSource, chat: Chat, pre?: Measurement): Promise<number> {
   if (!isLLM(source)) {
     return 4000;
   }
@@ -182,7 +182,11 @@ async function toolBudget(source: TokenSource, chat: Chat): Promise<number> {
   // agentic reply is many rounds of thinking plus tool calls, not one paragraph. Too thin and the
   // model runs out of room mid-tool-call, truncating it into a ToolCallRequestError. Overestimating
   // only costs some verbatim tool output; underestimating costs the reply.
-  const { used, limit } = await measure(source, chat);
+  // `pre` is the measurement prepareChat already took of this exact chat object (its `before` on
+  // the no-compaction paths, its `after` once compaction ran); re-measuring here would be a second
+  // full applyPromptTemplate + countTokens pass for identical numbers. Only the degraded path
+  // (compaction threw, no ctx travels) pays for a fresh measurement.
+  const { used, limit } = pre ?? (await measure(source, chat));
   const reserve = Math.max(8000, Math.floor(limit * 0.25));
   return Math.max(0, limit - used - reserve);
 }
@@ -376,7 +380,7 @@ async function prepareChat(
       if (storeDegraded) {
         console.log("[CtxZipper][diag] Archive store DEGRADED: " + (stored.reason ?? "unknown"));
       } else if (storePaused) {
-        console.log(`[CtxZipper][diag] Retention: archive paused for ${key} at the ${(50 * 1024 * 1024) / (1024 * 1024)}-MiB cap`);
+        console.log(`[CtxZipper][diag] Retention: archive paused for ${key} at the ${Math.round(MAX_STORE_BYTES / (1024 * 1024))}-MiB cap`);
       }
     }
 

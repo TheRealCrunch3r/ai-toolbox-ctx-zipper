@@ -272,10 +272,13 @@ async function chunkBoundaries(
   history: Array<EngineMessage>,
   tokenBudget: number,
 ): Promise<Array<Array<EngineMessage>>> {
-  const sizes: Array<number> = [];
-  for (const message of history) {
-    sizes.push(await engine.countTokens(renderTranscript([message])));
-  }
+  // Counted in parallel: Promise.all preserves input order, so sizes stay aligned with
+  // `history` and the boundary walk below remains a deterministic function of the
+  // message sequence (invariant 3). Sequential awaiting here serialized one engine
+  // round-trip per message for no correctness gain.
+  const sizes: Array<number> = await Promise.all(
+    history.map(message => engine.countTokens(renderTranscript([message]))),
+  );
 
   const groups: Array<Array<EngineMessage>> = [];
   let start = 0;

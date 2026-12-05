@@ -37,6 +37,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Note: no conversation is expected to reach the 50 MiB cap during normal use; the paused branch is covered by design (pause-before-delete).
 - **Regression coverage landed** (`src/tests/archiveStore.test.ts`, vitest): the paused branch is now test-verified — cap hit returns `{ ok: true, paused: true, appended: 0 }` with the file byte-identical, empty passes never pause, and appending resumes once under the cap. The cap is exercised via a `fs/promises` mock that fakes `stat` for the designated store file (no 50 MiB writes in the test run).
 
+## [0.1.1] - 2026-12-05
+
+### Performance
+
+- `toolBudget()` reuses the measurement `prepareChat` already took of the exact chat object it returns (new optional `pre?: Measurement` parameter, call site passes `prepared.ctx`) — removes one full `applyPromptTemplate + countTokens` pass per turn. Only the degraded compaction-failure path (no measurement available) takes a fresh one.
+- Chunk-boundary detection in `compaction.ts` now runs via order-preserving `Promise.all` — deterministic chunk boundaries unchanged, less idle time while scanning the delta.
+
+### Fixed
+
+- Retention-cap diagnostic logs derive the MiB number from `MAX_STORE_BYTES` (`Math.round(MAX_STORE_BYTES / (1024 * 1024))`) instead of a hardcoded literal — both "archive paused" log lines stay truthful if the cap constant ever changes.
+
 ## [0.1.0]
 
 ### Added
