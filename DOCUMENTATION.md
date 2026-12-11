@@ -1,0 +1,85 @@
+# Documentation — ai-toolbox-ctx-zipper
+
+User-facing behavior: what compaction does to your chat, how reversibility works, retention limits, solo
+vs two-plugin operation, and how to verify everything. Settings live in [SETTINGS_REFERENCE.md](SETTINGS_REFERENCE.md), internals in [ARCHITECTURE.md](ARCHITECTURE.md).
+
+## What this plugin does
+
+ctx-zipper watches every generation-loop iteration and, once the conversation fills
+`triggerPercent` of the model's context window, compresses what would be sent — **in place**, so the chat
+continues instead of hitting the hard wall. The UI still shows every message; only the prompt is shortened.
+
+## Reversible compaction
+
+One fixed order: **archive first, offload second, summarize last.** Every stage writes what the next reads.
+
+1. **Verbatim archive** — every compacted message is appended to a JSONL log per conversation under the
+   plugin data area (`.context-zipper-archive\`), deduplicated by `index`/`seq`. The log is the single
+   source of truth for undo/restore: corrupt or incompatible entries are dropped, never merged into the chat.
+2. **Tool offloading** — tool results above 8000 bytes leave the context *before measurement*: written to
+   `<content-hash>.txt` in `.context-zipper-offload\`, replaced in-context by a pointer with preview. The
+   content hash is the file name: identical content collapses to one copy; two chats reading the same bytes
+   share one file.
+3. **Summarization** — only what survived archive and offload gets summarized, measured against what will
+   actually be sent. Staged compaction (P3, default on) prunes empty turns and offloaded results first at
+   zero model cost; if that drops under threshold, the lossy summarization round is skipped entirely.
+
+State documents carry **decisions/state/constraints only** — no process narrative: exploratory steps, failed
+attempts and dead ends are dropped unless they explain a decision or constraint that survived (v0.1.2 rule,
+pinned by contract tests). Final versions win over earlier ones; exact identifiers are reproduced verbatim.
+
+## Retention caps — pause, not delete
+
+| Store | Cap | Over-cap behavior |
+|---|---|---|
+| Offload store `.context-zipper-offload\` | 50 MiB (shared) | Oldest-`mtime` file evicted first; every removal logged (`Retention:` in the server log). Pointer previews keep enough context that eviction is survivable. |
+| Transcript archive `.context-zipper-archive\` | 50 MiB **per conversation** | **Never pruned.** A store at the cap pauses archiving for that chat: `{ ok: true, paused: true }`, status suffix `· archive paused at the 50-MiB cap` (takes precedence over `archive degraded`). Appending resumes automatically once under the cap. Rationale: the archive is the only verbatim copy of "what was actually said" — losing it silently would break reversibility, so the system degrades loudly instead. |
+
+No conversation reaches 50 MiB in normal use; the pause branch is regression-tested with a faked `stat`
+(no real 50-MiB writes in tests).
+
+## Solo vs two-plugin operation
+
+**Solo (this plugin only):** a full standalone context compressor — safe cuts never split tool
+request/result, tail budgeted verbatim in tokens, noisy errors instead of silent trimming. Users without
+tools get the whole feature set. With tools from any source:
+
+1. `maxToolResultTokens` gives a rough per-result ceiling only; fine-grained shape preservation with shared
+   turn budget (TIER-2 governor) comes from ai_toolbox.
+2. The trigger measurement does not count tool schemas, so the reserve stays at the conservative
+   `max(8k, 25 %)` instead of a deterministic overhead projection (phase-2: `toolSchemaReserveTokens`).
+
+**Two-plugin setup:** ai_toolbox v1.9.26+ supplies tools and measures schema overhead exactly; ctx-zipper owns the loop
+and compacts in place. Neither plugin can do both jobs alone — LM Studio core forbids a tools-provider +
+`predictionLoopHandler` pair inside one plugin (boot crash, verified 21.08.).
+
+## In-chat reporting
+
+- `showStatus` (default on): short before/after line per compaction — tokens in/out, plus retention suffixes
+  (`archive paused at the 50-MiB cap`, `archive degraded`).
+- `showStats` (default on): one footer line under every reply — context usage % + generation speed; label
+  amber near 85% of the window, red past ~95%.
+
+## Verification checklist (before "GO for two-plugin operation")
+
+1. Server log shows `Tool use session: opened=true tools=N` with **N > 0** and N ≈ number of active
+   ai_toolbox tools — proves foreign-tool pass-through works (experimental SDK API).
+2. A small agentic loop survives a compaction without tool-pairing errors (`isSafeCut`).
+3. SDK ^1.5.0 on both sides boots side by side without conflict.
+4. `[CtxZipper][diag]` lines in `%USERPROFILE%/.lmstudio/server-logs/…` confirm offload events, retention
+   messages and — if a measure ever fails — the observable degradation fallback.
+
+## Failure behavior (noisy by design)
+
+Refused tool session → loud status line + tool-less reply, not a crash. Transport failure before visible
+output → exactly one retry, then user-facing phrasing. Overflow/malformed-tool-call errors after visible
+output → phrased for the user and swallowed. `measure()` engine-500 → unmeasured pass with `[CtxZipper][diag] measure() failed`; compaction still governed by `chunkTokens`.
+
+## Phase 2 (only if live verification demands it)
+
+- `toolBudget()` reserve override fed by ai_toolbox's exact overhead measurement
+  (`ai_toolbox.contextualizedTools`), replacing the 25% estimate.
+- Governor semantics alignment: ai_toolbox `contextGuardToolResultCap` ↔ here `maxToolResultTokens`.
+
+---
+*Gates at last verification (11.12.2026): typecheck ✅ · lint ✅ · build ✅ · vitest 3 files / 40 tests green.*

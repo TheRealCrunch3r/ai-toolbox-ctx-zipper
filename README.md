@@ -1,16 +1,21 @@
-# ai-toolbox-ctx-zipper
+<div align="center">
+<b>English</b> · <a href="README.de.md">Deutsch</a> · <a href="README.es.md">Español</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.zh-TW.md">繁體中文</a><br/>
+<h1>Ctx-Zipper — In-Place Context Compaction for Local LLMs in LM Studio</h1><hr/>
+<b>The compaction half of the two-plugin setup.</b> `ai_toolbox` provides the tools (117); this plugin owns the prediction loop and compresses the context <b>in place</b>, so a chat keeps running past the context-limit wall.<br/>Reversible compaction · safe cuts that never split tool pairs · KV-cache-friendly summaries — fully local, no cloud required.
+<br/><a href="#"><img src="https://img.shields.io/badge/version-v0.1.2-2f80ed?style=plastic" alt="version v0.1.2"/></a> <a href="#solo-operation-this-plugin-only"><img src="https://img.shields.io/badge/tools-0%20by%20design-7c3aed?style=plastic" alt="tools 0 by design — tool-less companion plugin"/></a> <a href="#"><img src="https://img.shields.io/badge/tests-40%20green%20%C2%B7%203%20suites-3fb950?style=plastic" alt="tests 40 green · 3 suites"/></a> <a href="#"><img src="https://img.shields.io/badge/LM%20Studio-plugin-e84393?style=plastic" alt="LM Studio plugin"/></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/TheRealCrunch3r/ai-toolbox-ctx-zipper?style=plastic" alt="license MIT (live-verified from LICENSE)"/></a> <a href="#"><img src="https://img.shields.io/badge/runtime-Node%20%E2%89%A5%2020-83cd29?style=plastic&logo=node.js" alt="runtime Node ≥ 20"/></a><br/>
+<b>Docs:</b> <a href="DOCUMENTATION.md">Documentation</a> · <a href="QUICK_START.md">Quick Start</a> · <a href="ARCHITECTURE.md">Architecture</a> · <a href="SETTINGS_REFERENCE.md">Settings Reference</a> · <a href="CHANGELOG.md">Changelog</a><br/>
+<a href="CONTRIBUTING.md">Contributing</a> · <a href="SECURITY.md">Security</a> · <a href="GLOSSARY.md">Glossary</a><br/>
+<br>
+<b>🚀 Easy install:</b> <code>npm run install-plugin  (lms dev --install -y)</code> OR copy the <b>dist/</b> folder into your LM Studio plugins directory<br/>
+</div>
 
-**Second plugin of a two-plugin setup:** `ai_toolbox` is the tool provider (117 tools), this plugin owns
-the prediction loop and compresses the context **in place**, so a chat can keep running past the
-context-limit wall. LM Studio core forbids a tools-provider + predictionLoopHandler pair inside one
-plugin (boot crash, verified 21.08.) — hence two packages, coupled at runtime via `startToolUseSession`.
+`v0.1.2` · `40 tests green (3 suites)` · `5 locales` · `MIT` · `Node 20+` · companion of [`ai_toolbox` v1.9.26](https://github.com/TheRealCrunch3r/ai-toolbox)
 
 ## Role in the setup
 
 - `pullHistory()` delivers a **copy** of the chat history; this plugin decides what actually reaches the
   model (`source.respond` / `source.act`). The UI still shows every message — only the prompt is
-  shortened. That makes "continue after the gun" possible, unlike ai_toolbox's observer mode
-  (ContextGuard).
+  shortened. That makes "continue after the gun" possible, unlike ai_toolbox's observer mode (ContextGuard).
 - Safe cuts never split a tool request from its result; the tail is budgeted in **tokens**, not messages;
   chunked summaries with content-hash cache + stable prefix (KV-cache friendly).
 
@@ -46,16 +51,23 @@ With tools (from any source) two limitations remain compared to two-plugin opera
 
 ## Recommended settings (qwen3.8-27b@q4_k_m, 128k window)
 
-**Scope (since 11.12):** every field is registered **app-wide** (`withGlobalConfigSchematics`, the ai_toolbox Option-A pattern) — one shared value across all chats and restarts, read through `getGlobalPluginConfig`. Values saved under the old per-chat registration do NOT migrate; fields start from the defaults below until touched again.
+**Scope (since 11.12):** every field is registered **app-wide** (`withGlobalConfigSchematics`, the ai_toolbox Option-A pattern) — one shared value across all chats and restarts, read through `getGlobalPluginConfig`. Values saved under the old per-chat registration do NOT migrate; fields start from the defaults until touched again.
 
-| Field | Default | Recommendation | Note |
-|---|---|---|---|
-| `triggerPercent` | 0.6 | **0.6** | Measurement does NOT count tool schemas; reserve `max(8k, 25%)=32k` covers reply+schema (~17–18k est. tokens for the 64.7k-char ai_toolbox schema) |
-| `keepRecentTokens` | 6000 | **6000** | Last tool exchange verbatim; raise only if details are lost from the tail |
-| `chunkTokens` | 16000 | **16000** | Reading is ~75× cheaper than writing → don't shrink without a fidelity problem |
-| `maxToolResultTokens` | 4000 | **4000–8000** | Against individual files blowing the whole window on their own |
-| `vaultPath` | empty | optional | Obsidian vault for transcript + state at every compaction |
-| `showStatus` | true | true | Before/after line in chat |
+All eight fields with ranges, defaults and recommendations → **[SETTINGS_REFERENCE.md](SETTINGS_REFERENCE.md)**. The headline numbers: `triggerPercent` **0.6** · `keepRecentTokens` **6000** · `chunkTokens` **16000** · `stagedCompaction` **on** · `maxToolResultTokens` **4000–8000** · `vaultPath` empty (opt-in disk archive) · `showStatus` / `showStats` **on**.
+
+## Reversible Compaction
+The compaction pipeline keeps a single order: **archive first, offload second, summarize last.** Every stage writes what the next one reads, so the chat can always be restored — even long after it has outgrown its window.
+1. **Verbatim archive** (`archiveStore`): every compacted message is appended to a JSONL log under the plugin data area (`.context-zipper-archive\`) and deduplicated by `index`/`seq`. That log is the single source of truth for undo and restore; corrupt or incompatible entries are dropped, never merged into the chat.
+2. **Tool offloading** (`toolOffload`): tool results above 8000 bytes leave the context before measurement — written to `<hash>.txt`, replaced by a pointer with preview. The content hash is the file name: identical content collapses to one copy, and two different chats that read the same bytes share one file instead of duplicating it.
+3. **Summarization** (`compaction`): summarizes only what survives archive and offload, measuring against what will actually be sent — so "why was this still compacted?" stops being a question worth asking.
+
+**Retention:** the offload store (.context-zipper-offload\) is capped at 50 MiB; when the next write pushes past it, the file with the oldest `mtime` leaves first, and every removal is logged (`Retention:` in the server log) instead of disappearing silently. The verbatim transcript archive carries the same 50-MiB ceiling per conversation — but because its records are the only verbatim copy "what was actually said", an over-cap store is never pruned: archiving pauses for that chat, and the status line reports `archive paused at the 50-MiB cap` until it ages back under. Full behavior notes → [DOCUMENTATION.md](DOCUMENTATION.md).
+
+## Quick Start (2 minutes)
+
+1. **Install** — `npm run install-plugin` from this repo, or drop the built folder into your LM Studio plugins directory
+2. **Configure** — defaults are the recommended preset; only touch `vaultPath` if you want on-disk archives → [QUICK_START.md](QUICK_START.md)
+3. **Chat** — watch the stats footer and the compaction status line as a long session approaches its window
 
 ## Development
 
@@ -74,16 +86,12 @@ No test canon of its own: gate discipline stays with ai_toolbox.
 2. A small agentic loop survives a compaction without tool-pairing errors (`isSafeCut`).
 3. SDK ^1.5.0 (this plugin) and ai_toolbox (^1.5.0) boot side by side without conflict.
 
-## Reversible Compaction
-The compaction pipeline keeps a single order: **archive first, offload second, summarize last.** Every stage writes what the next one reads, so the chat can always be restored — even long after it has outgrown its window.
-1. **Verbatim archive** (`archiveStore`): every compacted message is appended to a JSONL log under the plugin data area (`.context-zipper-archive\`) and deduplicated by `index`/`seq`. That log is the single source of truth for undo and restore; corrupt or incompatible entries are dropped, never merged into the chat.
-2. **Tool offloading** (`toolOffload`): tool results above 8000 bytes leave the context before measurement — written to `<hash>.txt`, replaced by a pointer with preview. The content hash is the file name: identical content collapses to one copy, and two different chats that read the same bytes share one file instead of duplicating it.
-3. **Summarization** (`compaction`): summarizes only what survives archive and offload, measuring against what will actually be sent — so "why was this still compacted?" stops being a question worth asking.
-
-**Retention:** the offload store (.context-zipper-offload\) is capped at 50 MiB; when the next write pushes past it, the file with the oldest `mtime` leaves first, and every removal is logged (`Retention:` in the server log) instead of disappearing silently. The verbatim transcript archive (the per-conversation JSONL store behind Reversible Compaction) carries the same 50-MiB ceiling per conversation — but because its records are the only verbatim copy "what was actually said", an over-cap store is never pruned: archiving pauses for that chat, and the status line reports `archive paused at the 50-MiB cap` until it ages back under.
-
 ## Phase 2 (after live verification, only if necessary)
 
 - Config override for the reserve in `toolBudget()` — fed by ai_toolbox's exact overhead measurement
   rather than the 25 % estimate; driven by `ai_toolbox.contextualizedTools` when available.
 - Align governor semantics (ai_toolbox `contextGuardToolResultCap` ↔ here `maxToolResultTokens`).
+
+## Release notes
+
+Version history → [RELEASE_NOTES.md](RELEASE_NOTES.md) · detailed log in Keep-a-Changelog format → [CHANGELOG.md](CHANGELOG.md). Latest: **v0.1.2** (tighter state-document prompts, prompt-structure contract tests); app-wide settings scope landed 11.12 after v0.1.2.

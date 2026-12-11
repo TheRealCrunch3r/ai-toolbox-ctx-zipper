@@ -1,0 +1,43 @@
+# Glossary — ai-toolbox-ctx-zipper
+
+Terms used across the ctx-zipper docs and server logs. Behavior details → [DOCUMENTATION.md](DOCUMENTATION.md), internals → [ARCHITECTURE.md](ARCHITECTURE.md).
+
+## Core terms
+
+| Term | Definition |
+|---|---|
+| **Safe cut** (`isSafeCut`) | A compaction boundary that never splits a tool request from its result. System messages are a hard floor; user-boundary cuts preferred; fallbacks return `-1` (no cut) rather than an unsafe one. |
+| **Tail budget** (`keepRecentTokens`) | The verbatim, never-summarized end of the conversation — counted in **tokens**, not messages, because a single tool result can outweigh forty ordinary replies. Default 6000. |
+| **State document** | The consolidated note summarizer output: decisions/state/constraints only, no process narrative; final versions win over earlier ones; exact identifiers reproduced verbatim. Written per compaction (next to the transcript when `vaultPath` is set). |
+| **Offload pointer** (`toolOffload`) | In-context replacement for a tool result above 8000 bytes: a short preview + reference into `.context-zipper-offload\`. The full content lives in `<content-hash>.txt` — hash = filename, so identical content collapses to one shared copy. |
+| **Staged compaction** (P3, `stagedCompaction`) | Zero-cost pre-pass that removes empty turns and offloaded tool results *before* LLM summarization; if pruning drops the prompt under threshold, the lossy round is skipped entirely. Default on. |
+| **Prediction-loop takeover** | The SDK hook `predictionLoopHandler` firing on every generation-loop iteration — including intervening model calls of a running tool round — which is the only place compression can take effect inside a session before the host hard-stops at the window limit. |
+| **KV-prefix stability** | Sealed-chunk summary cache keys derive from content hashes and stay prefix-stable across append-only history growth, so the shared prompt prefix survives between compactions and the KV-cache stays warm; a cache hit suppresses the model call. |
+| **Unmeasured pass** | Degradation when `measure()` hits an engine-side failure (e.g. Jinja 500): `{ used: 0, limit: 0 }`, trigger heuristic no-ops, compaction still governed by `chunkTokens`; observable via `[CtxZipper][diag] measure() failed`. |
+| **Tool session** (`startToolUseSession`) | Experimental SDK API through which ctx-zipper passes *foreign* tools (e.g. ai_toolbox's) through at runtime; refusal degrades loudly to a tool-less reply, zero-tool sessions are flagged. |
+| **Reserve** | Trigger head-room when tool schemas aren't counted in the measurement: `max(8k tokens, 25 % of window)` — conservative until phase-2 feeds ai_toolbox's exact overhead density (`toolSchemaReserveTokens`). |
+| **Observer mode vs in-place** | ai_toolbox's ContextGuard only observes and warns; ctx-zipper rewrites what actually reaches the model ("continue after the gun"). UI always shows every message either way. |
+
+## Store & retention terms
+
+| Term | Definition |
+|---|---|
+| **Verbatim archive** (`.context-zipper-archive\`) | Per-conversation JSONL log of every compacted message, deduped by `index`/`seq`; single source of truth for undo/restore. Capped 50 MiB per conversation — **paused, never pruned**; status suffix `archive paused at the 50-MiB cap`. |
+| **Offload store** (`.context-zipper-offload\`) | Shared content-hash store for offloaded tool results; capped 50 MiB shared, oldest-`mtime` eviction first, every removal logged (`Retention:`). |
+| **Pause-not-delete** | Over-cap archive stores pause archiving for that chat instead of evicting records — the only verbatim copy is never silently lost. Regression-tested with a faked `stat`. |
+
+## Gates & canon stamps
+
+- **Gates (this repo):** `npm run typecheck` · `npm run lint` · `npm run build` · `npm test` (vitest). Last verified green 11.12.2026 — 3 files / 40 tests (compaction 24, archiveStore 4, sdkPort.boundary 12).
+- **Canon:** the large regression suite lives with [ai_toolbox](https://github.com/TheRealCrunch3r/ai-toolbox) (v1.9.26: 93 suites / 1376 green); ctx-zipper has no canon of its own — gate discipline stays there.
+- **SDK contract:** `@lmstudio/sdk` ^1.5.0 on both sides; verified v1.5.0 facts pinned in code comments (`respond()` accepts callbacks + abort signal only, no per-call generation parameters).
+
+## Version stamps
+
+| Stamp | Meaning |
+|---|---|
+| **v0.1.2** (2026-12-05) | Tighter state-document prompts, pinned SDK/loop constraints as comments, prompt-structure contract tests. Current release (`manifest.json` revision 1). |
+| **Global scope (11.12)** | Settings registered app-wide via `withGlobalConfigSchematics`, read through `getGlobalPluginConfig`; no per-chat migration — post-0.1.2, unreleased. |
+
+**P-numbers** (P3 staged compaction, P4 SDK decoupling, P4b retention cap) are provenance tags from the
+design arcs recorded in [CHANGELOG.md](CHANGELOG.md).

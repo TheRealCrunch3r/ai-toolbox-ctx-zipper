@@ -1,0 +1,85 @@
+# Architecture — ai-toolbox-ctx-zipper
+
+Deep dive into how ctx-zipper compacts a chat in place. User-facing behavior lives in
+[DOCUMENTATION.md](DOCUMENTATION.md); every setting is documented in [SETTINGS_REFERENCE.md](SETTINGS_REFERENCE.md).
+
+## Module map (`src/`)
+
+| File | Responsibility |
+|---|---|
+| `index.ts` | Plugin entry: registers the prediction-loop handler and config schematics via `context.withGlobalConfigSchematics` (global/app-wide, since 11.12) |
+| `predictionLoopHandler.ts` | The takeover point — runs on **every iteration** of the generation loop, including the intervening model calls of a running tool round; orchestrates measure → prepareChat → compact/respond/act |
+| `compaction.ts` | Compaction engine: measurement (`measure()`), split selection (`findSplitIndex`), state-document summarization + merge, sequential S2 chunk loop |
+| `archiveStore.ts` | Verbatim JSONL transcript store per conversation; dedup by `index`/`seq`; 50-MiB cap with **pause-not-delete** semantics (`MAX_STORE_BYTES = 50 * 1024 * 1024`) |
+| `toolOffload.ts` | Tool results above 8000 bytes leave the context before measurement — written to `<content-hash>.txt`, replaced by a pointer with preview; shared, deduplicated store capped at 50 MiB with mtime-based eviction (`Retention:` log lines) |
+| `toolCap.ts` | Per-tool reply ceiling (`maxToolResultTokens`) applied **before** the model sees a result — compaction runs ahead of the reply, not inside it |
+| `cache.ts` | Chunk-summary cache keyed by content hash; sealed-chunk keys stay prefix-stable across append-only growth; cache hits suppress repeat model calls (verified: `b2.calls === 0`) |
+| `sdkPort.ts` | Structural port layer over the SDK — see below |
+
+## The prediction-loop takeover
+
+LM Studio core forbids tools-provider + `predictionLoopHandler` inside one plugin (boot crash, verified
+21.08.) — hence two packages. `pullHistory()` delivers a **copy**; this handler decides what actually
+reaches the model via `source.respond` / `source.act`. The UI keeps showing every message; only the
+prompt is shortened. Because the hook fires mid-loop (including between tool rounds), compression takes
+effect *inside* a session, before the host stops hard at the window limit — evidence LOG_1: FULL STOPs
+at 128,247 / 130,205 / 131,855 tokens on a 128k-window run.
+
+Foreign tools are passed through at runtime via `startToolUseSession` (experimental SDK API). A refused
+session degrades to a tool-less reply with a loud status line; a session that opens but offers zero tools
+is flagged, never passed off as success.
+
+## Safe-cut rules (`isSafeCut`)
+
+- **Never split a tool request from its result** — a cut point between the two breaks pairing and kills
+  the round downstream.
+- System messages are a hard floor; user-boundary cuts are preferred where possible (`findSplitIndex`:
+  system-floor, user-cut preference, `-1` fallbacks).
+- The retained tail is budgeted in **tokens**, not messages — one tool result can outweigh forty ordinary
+  replies; `keepRecentTokens` counts backwards from the end of what will be sent.
+
+## KV-prefix stability & chunk cache
+
+Summaries are produced over sealed chunks (`chunkTokens`). Cache keys derive from content hashes, and
+sealed-chunk keys remain **prefix-stable** across append-only history growth: appending new turns never
+invalidates summaries of older content, so the shared prompt prefix survives between compactions — the
+KV-cache stays warm. A cache hit suppresses the model call entirely; a non-empty cached summary is still
+pushed into the result (the empty-summary trap found in ai_toolbox's observer mode must not exist here).
+
+## Measurement & degradation
+
+`measure()` runs `applyPromptTemplate + countTokens` against what will **actually be sent**. Engine-side
+template failures (e.g. a 500 `Conflicting thinking settings: enable_thinking=false with reasoning_effort=high`
+Jinja rejection) are caught and degrade to an unmeasured pass (`{ used: 0, limit: 0 }`): the trigger
+heuristic no-ops, `chunkTokens` still governs compaction, and `[CtxZipper][diag] measure() failed` makes
+the fallback observable. `toolBudget()` reuses the measurement `prepareChat` already took of the exact
+chat object it returns (`pre?: Measurement`) — one full template pass per turn is saved (v0.1.1).
+
+## act() failure handling
+
+- Transport failures before anything was shown: **exactly one retry**, then user-facing phrasing — never
+  a propagated crash, never an infinite loop.
+- Overflow errors (`exceed_context_size`) are phrased for the user and swallowed.
+- Malformed tool calls after visible output are phrased and swallowed (the fragment already reached UI).
+
+## SDK decoupling via the port layer (Phase 4)
+
+`predictionLoopHandler.ts` no longer names SDK types directly: every surface (controller, content-block
+controller, tool-status controller, prediction fragments, act options, tools, config reader) flows through
+**structural port types** in `sdkPort.ts` describing only consumed members. Two deliberate exceptions:
+
+1. `ChatPort = Chat` — the SDK `Chat` class has private members, so no structural shape can stand in, and
+   `Chat` values cross into `compaction.ts` public signatures anyway.
+2. The two `source.act` boundaries use one audited, commented cast to the SDK's non-exported `Tool[]` union.
+
+The boundary suite (`src/tests/sdkPort.boundary.test.ts`, 12 tests) pins this contract with plain fakes —
+including both config getters (per-chat twin + global reader) resolving to the same values after the
+11.12 scope switch.
+
+## Gates & test canon
+
+`npm run typecheck` · `npm run lint` · `npm run build` · `vitest run` — last verified green 11.12.2026:
+**3 files / 40 tests** (compaction 24, archiveStore 4, sdkPort.boundary 12). Larger regression canon stays
+with ai_toolbox; ctx-zipper's own gates are the four commands above.
+
+Terms used here are defined in [GLOSSARY.md](GLOSSARY.md).

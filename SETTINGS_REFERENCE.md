@@ -1,0 +1,47 @@
+# Settings Reference — ai-toolbox-ctx-zipper
+
+Every field ctx-zipper exposes in LM Studio's settings panel, its range, default and recommendation.
+(Companion doc to [README.md](README.md) — this file takes the role `TOOLS_REFERENCE.md` plays in
+[ai_toolbox](https://github.com/TheRealCrunch3r/ai-toolbox); ctx-zipper exposes no tools of its own.)
+
+## Scope: GLOBAL, app-wide (since 11.12)
+
+Every field is registered via `context.withGlobalConfigSchematics` — the ai_toolbox Option-A pattern:
+**one shared value per field across all chats and restarts**, read through
+`BaseController#getGlobalPluginConfig` (`ctl.getGlobalPluginConfig(configSchematics)`, SDK 1.5.0).
+
+> ⚠️ **Migration note:** values saved under the old per-chat registration do NOT carry over. Fields
+> start from the defaults below until touched again in the settings menu.
+
+The field keys in `src/config.ts` are a **persisted contract** — users' saved values and every
+`config.get()` call reference them by name, so keys, ranges and defaults stay frozen; only labels and
+help texts may be reworded.
+
+## The 8 fields
+
+| Field | Type / Range | Default | Recommendation | What it does |
+|---|---|---|---|---|
+| `triggerPercent` | numeric, 0.05–0.95 (step 0.05) | **0.6** | **0.6** — qwen3.8-27b@q4_k_m, 128k window | Compaction starts once the conversation fills this share of the context window. Tool definitions do NOT count toward the measurement — keep margin: the reserve `max(8k, 25%) = 32k` covers reply + schema (~17–18k est. tokens for ai_toolbox's 64.7k-char schema block). Lower → leaner prompts, more summarization calls; higher → rarer compaction until almost too late. |
+| `keepRecentTokens` | int, 500–32000 (step 500) | **6000** | **6000** | Tokens at the end of the conversation never summarized. Budgeted in **tokens, not messages** — one tool result can outweigh forty ordinary replies, and a message-count window could overflow by itself. Raise only if details are lost from the tail. |
+| `chunkTokens` | int, 2000–32000 (step 1000) | **16000** | **16000** | Tokens of older history each summary chunk covers; every chunk costs exactly one model call. Reading is ~75× cheaper than writing → don't shrink without a fidelity problem. Lower only if summaries lose detail. |
+| `stagedCompaction` | boolean | **true** | **true** (P3) | Removes empty turns and offloaded tool results *before* LLM summarization — zero cost, may save a full round of lossy compression when under threshold after pruning. |
+| `maxToolResultTokens` | int, 500–32000 (step 500) | **4000** | **4000–8000** with tools active | Per-tool reply ceiling, applied before the model sees it. Servers ship no limit of their own — one large file can exceed the whole window and kill the turn on the spot; compaction runs ahead of the reply, not inside it. In solo operation this is a rough cover only: shape preservation with shared turn budget comes from ai_toolbox (TIER-2 governor). |
+| `vaultPath` | string | **empty** | optional — Obsidian vault path | Where each compaction writes its two artifacts: the verbatim transcript and the consolidated state note. Leave empty to keep everything in memory and touch no disk. See [SECURITY.md](SECURITY.md). |
+| `showStatus` | boolean | **true** | **true** | Posts a short before/after line into the chat whenever compaction runs (tokens in / tokens out, archive-retention suffixes such as `archive paused at the 50-MiB cap`). |
+| `showStats` | boolean | **true** | **true** | One small footer line under every model reply: context usage (used/window, percent) + generation speed; reply length in tokens and time-to-first-token ride along. Label turns amber near 85% of the window, red past ~95%. |
+
+## Recommended preset (verified reference setup)
+
+**qwen3.8-27b @ q4_k_m · 128k context window:** all eight defaults above are the recommended values —
+they were chosen and live-measured for this setup. Two fields you may actually touch: `vaultPath` (opt-in
+disk persistence) and `maxToolResultTokens` (raise to 8000 if tool results routinely get truncated too
+aggressively).
+
+## Phase-2 items (not yet shipped)
+
+- Config override for the reserve in `toolBudget()` — fed by ai_toolbox's exact overhead measurement
+  instead of the 25% estimate (`toolSchemaReserveTokens`), driven by `ai_toolbox.contextualizedTools` when available.
+- Align governor semantics: ai_toolbox `contextGuardToolResultCap` ↔ here `maxToolResultTokens`.
+
+---
+*Gates at last verification (11.12.2026): typecheck ✅ · lint ✅ · build ✅ · vitest 3 files / 40 tests green.*
