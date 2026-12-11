@@ -8,6 +8,10 @@ import { handlePredictionLoop } from "./predictionLoopHandler";
  * the UI keeps showing every message of the conversation.
  */
 export async function main(context: PluginContext) {
-  context.withConfigSchematics(configSchematics);
+  // GLOBAL scope (ai_toolbox Option-A pattern, applied 11.12): one settings value app-wide — toggles and
+  // sliders persist across chats AND restarts instead of per-chat copies. Note: values users saved under the
+  // old per-chat registration do NOT migrate; after this switch every field starts from its config.ts default
+  // until touched again. The handler reads via ctl.getGlobalPluginConfig (see sdkPort).
+  context.withGlobalConfigSchematics(configSchematics);
   context.withPredictionLoopHandler(handlePredictionLoop);
 }

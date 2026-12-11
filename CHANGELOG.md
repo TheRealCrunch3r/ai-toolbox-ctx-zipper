@@ -5,6 +5,10 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+### Changed (11.12.2026)
+
+- **Settings scope switch: per-chat → GLOBAL — one value app-wide, the ai_toolbox Option-A pattern.** `src/index.ts` now registers via `context.withGlobalConfigSchematics(configSchematics)` instead of `withConfigSchematics`: every field (triggerPercent, keepRecentTokens, chunkTokens, stagedCompaction, maxToolResultTokens, vaultPath, showStatus, showStats) persists across chats AND restarts as a single shared value — toggles flipped in the settings menu stick everywhere. The handler's three read sites (`predictionLoopHandler.ts` L92/L217/L708) switched to `ctl.getGlobalPluginConfig(configSchematics)` (SDK `BaseController#getGlobalPluginConfig`, inherited by `ProcessingController` → `PredictionLoopHandlerController`; SDK 1.5.0). `sdkPort.ts` port widened with the global twin; boundary-test fake carries both getters resolving to the same reader. **Migration note:** values users saved under the old per-chat registration do NOT carry over — fields start from their defaults until touched again. Gates green at commit: typecheck, lint, build, 3/3 test files (compaction 24 + archiveStore 4 + boundary suite).
+
 ### Changed
 
 - **Phase 4: SDK decoupling via port layer** (`src/sdkPort.ts`, new). `predictionLoopHandler.ts` no longer names the seven `@lmstudio/sdk` types directly; every SDK surface (controller, content-block controller, tool-status controller, prediction fragments, act options, tools, config reader) now flows through structural port types describing only the members the handler consumes. The single deliberate SDK reference left is `ChatPort = Chat` (the SDK `Chat` class has private members, so no structural shape can stand in, and `Chat` values cross into `compaction.ts` public signatures anyway). The two `source.act` boundaries use one audited, commented cast to the SDK's non-exported `Tool[]` union.

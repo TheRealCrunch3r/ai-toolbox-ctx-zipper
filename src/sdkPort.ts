@@ -205,6 +205,13 @@ export interface LoopHandlerControllerPort {
    * parameters is assignable where one with more is expected).
    */
   getPluginConfig(specifier?: unknown): ConfigReaderPort;
+  /**
+   * Global-scope twin of getPluginConfig (SDK: BaseController#getGlobalPluginConfig, inherited by
+   * ProcessingController → PredictionLoopHandlerController). Since the 11.12 scope switch the handler
+   * reads ALL keys through this getter — settings are registered app-wide via
+   * context.withGlobalConfigSchematics, so one value serves every chat and survives restarts.
+   */
+  getGlobalPluginConfig(specifier?: unknown): ConfigReaderPort;
 }
 
 /**

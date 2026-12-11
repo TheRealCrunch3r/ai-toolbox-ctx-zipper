@@ -89,7 +89,7 @@ export async function handlePredictionLoop(ctl: LoopHandlerControllerPort) {
     });
   }
 
-  const maxToolResultTokens = ctl.getPluginConfig(configSchematics).get<number>("maxToolResultTokens");
+  const maxToolResultTokens = ctl.getGlobalPluginConfig(configSchematics).get<number>("maxToolResultTokens");
   const budget = await toolBudget(source, prepared.chat, prepared.ctx);
 
   // And once more right before the live window opens: aborting is cheap here, mid-round it costs a
@@ -214,7 +214,7 @@ async function prepareChat(
   source: TokenSource,
   history: Chat,
 ): Promise<PreparedChat> {
-  const config = ctl.getPluginConfig(configSchematics);
+  const config = ctl.getGlobalPluginConfig(configSchematics);
   const triggerPercent = config.get<number>("triggerPercent");
   const keepRecentTokens = config.get<number>("keepRecentTokens");
   const vaultPath = config.get<string>("vaultPath").trim();
@@ -705,7 +705,7 @@ function emitStatsFooter(
   gen: GenStats,
 ): void {
   try {
-    if (!ctl.getPluginConfig(configSchematics).get("showStats")) return;
+    if (!ctl.getGlobalPluginConfig(configSchematics).get("showStats")) return;
 
     const parts: Array<string> = [];
     let pct: number | undefined;

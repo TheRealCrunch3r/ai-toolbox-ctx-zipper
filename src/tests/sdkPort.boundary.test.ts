@@ -252,7 +252,10 @@ function makeWorld(opts: WorldOpts = {}): FakeWorld {
         pipeFrom: async () => undefined,
       };
     },
+    // Scope switch (11.12): the handler reads ALL keys through the GLOBAL getter now; both members
+    // stay on the fake so it satisfies the widened port and either read path resolves to the same values.
     getPluginConfig: () => configReader,
+    getGlobalPluginConfig: () => configReader,
   };
 
   world.ctl = ctl as unknown as LoopHandlerControllerPort;

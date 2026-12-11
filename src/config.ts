@@ -4,6 +4,10 @@ import { createConfigSchematics } from "@lmstudio/sdk";
 // contract: users' saved values and every config.get() call in this plugin reference them by name — so
 // keys, ranges and defaults stay frozen here; only labels and help texts may ever be reworded without
 // breaking anything.
+// SCOPE (11.12): registered via context.withGlobalConfigSchematics — GLOBAL/app-wide, the ai_toolbox
+// Option-A pattern: one value per field across all chats and restarts (not per-chat copies). The handler
+// reads through ctl.getGlobalPluginConfig accordingly. Values saved under the old per-chat registration
+// do not migrate; fields start from the defaults below until touched again.
 export const configSchematics = createConfigSchematics()
   .field(
     "triggerPercent",
