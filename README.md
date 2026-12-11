@@ -1,6 +1,6 @@
 # ai-toolbox-ctx-zipper
 
-**Second plugin of a two-plugin setup:** `ai_toolbox` is the tool provider (105 tools), this plugin owns
+**Second plugin of a two-plugin setup:** `ai_toolbox` is the tool provider (117 tools), this plugin owns
 the prediction loop and compresses the context **in place**, so a chat can keep running past the
 context-limit wall. LM Studio core forbids a tools-provider + predictionLoopHandler pair inside one
 plugin (boot crash, verified 21.08.) — hence two packages, coupled at runtime via `startToolUseSession`.
@@ -45,6 +45,8 @@ With tools (from any source) two limitations remain compared to two-plugin opera
    projection (phase-2 item: `toolSchemaReserveTokens`).
 
 ## Recommended settings (qwen3.8-27b@q4_k_m, 128k window)
+
+**Scope (since 11.12):** every field is registered **app-wide** (`withGlobalConfigSchematics`, the ai_toolbox Option-A pattern) — one shared value across all chats and restarts, read through `getGlobalPluginConfig`. Values saved under the old per-chat registration do NOT migrate; fields start from the defaults below until touched again.
 
 | Field | Default | Recommendation | Note |
 |---|---|---|---|
