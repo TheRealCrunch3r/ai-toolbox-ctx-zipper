@@ -44,4 +44,4 @@ aggressively).
 - Align governor semantics: ai_toolbox `contextGuardToolResultCap` ↔ here `maxToolResultTokens`.
 
 ---
-*Gates at last verification (11.12.2026): typecheck ✅ · lint ✅ · build ✅ · vitest 3 files / 40 tests green.*
+*Gates at last verification (11.12.2026): typecheck ✅ · lint ✅ · build ✅ · vitest 4 files / 47 tests green.*

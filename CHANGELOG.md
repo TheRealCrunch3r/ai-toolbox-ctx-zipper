@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased — LLM-perspective improvement arc (11.12.2026)
+
+### Added
+
+- **Selective rehydration / page-in** (`src/toolOffload.ts`: `injectRelevantOffloads`, `REHYDRATION_BUDGET_CHARS = 8000`, exported `POINTER_MARKER`): offloading was one-way — once a giant tool result became a pointer, its bytes could never return. The handler now lexically matches the window's pointers against the most recent user turn (words ≥4 chars, no embeddings) and swaps matching file heads back into their pointer slots under an 8000-char-per-turn budget, marked `[rehydrated from offload <hash> …]`. Best-effort like the offloader (failure → verbatim window), tool pairing survives (`toolCallId` intact via `SdkChatMessage.from`), window copy only — durable stores never see it. Wired in `prepareChat` between offload and `buildChat`.
+- **Compaction hysteresis floor** (`DELTA_TOKEN_FLOOR = 512` tokens, `predictionLoopHandler.ts`): rounds whose new material between baseIndex and the cut is below the floor are skipped with a diagnostic — at ~45 tok/s write speed a model call costs real seconds, and barely-new deltas add nothing. The empty-delta guard still covers the zero case; this covers near-zero.
+- **Measure-failure surfacing** (`getConsecutiveMeasureFailures` / `shouldWarnMeasureDegraded`, `compaction.ts`; handler wiring): after 3 consecutive `measure()` failures an orange "Measurement degraded — compaction running on chunk budget only" content block appears (showStatus-gated) plus a diag log; the counter resets on any success. Closes the last silent-degradation gap ("noisy over silent").
+- **Rehydration tests** (`src/tests/toolOffload.rehydrate.test.ts`, 5 tests, real temp-dir fixtures): match → page-in with header stripped and toolCallId intact; no-match → identity-preserving passthrough; evicted file → pointer survives; no user turn → no-op; marker contract. Suite total now **4 files / 47 tests** (compaction 26 + archiveStore 4 + sdkPort.boundary 12 + rehydrate 5).
+
+### Changed
+
+- **Negative-constraint rule in the summarizer briefing** (`compaction.ts` `briefing()`): "rejected approaches, things that already failed, and instructions not to do X must survive under 'Limits and constraints'" — failure/negation facts can no longer be dropped as narrative. Pinned by the prompt contract test.
+- **Chunk-cache key namespacing** (`compaction.ts` `summarize()`): keys are now `` `${SUMMARIZER_TRANSCRIPT_VERSION}:${chunkTokens}:${hashOf(rendered)}` `` — changing `chunkTokens` cleanly invalidates prior keys (one deliberate refill) instead of boundary-reshuffled partial misses; the exported version constant marks intentional transcript-format changes. **One-time full cache refill on deploy is expected** (transcript format changed too, see next bullet).
+- **Honest truncation marker in transcripts** (`renderOne`): tool results over 2000 chars render with `[truncated: N chars total, first 2000 shown — full text archived or offloaded]` so the summarizer never reads a head as the whole result. Pinned by two contract tests.
+
+### Validation
+
+- Gates green at commit (11.12.2026): `typecheck`, `lint`, `build`, vitest **47/47** across 4 files. Deferred with rationale: two-slot state document (buildChat already keeps the stable prefix ahead of the churn; contract-cost outweighs merge savings at current scale).
+
 ### Changed (11.12.2026)
 
 - **Settings scope switch: per-chat → GLOBAL — one value app-wide, the ai_toolbox Option-A pattern.** `src/index.ts` now registers via `context.withGlobalConfigSchematics(configSchematics)` instead of `withConfigSchematics`: every field (triggerPercent, keepRecentTokens, chunkTokens, stagedCompaction, maxToolResultTokens, vaultPath, showStatus, showStats) persists across chats AND restarts as a single shared value — toggles flipped in the settings menu stick everywhere. The handler's three read sites (`predictionLoopHandler.ts` L92/L217/L708) switched to `ctl.getGlobalPluginConfig(configSchematics)` (SDK `BaseController#getGlobalPluginConfig`, inherited by `ProcessingController` → `PredictionLoopHandlerController`; SDK 1.5.0). `sdkPort.ts` port widened with the global twin; boundary-test fake carries both getters resolving to the same reader. **Migration note:** values users saved under the old per-chat registration do NOT carry over — fields start from their defaults until touched again. Gates green at commit: typecheck, lint, build, 3/3 test files (compaction 24 + archiveStore 4 + boundary suite).

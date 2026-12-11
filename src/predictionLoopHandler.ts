@@ -13,7 +13,7 @@ import {
 import { archive, loadRecord, saveRecord } from "./archive";
 import { appendMessages, MAX_STORE_BYTES, storePath } from "./archiveStore";
 import { createCache } from "./cache";
-import { offloadLargeToolResults } from "./toolOffload";
+import { injectRelevantOffloads, offloadLargeToolResults } from "./toolOffload";
 import {
   buildChat,
   countLeadingSystemMessages,
@@ -26,6 +26,7 @@ import {
   mergeStates,
   pruneForSummary,
   renderTranscript,
+  shouldWarnMeasureDegraded,
   summarize,
   type Measurement,
   type SummarizeResult,
@@ -39,6 +40,11 @@ import { capTools } from "./toolCap";
 type ToolUseSession = ToolSessionPort;
 type SessionTool = ToolPort;
 
+// Hysteresis floor (item 4): new material below this many tokens between baseIndex and the cut is not
+// worth a summarization round — at ~45 tok/s write speed a model call costs real seconds, and a delta
+// this small adds nothing a reader could notice. The empty-delta guard above still covers the zero case;
+// this floor covers the "barely anything new" cases that would otherwise re-trigger every few turns.
+const DELTA_TOKEN_FLOOR = 512;
 export async function handlePredictionLoop(ctl: LoopHandlerControllerPort) {
   const signal = ctl.abortSignal;
   const history = await ctl.pullHistory();
@@ -253,9 +259,15 @@ async function prepareChat(
   }
   const windowMessages = offloaded.messages;
 
+  // Page-in (item 1): offloading was one-way — a pointer could never give its bytes back when the
+  // current question is exactly about them. A lexical match against the most recent user turn swaps
+  // matching file heads back into their slots under a hard budget, window copy only.
+  const rehydrated = await injectRelevantOffloads(vaultPath, windowMessages, systemCount);
+  const preparedWindow = rehydrated.messages;
+
   // Reuse the previous compaction verbatim while it still fits: an identical prefix is what lets the
   // KV cache survive between messages. Re-summarizing every turn would reprocess the whole prompt.
-  let candidate = buildChat(history, windowMessages, systemCount, {
+  let candidate = buildChat(history, preparedWindow, systemCount, {
     memoryNote: note,
     ...(saved !== undefined && saved.splitIndex < messages.length
       ? { splitIndex: saved.splitIndex, summary: saved.summary }
@@ -263,6 +275,18 @@ async function prepareChat(
   });
 
   const before = await measure(source, candidate);
+  // Item 6: a persisted engine-side template failure disables the trigger silently — surface it every
+  // third consecutive failure so "compacting blind" is never invisible (noisy over silent).
+  if (shouldWarnMeasureDegraded()) {
+    const warn = showStatus
+      ? ctl.createContentBlock({ includeInContext: false, style: { type: "customLabel", label: "Context", color: "orange" } })
+      : undefined;
+    warn?.appendText(
+      "Measurement degraded — compaction is running on the chunk budget only (context fill unknown)."
+    );
+    console.log("[CtxZipper][diag] measure() has failed consecutively; trigger heuristic disabled until it recovers.");
+  }
+
   if (before.used <= before.limit * triggerPercent) {
     return { chat: candidate, ctx: before };
   }
@@ -290,6 +314,19 @@ async function prepareChat(
         `used=${before.used}/${before.limit}).`,
     );
     console.log("[CtxZipper][diag] Compaction SKIPPED (empty delta): base=" + baseIndex + " cut=" + splitIndex + " used=" + before.used + "/" + before.limit);
+    return { chat: candidate, ctx: before };
+  }
+
+  // Item 4: hysteresis floor — skip rounds whose new material is too small to justify a model call.
+  let deltaTokens = 0;
+  for (const message of messages.slice(baseIndex, splitIndex)) {
+    deltaTokens += await source.countTokens(renderTranscript([message]));
+  }
+  if (deltaTokens < DELTA_TOKEN_FLOOR) {
+    ctl.debug(
+      `Compaction skipped: delta too small (${deltaTokens} < ${DELTA_TOKEN_FLOOR} tokens, base=${baseIndex}, cut=${splitIndex}).`,
+    );
+    console.log("[CtxZipper][diag] Compaction SKIPPED (delta floor): " + deltaTokens + " < " + DELTA_TOKEN_FLOOR + " tokens.");
     return { chat: candidate, ctx: before };
   }
 

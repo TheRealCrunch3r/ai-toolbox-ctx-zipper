@@ -32,6 +32,10 @@ const OPENING_TURNS = 3;
  * of 16k) for a lot of throughput. The value is load-bearing for invariant 3 — changing it reshapes
  * every chunk boundary and invalidates the cache once.
  */
+// Bumped whenever the transcript rendering itself changes (not just its budget): a format change
+// reshapes every chunk render, so old entries are unreachable by construction. Namespacing keys
+// with this version keeps an intentional invalidation from being mistaken for cache rot.
+export const SUMMARIZER_TRANSCRIPT_VERSION = 2;
 const CHUNK_TOKENS = 16_000;
 
 export type TokenSource = TokenSourcePort;
@@ -53,16 +57,33 @@ export interface Measurement { used: number; limit: number; }
  * Tool definitions are injected further downstream and are NOT in this figure, so callers must keep
  * headroom above it.
  */
+// Consecutive measure() failures — engine template errors usually persist across turns, so the
+// handler surfaces a warning every few rounds instead of staying silently blind.
+const MEASURE_WARN_EVERY = 3;
+let consecutiveMeasureFailures = 0;
+
+/** Non-zero when measure() has failed this many times in a row; the handler warns on multiples. */
+export function getConsecutiveMeasureFailures(): number {
+  return consecutiveMeasureFailures;
+}
+
+/** True when the failure streak has just reached a fresh warning point (every 3rd failure). */
+export function shouldWarnMeasureDegraded(): boolean {
+  return consecutiveMeasureFailures > 0 && consecutiveMeasureFailures % MEASURE_WARN_EVERY === 0;
+}
+
 export async function measure(source: EngineLLM, chat: ChatPort): Promise<Measurement> {
   try {
     const rendered = await source.applyPromptTemplate(chat);
     const [used, limit] = await Promise.all([source.countTokens(rendered), source.getContextLength()]);
+    consecutiveMeasureFailures = 0;
     return { used, limit };
   } catch (error) {
     // Engine-side template/render failures (e.g. a 500 from applyPromptTemplate) must not
     // kill the prediction loop. Degrade to an unmeasured pass: used=0 disables the
     // trigger heuristic, and the caller's chunkTokens budget still governs compaction.
     console.error("[CtxZipper][diag] measure() failed; proceeding unmeasured (used=0/limit=0):", error);
+    consecutiveMeasureFailures += 1;
     return { used: 0, limit: 0 };
   }
 }
@@ -195,10 +216,22 @@ function renderOne(message: EngineMessage): string {
   }
   const outcomes = message.getToolCallResults();
   if (outcomes.length > 0) {
-    blocks.push(outcomes.map(outcome => `[tool result: ${String(outcome.content).slice(0, 2000)}]`).join("\n"));
+    blocks.push(outcomes.map(outcome => {
+      const full = String(outcome.content);
+      const shown = full.slice(0, TRANSCRIPT_RESULT_CHARS);
+      // Honesty marker: a truncated head must never read as the whole result.
+      const suffix = full.length > TRANSCRIPT_RESULT_CHARS
+        ? ` [truncated: ${full.length} chars total, first ${TRANSCRIPT_RESULT_CHARS} shown — full text archived or offloaded]`
+        : "";
+      return `[tool result: ${shown}${suffix}]`;
+    }).join("\n"));
   }
   return blocks.join("\n");
 }
+
+/** Head budget for tool results inside transcripts: the summarizer may never see more than this,
+ * so it must never claim to know the rest — renderOne marks exactly what left out. */
+const TRANSCRIPT_RESULT_CHARS = 2000;
 
 /** Flattens a message stretch into the transcript the summarizer (and the cache) consume. */
 export function renderTranscript(messages: Array<EngineMessage>): string {
@@ -225,6 +258,7 @@ function briefing(task: string, material: string): string {
     "Rules:",
     "- Where a later decision reverses an earlier one, only the final version survives.",
     "- No process narrative: exploratory steps, failed attempts and dead ends are dropped unless they explain a decision or constraint that survived.",
+    "- Negative constraints are load-bearing facts, never narrative: rejected approaches, things that already failed, and instructions not to do X must survive under 'Limits and constraints'.",
     "- Reproduce paths, names, numbers, versions and identifiers exactly as written.",
     "- Invent nothing, do not comment, omit sections that hold no content.",
     "- Write in the conversation's language; keep the section headings as given.",
@@ -327,7 +361,12 @@ export async function summarize(
     return { summary, chunksTotal: 1, chunksSummarized: 1 };
   }
 
-  const chunks = await chunkBoundaries(engine, transcript, options.chunkTokens ?? CHUNK_TOKENS);
+  // Namespaced cache key: the budget is part of what shaped each rendered chunk, so changing
+  // `chunkTokens` cleanly invalidates prior keys (one deliberate refill) instead of producing partial,
+  // boundary-reshuffled misses. The transcript version rides along for format changes.
+  const effectiveChunk = options.chunkTokens ?? CHUNK_TOKENS;
+  const keyPrefix = `${SUMMARIZER_TRANSCRIPT_VERSION}:${effectiveChunk}:`;
+  const chunks = await chunkBoundaries(engine, transcript, effectiveChunk);
   const partials: Array<string> = [];
   let summarized = 0;
 
@@ -339,7 +378,7 @@ export async function summarize(
   // generation; the content-hash cache above removes most repeat calls without any concurrency.
   for (let position = 0; position < chunks.length; position += 1) {
     const rendered = renderTranscript(chunks[position]);
-    const key = hashOf(rendered);
+    const key = keyPrefix + hashOf(rendered);
     const hit = await options.cache.get(key);
     if (hit !== undefined) {
       partials.push(hit);

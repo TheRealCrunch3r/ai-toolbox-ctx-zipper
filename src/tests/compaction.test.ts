@@ -359,6 +359,7 @@ describe("prompt structure contract", () => {
     expect(prompt).toContain("only the final version survives");
     expect(prompt).toContain("Reproduce paths, names, numbers, versions and identifiers exactly as written.");
     expect(prompt).toContain("No process narrative: exploratory steps, failed attempts and dead ends are dropped unless they explain a decision or constraint that survived.");
+    expect(prompt).toContain("Negative constraints are load-bearing facts, never narrative");
     expect(prompt).toContain("--- CONVERSATION TO COMPACT ---");
   });
 
@@ -379,5 +380,18 @@ describe("prompt structure contract", () => {
     expect(merged).toContain("later states override earlier ones on any contradiction");
     expect(merged).toContain("--- PARTIAL STATE 1 ---");
     expect(merged).toContain("--- PARTIAL STATE 2 ---");
+  });
+});
+describe("renderTranscript honesty marker (item 7)", () => {
+  it("marks truncated tool results with the true total length", () => {
+    const long = "x".repeat(2500);
+    const rendered = renderTranscript([msg({ role: "tool", text: "", results: [{ content: long }] })]);
+    expect(rendered).toContain("[truncated: 2500 chars total, first 2000 shown");
+    expect(rendered).toContain("full text archived or offloaded]");
+  });
+
+  it("never marks a result that fits within the head budget", () => {
+    const rendered = renderTranscript([msg({ role: "tool", text: "", results: [{ content: "tiny" }] })]);
+    expect(rendered).not.toContain("[truncated:");
   });
 });

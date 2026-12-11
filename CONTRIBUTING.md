@@ -16,7 +16,7 @@ npm install
 npm run typecheck    # tsc --noEmit
 npm run lint         # eslint src
 npm run build        # tsc -p tsconfig.json
-npm test             # vitest — currently 3 files / 40 tests green (11.12.2026)
+npm test             # vitest — currently 4 files / 47 tests green (11.12.2026)
 ```
 
 Gate discipline stays with this repo for ctx-zipper code; the large regression **canon lives in ai_toolbox** (v1.9.26: 93 suites / 1376 green). Changes that alter two-plugin contracts must be verified against a live ai_toolbox pairing before claiming "GO".
@@ -28,6 +28,7 @@ Gate discipline stays with this repo for ctx-zipper code; the large regression *
 | `compaction.test.ts` (24) | Cut-rule safety (`isSafeCut`), split selection, fingerprint/hash/folder-name contracts, prune purity, merge pass-through rules, chunk-cache prefix stability + prompt-structure contract tests through the real SDK surface |
 | `archiveStore.test.ts` (4) | 50-MiB pause-not-delete branch with faked `fs/promises.stat` — byte-identical file at cap, resume under cap; no real 50-MiB writes in CI |
 | `sdkPort.boundary.test.ts` (12) | Handler↔SDK port contract with plain fakes: session refusal degradation, retry-exactly-once, overflow/malformed-call swallow, measure()-500 fallback end-to-end, tool-status lifecycle, stats-footer on/off, both config getters resolving to one reader |
+| `toolOffload.rehydrate.test.ts` (5) | Selective page-in with real temp-dir fixtures: match → header stripped + toolCallId intact; no-match → identity-preserving passthrough; evicted file → pointer survives; no user turn → no-op; marker contract |
 
 When you change engine behavior, add the pin here first — boundary tests are the evidence, not nice-to-have.
 

@@ -25,6 +25,9 @@ export const OFFLOAD_THRESHOLD_BYTES = 8000;
 /** How much of an offloaded result's head the pointer quotes, so the model can recognise the output. */
 const PREVIEW_CHARS = 400;
 
+/** The literal head of every offload pointer — exported so the rehydrator parses exactly what this file writes. */
+export const POINTER_MARKER = "[tool output offloaded";
+
 function offloadRoot(vaultPath: string): string {
   // Same rulebook as the state/archive stores: vault when configured, else this plugin's data area.
   return path.join(stateDir(vaultPath), ".context-zipper-offload");
@@ -223,4 +226,118 @@ export async function offloadLargeToolResults(
   }
 
   return { messages: out, stats };
+}
+
+/**
+ * Selective page-in (item 1 of the LLM-improvement arc): offloading was one-way — once a giant tool
+ * result became a pointer, the model could never see its bytes again even when the current question is
+ * exactly about them. This scans the window's pointers for lexical overlap with the most recent user
+ * turn (filenames, identifiers, distinctive words — no embeddings) and swaps the head of a matching
+ * offload file back into its pointer slot under a hard character budget.
+ *
+ * Safety rules mirror the offloader itself: best-effort (any failure returns the messages untouched),
+ * tool pairing survives (messages are rebuilt through ChatMessage.from with toolCallId intact, so
+ * isSafeCut's invariant holds), and only the window copy changes — durable stores never see this.
+ */
+/** Hard cap on re-injected characters per turn: page-in may not re-create what offload just saved. */
+export const REHYDRATION_BUDGET_CHARS = 8000;
+
+/** Head window read from an offload file for matching and injection (the whole store is never loaded). */
+const MATCH_HEAD_CHARS = 4096;
+
+export interface RehydrationStats {
+  rehydrated: number;
+  injectedChars: number;
+  degraded: boolean;
+}
+
+/** Latin/digit words of 4+ chars, lowercased — filenames and identifiers dominate real matches. */
+function wordTokens(text: string): Set<string> {
+  const tokens = new Set<string>();
+  for (const match of text.matchAll(/[A-Za-z0-9_-]{4,}/g)) tokens.add(match[0].toLowerCase());
+  return tokens;
+}
+
+/** Recovers the verbatim body from an offload file: strips its leading #-comment header lines. */
+function stripOffloadHeader(fileText: string): string {
+  const lines = fileText.split("\n");
+  let start = 0;
+  while (start < lines.length && (lines[start].startsWith("#") || lines[start] === "")) start += 1;
+  return lines.slice(start).join("\n");
+}
+
+export async function injectRelevantOffloads(
+  vaultPath: string,
+  messages: Array<ChatMessage>,
+  fromIndex: number,
+): Promise<{ messages: Array<ChatMessage>; stats: RehydrationStats }> {
+  const stats: RehydrationStats = { rehydrated: 0, injectedChars: 0, degraded: false };
+  try {
+    let queryIndex = -1;
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      if (messages[i].getRole() === "user") { queryIndex = i; break; }
+    }
+    if (queryIndex < 0) return { messages, stats };
+    const wanted = wordTokens(messages[queryIndex].getText());
+    if (wanted.size === 0) return { messages, stats };
+
+    const root = offloadRoot(vaultPath);
+    const out = messages.slice();
+    let budget = REHYDRATION_BUDGET_CHARS;
+
+    for (let i = Math.max(0, fromIndex); i < out.length; i += 1) {
+      if (budget <= 0 || out[i].getRole() !== "tool") continue;
+      const results = out[i].getToolCallResults();
+      if (results.length === 0) continue;
+
+      let touched = false;
+      const parts: Array<{ type: "toolCallResult"; toolCallId?: string; content: string }> = [];
+      for (const result of results) {
+        if (!result.content.includes(POINTER_MARKER)) {
+          parts.push({ ...(result.toolCallId !== undefined ? { toolCallId: result.toolCallId } : {}), type: "toolCallResult", content: result.content });
+          continue;
+        }
+        const hashArr = result.content.match(/content-hash ([0-9a-f]{16})/);
+        if (!hashArr) {
+          parts.push({ ...(result.toolCallId !== undefined ? { toolCallId: result.toolCallId } : {}), type: "toolCallResult", content: result.content });
+          continue;
+        }
+        const hash = hashArr[1];
+        let body: string | undefined;
+        try {
+          body = stripOffloadHeader(await fs.readFile(path.join(root, `${hash}.txt`), "utf8"));
+        } catch {
+          // Evicted or never written — the pointer stays exactly as it was.
+        }
+        const overlap = body !== undefined ? [...wordTokens(body.slice(0, MATCH_HEAD_CHARS))].filter(word => wanted.has(word)).length : 0;
+        if (body === undefined || overlap < 1) {
+          parts.push({ ...(result.toolCallId !== undefined ? { toolCallId: result.toolCallId } : {}), type: "toolCallResult", content: result.content });
+          continue;
+        }
+        const slice = body.slice(0, budget);
+        parts.push({
+          ...(result.toolCallId !== undefined ? { toolCallId: result.toolCallId } : {}),
+          type: "toolCallResult",
+          content: `[rehydrated from offload ${hash} — first ${slice.length} of ${body.length} chars, matched the current request]\n` + slice,
+        });
+        budget -= slice.length;
+        stats.rehydrated += 1;
+        stats.injectedChars += slice.length;
+        touched = true;
+      }
+      if (touched) out[i] = SdkChatMessage.from({ role: "tool", content: parts });
+    }
+
+    if (stats.rehydrated > 0) {
+      console.log(
+        `[CtxZipper][diag] Rehydration: ${stats.rehydrated} offload(s), ~${stats.injectedChars} chars page-in matched the current request`,
+      );
+    }
+    return { messages: out, stats };
+  } catch (error) {
+    // Degraded like everything else here: the pointer window still works verbatim.
+    stats.degraded = true;
+    console.log("[CtxZipper][diag] Rehydration DEGRADED:", error instanceof Error ? (error.stack || String(error)) : String(error));
+    return { messages, stats };
+  }
 }

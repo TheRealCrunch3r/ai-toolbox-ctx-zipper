@@ -19,7 +19,7 @@ One fixed order: **archive first, offload second, summarize last.** Every stage 
 2. **Tool offloading** — tool results above 8000 bytes leave the context *before measurement*: written to
    `<content-hash>.txt` in `.context-zipper-offload\`, replaced in-context by a pointer with preview. The
    content hash is the file name: identical content collapses to one copy; two chats reading the same bytes
-   share one file.
+   share one file. Page-in is selective, not permanent: when a later user turn lexically matches an offloaded result (filenames, identifiers), the matching file head returns to its pointer slot under an 8000-char-per-turn budget, marked `[rehydrated from offload …]`.
 3. **Summarization** — only what survived archive and offload gets summarized, measured against what will
    actually be sent. Staged compaction (P3, default on) prunes empty turns and offloaded results first at
    zero model cost; if that drops under threshold, the lossy summarization round is skipped entirely.
@@ -82,4 +82,4 @@ output → phrased for the user and swallowed. `measure()` engine-500 → unmeas
 - Governor semantics alignment: ai_toolbox `contextGuardToolResultCap` ↔ here `maxToolResultTokens`.
 
 ---
-*Gates at last verification (11.12.2026): typecheck ✅ · lint ✅ · build ✅ · vitest 3 files / 40 tests green.*
+*Gates at last verification (11.12.2026): typecheck ✅ · lint ✅ · build ✅ · vitest 4 files / 47 tests green.*

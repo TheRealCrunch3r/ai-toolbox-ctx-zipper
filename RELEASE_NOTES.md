@@ -21,4 +21,4 @@ ctx-zipper is the compaction half of a two-plugin setup with
 [ai_toolbox](https://github.com/TheRealCrunch3r/ai-toolbox) (tool provider, v1.9.26 current canon: 117 tools). The two plugins version independently; tested pairing = ctx-zipper v0.1.x + ai_toolbox v1.9.x on SDK ^1.5.0.
 
 ---
-*Gates at last verification (11.12.2026): typecheck ✅ · lint ✅ · build ✅ · vitest 3 files / 40 tests green.*
+*Gates at last verification (11.12.2026): typecheck ✅ · lint ✅ · build ✅ · vitest 4 files / 47 tests green.*

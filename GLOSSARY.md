@@ -10,6 +10,7 @@ Terms used across the ctx-zipper docs and server logs. Behavior details → [DOC
 | **Tail budget** (`keepRecentTokens`) | The verbatim, never-summarized end of the conversation — counted in **tokens**, not messages, because a single tool result can outweigh forty ordinary replies. Default 6000. |
 | **State document** | The consolidated note summarizer output: decisions/state/constraints only, no process narrative; final versions win over earlier ones; exact identifiers reproduced verbatim. Written per compaction (next to the transcript when `vaultPath` is set). |
 | **Offload pointer** (`toolOffload`) | In-context replacement for a tool result above 8000 bytes: a short preview + reference into `.context-zipper-offload\`. The full content lives in `<content-hash>.txt` — hash = filename, so identical content collapses to one shared copy. |
+| **Rehydration / page-in** (`injectRelevantOffloads`) | The reverse path: the newest user turn is lexically matched against pointer previews; a matching offload file's head (≤8000 chars per turn) returns to its slot marked `[rehydrated from offload …]`. Window copy only — durable stores never change. |
 | **Staged compaction** (P3, `stagedCompaction`) | Zero-cost pre-pass that removes empty turns and offloaded tool results *before* LLM summarization; if pruning drops the prompt under threshold, the lossy round is skipped entirely. Default on. |
 | **Prediction-loop takeover** | The SDK hook `predictionLoopHandler` firing on every generation-loop iteration — including intervening model calls of a running tool round — which is the only place compression can take effect inside a session before the host hard-stops at the window limit. |
 | **KV-prefix stability** | Sealed-chunk summary cache keys derive from content hashes and stay prefix-stable across append-only history growth, so the shared prompt prefix survives between compactions and the KV-cache stays warm; a cache hit suppresses the model call. |
@@ -28,7 +29,7 @@ Terms used across the ctx-zipper docs and server logs. Behavior details → [DOC
 
 ## Gates & canon stamps
 
-- **Gates (this repo):** `npm run typecheck` · `npm run lint` · `npm run build` · `npm test` (vitest). Last verified green 11.12.2026 — 3 files / 40 tests (compaction 24, archiveStore 4, sdkPort.boundary 12).
+- **Gates (this repo):** `npm run typecheck` · `npm run lint` · `npm run build` · `npm test` (vitest). Last verified green 11.12.2026 — 4 files / 47 tests (compaction 26, archiveStore 4, sdkPort.boundary 12, toolOffload.rehydrate 5).
 - **Canon:** the large regression suite lives with [ai_toolbox](https://github.com/TheRealCrunch3r/ai-toolbox) (v1.9.26: 93 suites / 1376 green); ctx-zipper has no canon of its own — gate discipline stays there.
 - **SDK contract:** `@lmstudio/sdk` ^1.5.0 on both sides; verified v1.5.0 facts pinned in code comments (`respond()` accepts callbacks + abort signal only, no per-call generation parameters).
 
