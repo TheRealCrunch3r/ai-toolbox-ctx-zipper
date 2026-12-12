@@ -50,6 +50,11 @@ type SessionTool = ToolPort;
 // this floor covers the "barely anything new" cases that would otherwise re-trigger every few turns.
 const DELTA_TOKEN_FLOOR = 512;
 
+// Braille dial frames for the compaction announcement (banner catalog option #5): rotated on a
+// timer while summarize() works, so the block reads as "still working" without any scripted
+// sequence. Ambient motion only — the final resting line is unchanged by this feature.
+const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
+
 // Last emitted ToolUseSession signature (module-level, per plugin instance): the diag line only
 // fires when opened-flag or tool set actually changes between rounds — stable sessions stay silent.
 let lastSessionSignature = "";
@@ -399,6 +404,17 @@ async function prepareChat(
     : undefined;
   announce?.appendText("Compacting context…");
 
+  // Braille dial while compaction runs: a timer rotates SPINNER_FRAMES and re-renders the block as
+  // "<glyph> <latest progress text>". summarize()'s onProgress keeps feeding the words; every exit
+  // path stops the dial via finally below, so no stray tick can overwrite the final line. Gated by
+  // showStatus like everything else here — with the toggle off, announce is undefined and this is inert.
+  let spinnerFrame = 0;
+  let progressText = "Compacting context…";
+  const renderAnnounce = () =>
+    announce?.replaceText(`${SPINNER_FRAMES[spinnerFrame % SPINNER_FRAMES.length]} ${progressText}`);
+  const spinnerTimer = announce ? setInterval(() => { spinnerFrame += 1; renderAnnounce(); }, 150) : undefined;
+  const stopSpinner = () => { if (spinnerTimer !== undefined) clearInterval(spinnerTimer); };
+
   try {
     // Incremental by design: when a compaction is on record we only summarize what was written
     // since its split point and fold it into the standing summary. Re-deriving state from the whole
@@ -433,12 +449,13 @@ async function prepareChat(
 
     let result: SummarizeResult = { summary: "", chunksTotal: 0, chunksSummarized: 0 };
     if (summaryInput.length > 0) {
-      announce?.replaceText("Compacting context…");
+      progressText = "Compacting context…";
+      renderAnnounce();
       result = await summarize(source, summaryInput, {
         signal: ctl.abortSignal,
         cache: createCache(vaultPath),
         chunkTokens: config.get<number>("chunkTokens"),
-        onProgress: text => announce?.replaceText(text),
+        onProgress: text => { progressText = text; renderAnnounce(); },
       });
     }
 
@@ -576,6 +593,10 @@ async function prepareChat(
     // Degraded path: no measurement travels along. Measuring the un-compacted history here would be
     // exactly the expensive call compaction failed to make, so the footer skips its ctx part.
     return { chat: history };
+  } finally {
+    // Every exit path (success, still-too-big, failure) lands here: the dial stops for good so no
+    // stray tick can overwrite the final line the block already rendered above.
+    stopSpinner();
   }
 }
 
