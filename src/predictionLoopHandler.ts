@@ -10,9 +10,11 @@ import {
   type ToolSessionPort,
   type ToolStatusControllerPort,
 } from "./sdkPort";
-import { archive, loadRecord, saveRecord } from "./archive";
+import { archive, loadRecord, saveRecord, stateDir } from "./archive";
 import { appendMessages, MAX_STORE_BYTES, storePath } from "./archiveStore";
 import { createCache } from "./cache";
+import { ingestPins, renderPinnedSection } from "./pins";
+import { extractOffloadHashes, recordTelemetry } from "./telemetry";
 import { injectRelevantOffloads, offloadLargeToolResults } from "./toolOffload";
 import {
   buildChat,
@@ -45,6 +47,11 @@ type SessionTool = ToolPort;
 // this small adds nothing a reader could notice. The empty-delta guard above still covers the zero case;
 // this floor covers the "barely anything new" cases that would otherwise re-trigger every few turns.
 const DELTA_TOKEN_FLOOR = 512;
+
+// Last emitted ToolUseSession signature (module-level, per plugin instance): the diag line only
+// fires when opened-flag or tool set actually changes between rounds — stable sessions stay silent.
+let lastSessionSignature = "";
+
 export async function handlePredictionLoop(ctl: LoopHandlerControllerPort) {
   const signal = ctl.abortSignal;
   const history = await ctl.pullHistory();
@@ -81,7 +88,13 @@ export async function handlePredictionLoop(ctl: LoopHandlerControllerPort) {
   }
 
   ctl.debug(`Tool use session: opened=${sessionOpened}, tools=${tools.length}`);
-  console.log("[CtxZipper][diag] ToolUseSession opened=" + sessionOpened + " tools=" + tools.length + (tools.length ? " first=[" + tools.slice(0, 3).map(t => ((t && t.name) || "?")).join(",") + "]" : ""));
+  // Log the diag line only on state transitions, not every round boundary — a stable tool set
+  // would otherwise re-emit ~40 identical lines per day into the very window we compress.
+  const sessionSig = `${sessionOpened}:${tools.map(t => ((t && t.name) || "?")).join(",")}`;
+  if (sessionSig !== lastSessionSignature) {
+    lastSessionSignature = sessionSig;
+    console.log("[CtxZipper][diag] ToolUseSession opened=" + sessionOpened + " tools=" + tools.length + (tools.length ? " first=[" + tools.slice(0, 3).map(t => ((t && t.name) || "?")).join(",") + "]" : ""));
+  }
 
   // A session that opens but hands back nothing is the failure that looks like success: the model
   // gets no tools, cannot say so, and narrates tool calls it never made. Only worth flagging when
@@ -225,6 +238,7 @@ async function prepareChat(
   const keepRecentTokens = config.get<number>("keepRecentTokens");
   const vaultPath = config.get<string>("vaultPath").trim();
   const showStatus = config.get<boolean>("showStatus");
+  const maxPinChars = config.get<number>("maxPinChars");
   const archiving = vaultPath !== "";
 
   if (!isLLM(source)) {
@@ -243,6 +257,12 @@ async function prepareChat(
   // note can also point at this conversation's verbatim log (see archiveStore.ts).
   const note = archiving ? memoryNote(vaultPath, folder, key) : undefined;
   const saved = await loadRecord(vaultPath, key);
+
+  // Pin channel: harvested EVERY post (Owner decision 12.12), so a nomination is durable the moment
+  // it is written — independent of whether compaction fires this turn. ingestPins is best-effort and
+  // announces evictions in diag logs; nothing here can throw into the prediction loop.
+  const pins = await ingestPins(stateDir(vaultPath), key, messages, maxPinChars);
+  const pinnedSection = pins.length > 0 ? renderPinnedSection(pins).join("\n") : undefined;
 
   // Phase-2 offload runs BEFORE anything measures or decides: a tool dump of tens of thousands of tokens
   // inside the verbatim window is exactly what pushes chats over the trigger, so shedding it first can
@@ -265,10 +285,18 @@ async function prepareChat(
   const rehydrated = await injectRelevantOffloads(vaultPath, windowMessages, systemCount);
   const preparedWindow = rehydrated.messages;
 
+  // Never-refetched telemetry (improvement item 3): hashes seen leaving the window as pointers vs.
+  // hashes paged back this post. Pointer-bearing text exists in BOTH arrays — history keeps earlier
+  // posts' pointers, offloaded.messages carries today's — and hash dedup makes the merge idempotent.
+  // Pure accounting: best-effort inside recordTelemetry, never throws into the loop.
+  const leftHashes = [...messages, ...offloaded.messages].flatMap(message => extractOffloadHashes(message.getText()));
+  await recordTelemetry(stateDir(vaultPath), key, leftHashes, rehydrated.stats.refetchedHashes);
+
   // Reuse the previous compaction verbatim while it still fits: an identical prefix is what lets the
   // KV cache survive between messages. Re-summarizing every turn would reprocess the whole prompt.
   let candidate = buildChat(history, preparedWindow, systemCount, {
     memoryNote: note,
+    pinnedSection,
     ...(saved !== undefined && saved.splitIndex < messages.length
       ? { splitIndex: saved.splitIndex, summary: saved.summary }
       : {}),
@@ -433,6 +461,7 @@ async function prepareChat(
     // only oversized tool results inside the kept tail arrive as pointers instead of raw bytes.
     candidate = buildChat(history, windowMessages, systemCount, {
       memoryNote: note,
+      pinnedSection,
       splitIndex,
       summary,
     });

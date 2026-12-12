@@ -107,4 +107,18 @@ export const configSchematics = createConfigSchematics()
     },
     true,
   )
+  .field(
+    "maxPinChars",
+    "numeric",
+    {
+      min: 500, max: 16000, int: true, slider: { min: 500, max: 16000, step: 250 },
+      displayName: "Pinned facts budget (chars)",
+      subtitle:
+        "How many characters of verbatim pinned lines (lines starting with \"📌 PIN:\") survive compaction " +
+        "untouched. Pinned lines never pass through summarization — they are shown above the compressed " +
+        "state and outrank any reworded prose. Over budget, the oldest pins are evicted first; every " +
+        "eviction is announced in the logs. Roughly 4 chars per token: 4000 ≈ 1000 tokens.",
+    },
+    4000,
+  )
   .build();

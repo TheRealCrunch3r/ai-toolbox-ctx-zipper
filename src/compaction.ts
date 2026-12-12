@@ -32,10 +32,11 @@ const OPENING_TURNS = 3;
  * of 16k) for a lot of throughput. The value is load-bearing for invariant 3 — changing it reshapes
  * every chunk boundary and invalidates the cache once.
  */
-// Bumped whenever the transcript rendering itself changes (not just its budget): a format change
-// reshapes every chunk render, so old entries are unreachable by construction. Namespacing keys
-// with this version keeps an intentional invalidation from being mistaken for cache rot.
-export const SUMMARIZER_TRANSCRIPT_VERSION = 2;
+// Bumped whenever anything that shapes the summarizer's OUTPUT changes — transcript rendering or the
+// prompt template itself: either reshapes what a cached entry means, so old entries must be unreachable
+// by construction. Namespacing keys with this version keeps an intentional invalidation from being
+// mistaken for cache rot, and lands it as one clean refill instead of format-mixing inside a merge.
+export const SUMMARIZER_TRANSCRIPT_VERSION = 3;
 const CHUNK_TOKENS = 16_000;
 
 export type TokenSource = TokenSourcePort;
@@ -238,15 +239,22 @@ export function renderTranscript(messages: Array<EngineMessage>): string {
   return messages.map(renderOne).join("\n\n");
 }
 
+// Fixed section set for the consolidated state document (structured-format item, Owner-approved 12.12).
+// Every header has a fixed job; "Evidence" exists because narrative prose paraphrases log lines and
+// error output that later get quoted back verbatim — a reworded measurement line is no longer evidence.
+// Changing this set reshapes every summary's output, which is why the transcript version below rides along:
+// chunk-cache keys namespace what shapes each partial state, so the change lands as one clean refill
+// instead of old-format and new-format summaries mixing inside a merge.
 const STATE_SECTIONS = [
   "## Objective",
   "## State of play",
-  "## Decisions and why",
+  "## Decisions and why (one-line rationale per decision)",
   "## Limits and constraints",
-  "## Paths and files",
+  "## Paths, files and constants (namespaced values exactly as written)",
   "## Code and commands that matter",
   "## Problems already solved",
-  "## Unresolved questions",
+  "## Open questions",
+  "## Evidence (verbatim excerpts only — log lines, command output, error messages copied byte-exactly from the conversation; never paraphrased or reconstructed; omit when there is nothing quotable)",
 ].join("\n");
 
 /** Shared skeleton for both model calls: strip the persona, state the rules, list the sections. */
@@ -260,6 +268,7 @@ function briefing(task: string, material: string): string {
     "- No process narrative: exploratory steps, failed attempts and dead ends are dropped unless they explain a decision or constraint that survived.",
     "- Negative constraints are load-bearing facts, never narrative: rejected approaches, things that already failed, and instructions not to do X must survive under 'Limits and constraints'.",
     "- Reproduce paths, names, numbers, versions and identifiers exactly as written.",
+    "- Evidence is copied, never composed: under the Evidence section reproduce log lines, command output and error messages character-for-character as they appear in the conversation; if something is only remembered rather than quoted above, it does not belong there.",
     "- Invent nothing, do not comment, omit sections that hold no content.",
     "- Write in the conversation's language; keep the section headings as given.",
     "",
@@ -490,6 +499,11 @@ export function memoryNote(vaultPath: string, folder: string, fingerprintKey: st
     "",
     `Each conversation stores its folder under ${vaultPath} on its own. Picking up earlier work means ` +
       "reading the corresponding state.md — that is how knowledge crosses conversation boundaries.",
+    "",
+    'If a fact must survive every future compaction EXACTLY as written — a decision, an invariant, a path or',
+    "constant, a standing rule — put it on its own line starting with \"📌 PIN:\". Pinned lines never pass",
+    "through summarization; they are kept verbatim and shown above the compressed state, where they outrank",
+    "any reworded prose.",
   ].join("\n");
 }
 
@@ -504,16 +518,22 @@ export function buildChat(
   base: ChatPort,
   all: Array<EngineMessage>,
   systemTurns: number,
-  options: { splitIndex?: number; summary?: string; memoryNote?: string },
+  options: { splitIndex?: number; summary?: string; memoryNote?: string; pinnedSection?: string },
 ): ChatPort {
-  const { memoryNote, summary } = options;
-  if (memoryNote === undefined && summary === undefined) {
+  const { memoryNote, summary, pinnedSection } = options;
+  if (memoryNote === undefined && summary === undefined && pinnedSection === undefined) {
     return base;
   }
 
   const sections = [all.slice(0, systemTurns).map(message => message.getText()).join("\n\n")];
   if (memoryNote !== undefined) {
     sections.push("", memoryNote);
+  }
+  // Pins ride verbatim between the memory note and the compressed state: rendered upstream by the
+  // pin module (which owns their layout), injected here without ever passing a model call — so no
+  // summary can soften what was pinned. Where prose disagrees, the pinned lines win.
+  if (pinnedSection !== undefined) {
+    sections.push("", pinnedSection);
   }
   if (summary !== undefined) {
     sections.push(

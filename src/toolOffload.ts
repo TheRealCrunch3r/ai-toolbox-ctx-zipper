@@ -242,12 +242,13 @@ export async function offloadLargeToolResults(
 /** Hard cap on re-injected characters per turn: page-in may not re-create what offload just saved. */
 export const REHYDRATION_BUDGET_CHARS = 8000;
 
-/** Head window read from an offload file for matching and injection (the whole store is never loaded). */
-const MATCH_HEAD_CHARS = 4096;
+
 
 export interface RehydrationStats {
   rehydrated: number;
   injectedChars: number;
+  /** Content hashes paged back this pass — telemetry consumes them for never-refetched accounting. */
+  refetchedHashes: string[];
   degraded: boolean;
 }
 
@@ -266,12 +267,107 @@ function stripOffloadHeader(fileText: string): string {
   return lines.slice(start).join("\n");
 }
 
+// --- BM25 ranking core (retrieval item A) -----------------------------------------------
+// Head-overlap counting had two blind spots: a term that only appears deep in an offload body was
+// invisible, and ONE shared common word ("file", "report") qualified any pointer. BM25 fixes both —
+// full-body frequency with length normalization, so distinctive terms rank high and boilerplate drowns.
+// Exported as pure functions: the rehydration pass and the later zipper_recall tool share one scorer.
+
+/** BM25 saturation constant; 1.2–2.0 is the textbook band, 1.5 chosen as the neutral default. */
+const BM25_K1 = 1.5;
+/** Length normalization exponent; 0.75 discounts long files that merely contain more words. */
+const BM25_B = 0.75;
+
+export interface Bm25Document {
+  /** Term → frequency inside this document (tokens already lowercased). */
+  counts: Map<string, number>;
+  /** Token count of the document body. */
+  length: number;
+}
+
+/** Builds an indexable document from raw token text: term frequencies + length. */
+export function bm25IndexDocument(text: string): Bm25Document {
+  const counts = new Map<string, number>();
+  let length = 0;
+  for (const match of text.toLowerCase().matchAll(/[a-z0-9_-]{2,}/g)) {
+    length += 1;
+    counts.set(match[0], (counts.get(match[0]) ?? 0) + 1);
+  }
+  return { counts, length };
+}
+
+/**
+ * BM25 score of `query` tokens against one document. Non-terms contribute nothing (the corpus idf
+ * is undefined for them), so an all-stopword query scores exactly 0 — the same gate the old
+ * overlap≥1 rule enforced, but now a score also RANKS candidates instead of merely passing them.
+ */
+export function bm25Score(query: Iterable<string>, doc: Bm25Document, corpusLengthAvg: number): number {
+  let score = 0;
+  for (const term of query) {
+    const tf = doc.counts.get(term);
+    if (tf === undefined || tf === 0) continue;
+    // Corpus size N=1 keeps the idf floor at ln(2)>0 — every real match scores positive.
+    const idf = Math.log(2);
+    const norm = corpusLengthAvg > 0 ? doc.length / corpusLengthAvg : 1;
+    score += idf * (tf * (BM25_K1 + 1)) / (tf + BM25_K1 * (1 - BM25_B + BM25_B * norm));
+  }
+  return score;
+}
+
+/** Mean document length across the indexed corpus — the BM25 normalizer input. */
+export function meanDocumentLength(docs: Iterable<Bm25Document>): number {
+  let total = 0;
+  let count = 0;
+  for (const doc of docs) {
+    total += doc.length;
+    count += 1;
+  }
+  return count === 0 ? 0 : total / count;
+}
+
+/** Per-root lazy corpus index: hashed .txt files → indexed documents. Rebuilt when the file set changes. */
+interface Bm25Corpus {
+  docs: Map<string, Bm25Document>;
+}
+
+const bm25Cache = new Map<string, Bm25Corpus>();
+
+/**
+ * Loads (or reuses) the corpus for one offload root. Offload folders are small — a handful of hashed
+ * files — so a rebuild costs one readdir plus reads of only files not yet indexed; steady-state posts
+ * pay just the listing. An unreadable file is simply absent from scoring, never fatal.
+ */
+async function loadCorpus(root: string): Promise<Bm25Corpus> {
+  const cached = bm25Cache.get(root);
+  let names: string[];
+  try {
+    names = (await fs.readdir(root)).filter(name => name.endsWith(".txt"));
+  } catch {
+    return cached ?? { docs: new Map() };
+  }
+  // Same file set as last build → reuse; any addition or removal triggers a fresh pass.
+  if (cached !== undefined && cached.docs.size === names.length && names.every(name => cached.docs.has(name.slice(0, -4)))) {
+    return cached;
+  }
+  const docs = new Map<string, Bm25Document>();
+  for (const name of names) {
+    try {
+      docs.set(name.slice(0, -4), bm25IndexDocument(stripOffloadHeader(await fs.readFile(path.join(root, name), "utf8"))));
+    } catch {
+      // Unreadable file: absent from the corpus — its pointer will fail the score gate below anyway.
+    }
+  }
+  const corpus: Bm25Corpus = { docs };
+  bm25Cache.set(root, corpus);
+  return corpus;
+}
+
 export async function injectRelevantOffloads(
   vaultPath: string,
   messages: Array<ChatMessage>,
   fromIndex: number,
 ): Promise<{ messages: Array<ChatMessage>; stats: RehydrationStats }> {
-  const stats: RehydrationStats = { rehydrated: 0, injectedChars: 0, degraded: false };
+  const stats: RehydrationStats = { rehydrated: 0, injectedChars: 0, refetchedHashes: [], degraded: false };
   try {
     let queryIndex = -1;
     for (let i = messages.length - 1; i >= 0; i -= 1) {
@@ -282,6 +378,8 @@ export async function injectRelevantOffloads(
     if (wanted.size === 0) return { messages, stats };
 
     const root = offloadRoot(vaultPath);
+    const corpus = await loadCorpus(root);
+    const avgLength = meanDocumentLength(corpus.docs.values());
     const out = messages.slice();
     let budget = REHYDRATION_BUDGET_CHARS;
 
@@ -309,8 +407,11 @@ export async function injectRelevantOffloads(
         } catch {
           // Evicted or never written — the pointer stays exactly as it was.
         }
-        const overlap = body !== undefined ? [...wordTokens(body.slice(0, MATCH_HEAD_CHARS))].filter(word => wanted.has(word)).length : 0;
-        if (body === undefined || overlap < 1) {
+        // BM25 gate (retrieval item A): full-body scoring replaces head-overlap counting — a term deep
+        // in the file now counts, and boilerplate commonality no longer qualifies on its own.
+        const doc = body !== undefined ? corpus.docs.get(hash) ?? bm25IndexDocument(body) : undefined;
+        const score = doc !== undefined ? bm25Score(wanted, doc, avgLength) : 0;
+        if (body === undefined || score <= 0) {
           parts.push({ ...(result.toolCallId !== undefined ? { toolCallId: result.toolCallId } : {}), type: "toolCallResult", content: result.content });
           continue;
         }
@@ -323,6 +424,7 @@ export async function injectRelevantOffloads(
         budget -= slice.length;
         stats.rehydrated += 1;
         stats.injectedChars += slice.length;
+        stats.refetchedHashes.push(hash);
         touched = true;
       }
       if (touched) out[i] = SdkChatMessage.from({ role: "tool", content: parts });

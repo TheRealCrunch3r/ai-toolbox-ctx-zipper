@@ -347,16 +347,19 @@ describe("prompt structure contract", () => {
     for (const section of [
       "## Objective",
       "## State of play",
-      "## Decisions and why",
+      "## Decisions and why (one-line rationale per decision)",
       "## Limits and constraints",
-      "## Paths and files",
+      "## Paths, files and constants (namespaced values exactly as written)",
       "## Code and commands that matter",
       "## Problems already solved",
-      "## Unresolved questions",
+      "## Open questions",
+      "## Evidence (verbatim excerpts only",
     ]) {
       expect(prompt).toContain(section);
     }
     expect(prompt).toContain("only the final version survives");
+    // The evidence rule is load-bearing: copied byte-exactly, never composed from memory.
+    expect(prompt).toContain("Evidence is copied, never composed");
     expect(prompt).toContain("Reproduce paths, names, numbers, versions and identifiers exactly as written.");
     expect(prompt).toContain("No process narrative: exploratory steps, failed attempts and dead ends are dropped unless they explain a decision or constraint that survived.");
     expect(prompt).toContain("Negative constraints are load-bearing facts, never narrative");
@@ -376,7 +379,7 @@ describe("prompt structure contract", () => {
     expect(prompts).toHaveLength(3); // two chunk summaries + one merge call (budget 25 vs 10/message)
     const merged = prompts[2] ?? "";
     expect(merged).toContain("## Objective");
-    expect(merged).toContain("## Unresolved questions");
+    expect(merged).toContain("## Open questions");
     expect(merged).toContain("later states override earlier ones on any contradiction");
     expect(merged).toContain("--- PARTIAL STATE 1 ---");
     expect(merged).toContain("--- PARTIAL STATE 2 ---");
