@@ -24,7 +24,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as fsSync from "node:fs";
 import type { ChatMessage } from "@lmstudio/sdk";
-import { handlePredictionLoop } from "../predictionLoopHandler";
+import { createGenStats, handlePredictionLoop } from "../predictionLoopHandler";
 import type {
   ActOptsPort,
   ChatMessagePort,
@@ -82,6 +82,8 @@ interface RecordedBlock {
   toolRequests: Array<Record<string, unknown>>;
   toolResults: Array<Record<string, unknown>>;
   styles: Array<unknown>;
+  /** Style passed at creation (e.g. { type: "thinking" }) — undefined for plain blocks. */
+  initial?: unknown;
 }
 
 interface FakeWorld {
@@ -232,8 +234,9 @@ function makeWorld(opts: WorldOpts = {}): FakeWorld {
         },
       };
     },
-    createContentBlock: () => {
+    createContentBlock: (opts?: Record<string, unknown>) => {
       const block: RecordedBlock = { texts: [], toolRequests: [], toolResults: [], styles: [] };
+      if (opts !== undefined && opts["style"] !== undefined) block.initial = opts["style"];
       blocks.push(block);
       return {
         appendText: (text: string) => {
@@ -478,5 +481,76 @@ describe("stats footer (showStats)", () => {
       s => s.final !== undefined && s.final.status === "done"
     );
     expect(footers).toHaveLength(0);
+  });
+});describe("reasoning routing and fragment-type observability", () => {
+  // The "thinking box never shows / deliberation renders inline" symptom (12.12 owner report):
+  // these tests pin which side the plugin is responsible for. When fragments ARRIVE tagged, they
+  // must land in a thinking-styled block and delimiters must never leak into visible text; when
+  // nothing arrives tagged, the histogram diag proves it from the log instead of by inference.
+
+  const typed = (
+    reasoningType: PredictionFragmentPort["reasoningType"],
+    text = "",
+    isStructural?: boolean,
+  ): PredictionFragmentPort => ({ ...fragment(text), reasoningType, isStructural });
+
+  it("routes tagged reasoning into a thinking-styled block; delimiters never leak into content", async () => {
+    const world = makeWorld({
+      session: "ok",
+      tools: [fakeTool("echo")],
+      act: async opts => {
+        opts.onRoundStart?.(0); // roundIndex is a required port argument; the handler ignores it
+        opts.onPredictionFragment?.(typed("reasoningStartTag", "", true));
+        opts.onPredictionFragment?.(typed("reasoning", "inner thought"));
+        opts.onPredictionFragment?.(typed("reasoningEndTag", "", true));
+        opts.onPredictionFragment?.(fragment("visible answer"));
+        return { content: "done" };
+      },
+    });
+    await handlePredictionLoop(world.ctl);
+
+    const thinking = world.blocks.find(
+      b => JSON.stringify(b.initial) === JSON.stringify({ type: "thinking" }),
+    );
+    expect(thinking).toBeDefined();
+    expect(thinking?.texts).toEqual(["inner thought"]);
+    // The end tag closes the block (ended flag), without any text of its own.
+    expect(thinking?.styles).toEqual([{ type: "thinking", ended: true }]);
+
+    const contentBlock = world.blocks.find(b => b.initial === undefined);
+    expect(contentBlock?.texts).toEqual(["visible answer"]);
+
+    // Delimiter fragments carry LM Studio's internal separator text — never visible chat text.
+    expect(world.blocks.flatMap(b => b.texts).join("")).not.toContain("LM_STUDIO_INTERNAL");
+  });
+
+  it("counts every reasoningType key — structural ones included — into the per-reply histogram", () => {
+    const gen = createGenStats();
+    gen.track(typed("reasoningStartTag", "", true));
+    gen.track({ ...fragment("a", 3), reasoningType: "reasoning" });
+    gen.track(typed("reasoningEndTag", "", true));
+
+    const stats = gen.finish();
+    expect(stats.byType).toEqual({ reasoningStartTag: 1, reasoning: 1, reasoningEndTag: 1 });
+    // Token accounting unchanged by the histogram: structural fragments stay out of "gen".
+    expect(stats.tokens).toBe(3);
+  });
+
+  it("emits one fragment-type histogram diag line per completed reply", async () => {
+    const world = makeWorld(); // tool-less path; default respond() yields one rt:"none" fragment
+    const logs: Array<string> = [];
+    const realLog = console.log;
+    console.log = (...args: Array<unknown>) => {
+      logs.push(args.map(a => String(a)).join(" "));
+    };
+    try {
+      await handlePredictionLoop(world.ctl);
+    } finally {
+      console.log = realLog;
+    }
+    const hist = logs.find(l => l.startsWith("[CtxZipper][diag] fragment types this reply:"));
+    expect(hist).toBeDefined();
+    const line = String(hist);
+    expect(JSON.parse(line.slice(line.indexOf("{")))).toEqual({ none: 1 });
   });
 });

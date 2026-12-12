@@ -625,7 +625,9 @@ async function runPrediction(
         block.appendText(fragment.content);
       }
     }
-    void emitStatsFooter(ctl, ctx, gen.finish());
+    const stats = gen.finish();
+  logFragmentTypes(stats);
+  void emitStatsFooter(ctl, ctx, stats);
     return;
   }
 
@@ -807,7 +809,20 @@ async function runPrediction(
   // Reaching here means a complete reply (first attempt or its one guarded retry finished cleanly);
   // every failure path above either returned, rethrew to handlePredictionLoop's phrasing, or turned
   // an abort into an AbortError. The footer is the last thing this loop owns.
-  void emitStatsFooter(ctl, ctx, gen.finish());
+  const stats = gen.finish();
+  logFragmentTypes(stats);
+  void emitStatsFooter(ctl, ctx, stats);
+}
+
+/**
+ * One diag line per completed reply: which reasoningType fragments the host actually delivered.
+ * A reply showing deliberation as plain text with NO "reasoning"/delimiters in this histogram
+ * means the classification never happened upstream (model template / LM Studio parsing) — nothing
+ * a loop handler can route into a thinking block. Added 12.12 to settle exactly that question from
+ * the log instead of by inference; one line per reply, same noise class as act.onRoundStart.
+ */
+function logFragmentTypes(stats: GenStats): void {
+  console.log("[CtxZipper][diag] fragment types this reply:", JSON.stringify(stats.byType));
 }
 
 /** The overflow errors LM Studio raises when even the (already compacted) prompt no longer fits. */
@@ -905,10 +920,14 @@ function statsMark(pct: number | undefined): string {
   return "";
 }
 
-interface GenStats {
+export interface GenStats {
   /** Sum of fragment.tokensCount over all non-structural fragments — the model's own count, which
    * drifts slightly at individual fragment boundaries but is exact in total. */
   tokens: number;
+  /** Fragment counts per reasoningType key across this whole reply ("none", "reasoning",
+   * "reasoningStartTag", "reasoningEndTag", "ended") — structural fragments included, so a reply
+   * can be told apart from one where the host never classified thinking at all (12.12 diag pass). */
+  byType: Record<string, number>;
   /** Wall-clock span of the whole model output for this reply — first non-structural fragment to
    * last, prefill excluded; same token population and time base llama.cpp reports as "tg". */
   spanMs: number;
@@ -916,9 +935,12 @@ interface GenStats {
   firstTokenMs?: number;
 }
 
-function createGenStats(): { track(fragment: PredictionFragmentPort): void; finish(): GenStats } {
+export function createGenStats(): { track(fragment: PredictionFragmentPort): void; finish(): GenStats } {
   const startedAt = Date.now();
   let tokens = 0;
+  // Fragment-type histogram (12.12 diag pass): counted BEFORE the structural gate so reasoning
+  // delimiters count too — "did the host ever classify thinking?" is exactly what this answers.
+  const byType: Record<string, number> = {};
   // Whole-generation span (llama.cpp tg semantics): first model fragment — reasoning included — to
   // the last one. The visibility distinction below only serves the ttft gate, not "gen" anymore.
   let lastFragmentAt: number | undefined;
@@ -926,6 +948,8 @@ function createGenStats(): { track(fragment: PredictionFragmentPort): void; fini
 
   return {
     track(fragment) {
+      const typeKey = String(fragment.reasoningType);
+      byType[typeKey] = (byType[typeKey] ?? 0) + 1;
       if (fragment.isStructural) return; // internal separators, not model output
       const now = Date.now();
       tokens += fragment.tokensCount;
@@ -935,6 +959,7 @@ function createGenStats(): { track(fragment: PredictionFragmentPort): void; fini
     finish() {
       return {
         tokens,
+        byType,
         spanMs:
           lastFragmentAt !== undefined && firstTokenMs !== undefined
             ? Math.max(0, lastFragmentAt - (startedAt + firstTokenMs))
