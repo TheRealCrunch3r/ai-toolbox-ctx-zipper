@@ -108,6 +108,21 @@ export const configSchematics = createConfigSchematics()
     true,
   )
   .field(
+    "toolReservePercent",
+    "numeric",
+    {
+      min: 5, max: 50, int: true, slider: { min: 5, max: 50, step: 5 },
+      displayName: "Tool budget reserve (%)",
+      subtitle:
+        "How much of the model's window is kept free for its own answer plus tool definitions, so verbatim " +
+        "tool output never squeezes a reply into truncation. Models differ in how hungry they are per round — " +
+        "a lower value gives tools more room; raise it if replies keep dying mid-tool-call with malformed JSON. " +
+        "A minimum of 8k tokens is always reserved regardless. Every compaction records the model and window " +
+        "figures in its rolling log, so this can be calibrated per model from evidence.",
+    },
+    25,
+  )
+  .field(
     "maxPinChars",
     "numeric",
     {

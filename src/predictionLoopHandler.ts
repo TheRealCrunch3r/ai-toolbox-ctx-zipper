@@ -15,6 +15,7 @@ import { appendMessages, MAX_STORE_BYTES, storePath } from "./archiveStore";
 import { createCache } from "./cache";
 import { ingestPins, renderPinnedSection } from "./pins";
 import { buildZipperRecallTool } from "./recall";
+import { logCompactionOutcome, modelLabel } from "./compactionLog";
 import { extractOffloadHashes, recordTelemetry } from "./telemetry";
 import { injectRelevantOffloads, offloadLargeToolResults } from "./toolOffload";
 import {
@@ -116,7 +117,7 @@ export async function handlePredictionLoop(ctl: LoopHandlerControllerPort) {
   }
 
   const maxToolResultTokens = globalConfig.get<number>("maxToolResultTokens");
-  const budget = await toolBudget(source, prepared.chat, prepared.ctx);
+  const budget = await toolBudget(source, prepared.chat, prepared.ctx, globalConfig.get<number>("toolReservePercent"));
 
   // Item 4B: zipper_recall rides alongside whenever the session has tools at all — runPrediction branches
   // on the tool list (L554 region), so attaching it to a refused/empty-tool session would flip that reply
@@ -209,20 +210,33 @@ export async function handlePredictionLoop(ctl: LoopHandlerControllerPort) {
  * tokens on every single request. The reserve below is a guess at their weight, and a deliberately
  * generous one: overestimating costs a little verbatim tool output, underestimating costs the reply.
  */
-async function toolBudget(source: TokenSource, chat: Chat, pre?: Measurement): Promise<number> {
+// Floor for the tool budget reserve: even a tiny window needs room for an entire agentic reply
+// (many rounds of thinking plus tool calls), so the percentage alone can never drop it below this.
+const RESERVE_FLOOR_TOKENS = 8000;
+
+/**
+ * The model-aware part is deliberate and modest: the reserve scales with the model's OWN window (limit)
+ * and its share is user-configurable via `toolReservePercent`, because models differ measurably in how
+ * much context they burn per round — a hard-coded quarter is one guess for all of them. A static
+ * per-model table was rejected as speculative: no runtime evidence here says WHICH models truncate, and
+ * the rolling compaction log (compactionLog.ts) now records model + window figures on every fire so the
+ * knob can be calibrated from real outcomes later instead of from a hunch. Overestimating the reserve
+ * only costs some verbatim tool output; underestimating it costs the reply (ToolCallRequestError).
+ */
+async function toolBudget(source: TokenSource, chat: Chat, pre?: Measurement, reservePercent = 25): Promise<number> {
   if (!isLLM(source)) {
     return 4000;
   }
-  // A quarter of the window, floor 8k. The reserve has to cover the model's whole reply, and an
-  // agentic reply is many rounds of thinking plus tool calls, not one paragraph. Too thin and the
-  // model runs out of room mid-tool-call, truncating it into a ToolCallRequestError. Overestimating
-  // only costs some verbatim tool output; underestimating costs the reply.
+  // The reserve has to cover the model's whole reply, and an agentic reply is many rounds of thinking
+  // plus tool calls, not one paragraph. Too thin and the model runs out of room mid-tool-call, truncating
+  // it into a ToolCallRequestError.
   // `pre` is the measurement prepareChat already took of this exact chat object (its `before` on
   // the no-compaction paths, its `after` once compaction ran); re-measuring here would be a second
   // full applyPromptTemplate + countTokens pass for identical numbers. Only the degraded path
   // (compaction threw, no ctx travels) pays for a fresh measurement.
   const { used, limit } = pre ?? (await measure(source, chat));
-  const reserve = Math.max(8000, Math.floor(limit * 0.25));
+  const share = Math.min(Math.max(reservePercent, 5), 50) / 100;
+  const reserve = Math.max(RESERVE_FLOOR_TOKENS, Math.floor(limit * share));
   return Math.max(0, limit - used - reserve);
 }
 
@@ -483,6 +497,25 @@ async function prepareChat(
     });
     const after = await measure(source, candidate);
     const reused = result.chunksTotal - result.chunksSummarized;
+
+    // Rolling cost accounting (COMPILOT-style per-round record, arXiv 2511.00592v1): one durable JSONL
+    // line per actual fire — model, window fill before/after, trigger share, message/chunk spend — so the
+    // fixed guesses (triggerPercent, DELTA_TOKEN_FLOOR) can be calibrated from evidence instead of feel.
+    // Best-effort by contract: a failing disk never costs the user their reply. Placed BEFORE both return
+    // paths below so "compacted but still too big" outcomes are recorded exactly like successful ones.
+    await logCompactionOutcome(vaultPath, {
+      at: new Date().toISOString(),
+      key,
+      model: modelLabel(source),
+      contextLimit: after.limit,
+      tokensBefore: before.used,
+      tokensAfter: after.used,
+      triggerPercent,
+      messagesToCompact: toCompact.length,
+      keptForSummary: summaryInput.length,
+      chunksSummarized: result.chunksSummarized,
+      chunksTotal: result.chunksTotal,
+    });
 
     // P3c [measured] — the one per-stage line that carries tokens, taken from measurements this
     // pass already paid for. Shows what each stage did end to end: S1 filtering, S2 chunk work,
