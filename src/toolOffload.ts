@@ -443,3 +443,65 @@ export async function injectRelevantOffloads(
     return { messages, stats };
   }
 }
+
+/** One ranked retrieval hit: the offload it came from, its score, and how much of its body was shown. */
+export interface RecallHit {
+  hash: string;
+  score: number;
+  charsShown: number;
+  bodyChars: number;
+}
+
+/**
+ * Explicit retrieval over this vault's offload archive (item 4B core): rank every archived file by BM25
+ * against `query` and return the top-k hits WITH their bodies, capped by one REHYDRATION_BUDGET_CHARS
+ * allowance shared across all hits. Same scorer, same corpus cache as automatic page-in — this is the
+ * model-driven counterpart to injectRelevantOffloads' luck-based matching: instead of betting on lexical
+ * overlap with the next user turn, the caller asks for what it needs mid-turn. Never throws; an unreadable
+ * or missing root simply yields zero hits. Pure data out — formatting and honesty markers belong to callers.
+ */
+export async function recallOffloads(
+  vaultPath: string,
+  query: string,
+  topK = 3,
+): Promise<{ hits: RecallHit[]; bodies: Map<string, string>; scanned: number }> {
+  const empty = { hits: [] as RecallHit[], bodies: new Map<string, string>(), scanned: 0 };
+  try {
+    const wanted = wordTokens(query);
+    if (wanted.size === 0) return empty;
+
+    const root = offloadRoot(vaultPath);
+    const corpus = await loadCorpus(root);
+    if (corpus.docs.size === 0) return empty;
+    const avgLength = meanDocumentLength(corpus.docs.values());
+
+    // Rank by score descending; ties keep Map insertion order for determinism. Non-terms stay out (score>0 gate).
+    const ranked: Array<{ hash: string; doc: Bm25Document; score: number }> = [];
+    for (const [hash, doc] of corpus.docs) {
+      const score = bm25Score(wanted, doc, avgLength);
+      if (score > 0) ranked.push({ hash, doc, score });
+    }
+    ranked.sort((a, b) => b.score - a.score);
+
+    let budget = REHYDRATION_BUDGET_CHARS;
+    const hits: RecallHit[] = [];
+    const bodies = new Map<string, string>();
+    for (const entry of ranked.slice(0, Math.max(1, topK))) {
+      if (budget <= 0) break;
+      let body: string | undefined;
+      try {
+        body = stripOffloadHeader(await fs.readFile(path.join(root, `${entry.hash}.txt`), "utf8"));
+      } catch {
+        continue; // Evicted or unreadable between index and read — skip silently, ranking already done.
+      }
+      const sliceChars = Math.min(budget, body.length);
+      hits.push({ hash: entry.hash, score: entry.score, charsShown: sliceChars, bodyChars: body.length });
+      bodies.set(entry.hash, body.slice(0, sliceChars));
+      budget -= sliceChars;
+    }
+    return { hits, bodies, scanned: corpus.docs.size };
+  } catch {
+    // Retrieval is best-effort by contract — a failed recall yields no hits, never an error into the loop.
+    return empty;
+  }
+}

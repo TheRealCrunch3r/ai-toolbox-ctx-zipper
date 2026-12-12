@@ -27,9 +27,17 @@ Replaces head-overlap counting in `injectRelevantOffloads` with BM25 scoring ove
 Expected production effect: fewer "never re-fetched" facts in the Item-3 telemetry line — that count is
 the measurable success signal for this change at the next real compaction cycle.
 
-## Part B — `zipper_recall(query)` tool (DESIGNED, implementation DEFERRED by Owner choice)
+## Part B — `zipper_recall(query)` tool (IMPLEMENTED 12.12)
 
-_Status re-confirmed 12.12 post-closeout: deferral stands. `src/index.ts` declares "We do not provide tools" and registers only config schematics + the prediction-loop handler — a plugin-provided tool would widen the Phase-4 sdkPort fence, which needs its own review before pickup. Nothing blocks it technically (corpus loader + scorer are exported/pure); only the registration surface does._
+_Original deferral superseded same day by Owner directive ("do both?"). The feared sdkPort widening turned out unnecessary: SDK v1.5 exports `rawFunctionTool({name, description, parametersJsonSchema, implementation})` (experimental EXP-RAW-FUNCTION), and `act()`'s Tool union accepts RawFunctionTools natively — so the tool rides the existing capTools→act pipeline with zero new interception logic and no port change (`{ name?, implementation }` already satisfies ToolPort; capTools' spread preserves description/schema)._
+
+Implemented shape (verified by gates + unit tests):
+- **Core** (`src/toolOffload.ts`, exported `recallOffloads(vaultPath, query, topK)`): ranks the per-root BM25 corpus against the query with the same `score > 0` gate and lazy cache as automatic page-in; shared `REHYDRATION_BUDGET_CHARS` allowance across all hits; never throws — missing root/evicted files/blank query yield honest zero hits.
+- **Tool** (`src/recall.ts`, sole sanctioned SDK touchpoint): builds the raw function with a bounded schema (`query` required, `topK` 1..5 default 3); implementation degrades to guidance strings instead of crashing; per-hit markers state hash, score and exactly how much of each body is shown (`first N of M chars` vs `complete`) — slices never presented as whole files.
+- **Wiring** (`src/predictionLoopHandler.ts`): appended to session tools only when archiving is on (`vaultPath !== ""`) so empty vaults aren't invited; passes through capTools like every other tool, obeying maxToolResultTokens + shared budget automatically. index.ts's "we do not provide tools" stance updated: the plugin now provides exactly one, its own retrieval tool.
+- **Tests**: 5 new cases (`src/tests/recall.test.ts`) — ranking/topK, budget honesty markers, empty/missing-root degradation, evicted-file skip, tool shape + end-to-end implementation path. Suite grew to **76 tests / 8 files**.
+
+Still out of scope for v1: cross-conversation recall (corpus is per-vault root, same blast radius as automatic page-in). Live production verification awaits Owner reload — expected signal: `tools=106` in the next ToolUseSession diag line and a model invoking `zipper_recall` after seeing offload pointers.
 
 Goal: let the model explicitly query its archive mid-turn instead of betting on lexical luck per post.
 

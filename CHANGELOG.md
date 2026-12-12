@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased — Item 4B: zipper_recall retrieval tool (12.12.2026)
+
+### Added
+
+- **`zipper_recall(query, topK?)`** — the plugin's first provided tool (`src/recall.ts` + exported `recallOffloads` in `src/toolOffload.ts`): lets the model explicitly search this conversation's offloaded archive mid-turn instead of relying on lexical luck per post. Built via SDK `rawFunctionTool` (EXP-RAW-FUNCTION); dispatched natively by `act()`'s Tool union — no sdkPort widening needed, no new interception logic. Rides capTools like every other tool, so results obey `maxToolResultTokens` and the shared budget automatically; internal slices share one `REHYDRATION_BUDGET_CHARS` allowance with honest per-hit markers (`first N of M chars` / `complete`). Offered only when archiving is on. Best-effort throughout: broken recall yields a guidance string, never an error into the loop. Design record updated in `docs/item4-retrieval-design.md` (Part B → IMPLEMENTED).
+- **Tests**: 5 new cases (`src/tests/recall.test.ts`) — ranking/topK ordering, budget honesty markers, empty/missing-root degradation, evicted-file skip mid-read, tool shape + implementation path. Suite now **76 tests across 8 files**.
+
+### Changed
+
+- `predictionLoopHandler.ts`: appends the recall tool to session tools when `vaultPath !== ""`; gate rationale documented inline (empty vault = nothing to recall). `index.ts`'s "we do not provide tools" comment superseded — one deliberate exception exists.
+
 ## Unreleased — Improvement arc items 1–4 (12.12.2026, commit `67a984a`)
 
 ### Added

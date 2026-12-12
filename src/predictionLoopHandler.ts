@@ -14,6 +14,7 @@ import { archive, loadRecord, saveRecord, stateDir } from "./archive";
 import { appendMessages, MAX_STORE_BYTES, storePath } from "./archiveStore";
 import { createCache } from "./cache";
 import { ingestPins, renderPinnedSection } from "./pins";
+import { buildZipperRecallTool } from "./recall";
 import { extractOffloadHashes, recordTelemetry } from "./telemetry";
 import { injectRelevantOffloads, offloadLargeToolResults } from "./toolOffload";
 import {
@@ -108,8 +109,16 @@ export async function handlePredictionLoop(ctl: LoopHandlerControllerPort) {
     });
   }
 
-  const maxToolResultTokens = ctl.getGlobalPluginConfig(configSchematics).get<number>("maxToolResultTokens");
+  const globalConfig = ctl.getGlobalPluginConfig(configSchematics);
+  const maxToolResultTokens = globalConfig.get<number>("maxToolResultTokens");
   const budget = await toolBudget(source, prepared.chat, prepared.ctx);
+
+  // Item 4B: the plugin's own retrieval tool rides alongside the session tools whenever archiving is on —
+  // without a vault there are no offloads to recall, so offering it would only invite empty calls. It goes
+  // through capTools like everything else, so its result obeys maxToolResultTokens and the shared budget;
+  // SDK act() dispatches rawFunction tools natively (Tool union), no interception needed here.
+  const vaultPath = globalConfig.get<string>("vaultPath").trim();
+  const offeredTools = vaultPath !== "" ? [...tools, buildZipperRecallTool(vaultPath)] : tools;
 
   // And once more right before the live window opens: aborting is cheap here, mid-round it costs a
   // logged "Generation failed".
@@ -120,7 +129,7 @@ export async function handlePredictionLoop(ctl: LoopHandlerControllerPort) {
       ctl,
       source,
       prepared.chat,
-      capTools(tools, { maxPerResult: maxToolResultTokens, budget }),
+      capTools(offeredTools, { maxPerResult: maxToolResultTokens, budget }),
       prepared.ctx,
     );
   } catch (error) {
