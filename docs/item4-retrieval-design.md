@@ -29,6 +29,8 @@ the measurable success signal for this change at the next real compaction cycle.
 
 ## Part B — `zipper_recall(query)` tool (DESIGNED, implementation DEFERRED by Owner choice)
 
+_Status re-confirmed 12.12 post-closeout: deferral stands. `src/index.ts` declares "We do not provide tools" and registers only config schematics + the prediction-loop handler — a plugin-provided tool would widen the Phase-4 sdkPort fence, which needs its own review before pickup. Nothing blocks it technically (corpus loader + scorer are exported/pure); only the registration surface does._
+
 Goal: let the model explicitly query its archive mid-turn instead of betting on lexical luck per post.
 
 Proposed shape when picked up later:

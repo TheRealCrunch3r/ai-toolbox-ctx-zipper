@@ -10,6 +10,7 @@ Table view of the version history. The detailed, Keep-a-Changelog-format log liv
 
 ## Unreleased (post-v0.1.2)
 
+- **Improvement arc items 1–4 (12.12, commit `67a984a`)** — verbatim pin channel (`📌 PIN:` marker harvested every post, `maxPinChars` default 4000, oldest-first eviction, injected byte-exact between memory note and compressed state); structured summaries with a verbatim-only Evidence section + transcript version bump 2→3 (clean one-time chunk-cache refill); never-refetched telemetry per message turn (diag fires only on change — silent by design); BM25 retrieval-based page-in replacing head-overlap counting (`score > 0` gate over full bodies, lazy corpus index). Fix: `ToolUseSession opened=` diag now emits only on state transitions instead of every round boundary. Suite **71/71** across 7 files; all four items live-verified in production logs post-reload (pins harvest, ~8000-char BM25 page-in, v3 cache MISS, end-to-end P3b compaction `11271 → 8057 tokens`). Part B (`zipper_recall`) deferred by Owner choice — design recorded in `docs/item4-retrieval-design.md`.
 - **Global settings scope (11.12)** — per-chat → app-wide registration (`withGlobalConfigSchematics`,
   ai_toolbox Option-A pattern): one shared value per field across all chats and restarts; handler reads via
   `getGlobalPluginConfig`. ⚠️ Values saved under the old per-chat registration do **not** migrate. Gates green at commit (typecheck/lint/build/3 test files). *Pending: live verification of a settings toggle persisting across chat + restart.*

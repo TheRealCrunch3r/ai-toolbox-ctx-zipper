@@ -5,6 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased — Improvement arc items 1–4 (12.12.2026, commit `67a984a`)
+
+### Added
+
+- **Verbatim pin channel** (`src/pins.ts`, new; config `maxPinChars` default 4000): any message line starting with the `📌 PIN:` marker is harvested every post into a per-conversation JSON store (`ai-toolbox-ctx-zipper-pins.json` in the plugin data dir), evicted oldest-first at the cap. Pins are injected **verbatim** between the memory note and the compressed state — no model call touches them, so no summary can soften what was pinned; where prose disagrees, the pinned lines win. The summarizer's `memoryNote` teaches the convention to the model. Live-verified post-reload: `pins harvested: 2 new, 2 standing`.
+- **Structured summaries with a verbatim Evidence section** (`src/compaction.ts`): state sections reworked around Decisions+rationale, Paths/files/constants (namespaced values reproduced exactly), Open questions, and an `## Evidence (verbatim excerpts only)` block — briefing rule: *evidence is copied, never composed*. `SUMMARIZER_TRANSCRIPT_VERSION` bumped **2→3** so the chunk cache refills once cleanly instead of mixing transcript formats. Live-verified: `key=2:` pre-reload → `key=3:` MISS post-reload; one P3b compaction measured end-to-end (`11271 → 8057/28160 tokens`).
+- **Never-refetched telemetry** (`src/telemetry.ts`, new): per-message accounting of offloaded content-hashes (left the window) vs rehydrated ones, idempotent merge into `ai-toolbox-ctx-zipper-telemetry.json`. The diag line `[CtxZipper][diag] memory telemetry: X left, Y re-fetched, Z never` fires **only on change** (`added > 0 || refetchedNow > 0`) — silent by design when nothing new moved.
+- **BM25 retrieval-based page-in** (`src/toolOffload.ts`, exported + unit-tested): `bm25IndexDocument`, `bm25Score` (k1=1.5, b=0.75), `meanDocumentLength`; a lazy per-root corpus index rebuilt only when the file set changes; strict `score > 0` gate replaces head-overlap counting and ranks candidates. Live-verified: `Rehydration: ~8000 chars page-in matched the current request`. Design record for Part B (`zipper_recall`) in `docs/item4-retrieval-design.md`; implementation deferred by Owner choice.
+
+### Changed
+
+- **`ToolUseSession opened=` diag emits only on state transitions** (`predictionLoopHandler.ts`, module-level `lastSessionSignature`): a stable tool set no longer re-emits ~40 identical lines per day into the very window being compressed; `ctl.debug` keeps per-round tracing.
+- Transcripts/rendering unchanged contract-wise: pin block rides between memoryNote and state (`compaction.ts` section push); `docs/ctx-zipper-improvements.md` removed at closeout, `docs/item4-retrieval-design.md` kept as the Part-A record + Part-B spike brief.
+
+### Validation (12.12.2026)
+
+- Gates green at commit: typecheck clean; vitest **71/71 across 7 files** (`compaction`, `archiveStore`, `sdkPort.boundary`, `toolOffload.rehydrate`, `pins` ×12 boundary, `telemetry`, `bm25`).
+- Live production verification post-reload: pin harvest fires, BM25 page-in matches the current request, offload/rehydration counters pair cleanly (49/49), v3 chunk-cache refill observed.
+- Item-3 emission condition proven by code read + live store file: pointer format at `toolOffload.ts` L140 (`content-hash ${hash}`) matches the extraction regex `/content-hash ([0-9a-f]{16})/` (L398); telemetry records exist with empty arrays → correct incremental gating, not dead code. First live diag emission awaits a genuinely new content hash leaving a window.
+- Item 4B (`zipper_recall`) remains deferred: `index.ts` deliberately provides no tools ("We do not provide tools") — pickup requires an sdkPort/tool-registration extension reviewed on its own merits (Phase 4 fence).
+
 ## Unreleased — LLM-perspective improvement arc (11.12.2026)
 
 ### Added

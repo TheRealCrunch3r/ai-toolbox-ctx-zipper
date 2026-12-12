@@ -29,6 +29,7 @@ help texts may be reworded.
 | `vaultPath` | string | **empty** | optional — Obsidian vault path | Where each compaction writes its two artifacts: the verbatim transcript and the consolidated state note. Leave empty to keep everything in memory and touch no disk. See [SECURITY.md](SECURITY.md). |
 | `showStatus` | boolean | **true** | **true** | Posts a short before/after line into the chat whenever compaction runs (tokens in / tokens out, archive-retention suffixes such as `archive paused at the 50-MiB cap`). |
 | `showStats` | boolean | **true** | **true** | One small footer line under every model reply: context usage (used/window, percent) + generation speed; reply length in tokens and time-to-first-token ride along. Label turns amber near 85% of the window, red past ~95%. |
+| `maxPinChars` | int (chars) | **4000** (~1000 tokens) | optional | Budget for the verbatim pin channel: any line starting with `📌 PIN:` is harvested into a per-conversation store and injected between the memory note and the compressed state, byte-exact — no summary call ever touches it. Oldest pins evict first when the budget is exceeded (with a diag line). Raise for more standing rules; lower to keep compaction output leaner. |
 
 ## Recommended preset (verified reference setup)
 
