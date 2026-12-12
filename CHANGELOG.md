@@ -23,7 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Gates green at commit: typecheck clean; vitest **71/71 across 7 files** (`compaction`, `archiveStore`, `sdkPort.boundary`, `toolOffload.rehydrate`, `pins` ×12 boundary, `telemetry`, `bm25`).
 - Live production verification post-reload: pin harvest fires, BM25 page-in matches the current request, offload/rehydration counters pair cleanly (49/49), v3 chunk-cache refill observed.
-- Item-3 emission condition proven by code read + live store file: pointer format at `toolOffload.ts` L140 (`content-hash ${hash}`) matches the extraction regex `/content-hash ([0-9a-f]{16})/` (L398); telemetry records exist with empty arrays → correct incremental gating, not dead code. First live diag emission awaits a genuinely new content hash leaving a window.
+- Item-3 **live-verified 12.12**: the diag fired in production (`[CtxZipper][diag] memory telemetry: 2 fact(s) left the window, 0 re-fetched, 2 never re-fetched (+1 new this post)` at 17:20:43). End-to-end chain proven on live messages: extraction reads pointer text from multi-part tool-message content (`getText()` surfaces it), incremental gating holds (silent turns between changes emit nothing), and the `never re-fetched` counter is the measurable signal item 4A's design doc targeted. Pointer format at `toolOffload.ts` L140 matches the extraction regex `/content-hash ([0-9a-f]{16})/` (L398).
 - Item 4B (`zipper_recall`) remains deferred: `index.ts` deliberately provides no tools ("We do not provide tools") — pickup requires an sdkPort/tool-registration extension reviewed on its own merits (Phase 4 fence).
 
 ## Unreleased — LLM-perspective improvement arc (11.12.2026)
