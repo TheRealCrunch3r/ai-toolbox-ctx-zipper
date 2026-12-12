@@ -88,20 +88,19 @@ export async function handlePredictionLoop(ctl: LoopHandlerControllerPort) {
     });
   }
 
-  // Resolve vaultPath before the diag below so it can report what the model is ACTUALLY offered —
-  // previously this line printed only the host-session count and could never show the plugin's own
-  // zipper_recall tool even when it was riding along, which made fresh builds look like stale ones.
+  // The diag below reports what is ACTUALLY offered, so the offer rule is resolved here: zipper_recall
+  // rides only when the session has tools at all (gate further down) — a refused or zero-tool session
+  // stays genuinely tool-less, which boundary contracts #2/#3 promise and flag loudly.
   const globalConfig = ctl.getGlobalPluginConfig(configSchematics);
-  const vaultPath = globalConfig.get<string>("vaultPath").trim();
-  const offeredCount = tools.length + (vaultPath !== "" ? 1 : 0);
+  const recallAttached = tools.length > 0;
 
   ctl.debug(`Tool use session: opened=${sessionOpened}, tools=${tools.length}`);
   // Log the diag line only on state transitions, not every round boundary — a stable tool set
   // would otherwise re-emit ~40 identical lines per day into the very window we compress.
-  const sessionSig = `${sessionOpened}:${offeredCount}:${tools.map(t => ((t && t.name) || "?")).join(",")}`;
+  const sessionSig = `${sessionOpened}:${recallAttached}:${tools.map(t => ((t && t.name) || "?")).join(",")}`;
   if (sessionSig !== lastSessionSignature) {
     lastSessionSignature = sessionSig;
-    console.log("[CtxZipper][diag] ToolUseSession opened=" + sessionOpened + " tools=" + tools.length + " offered=" + offeredCount + (vaultPath !== "" ? " (+zipper_recall)" : "") + (tools.length ? " first=[" + tools.slice(0, 3).map(t => ((t && t.name) || "?")).join(",") + "]" : ""));
+    console.log("[CtxZipper][diag] ToolUseSession opened=" + sessionOpened + " tools=" + tools.length + " offered=" + (recallAttached ? tools.length + 1 : 0) + (recallAttached ? " (+zipper_recall)" : "") + (tools.length ? " first=[" + tools.slice(0, 3).map(t => ((t && t.name) || "?")).join(",") + "]" : ""));
   }
 
   // A session that opens but hands back nothing is the failure that looks like success: the model
@@ -116,15 +115,17 @@ export async function handlePredictionLoop(ctl: LoopHandlerControllerPort) {
     });
   }
 
-  // (globalConfig and vaultPath were resolved above the diag so it can report the true offer count.)
   const maxToolResultTokens = globalConfig.get<number>("maxToolResultTokens");
   const budget = await toolBudget(source, prepared.chat, prepared.ctx);
 
-  // Item 4B: the plugin's own retrieval tool rides alongside the session tools whenever archiving is on —
-  // without a vault there are no offloads to recall, so offering it would only invite empty calls. It goes
-  // through capTools like everything else, so its result obeys maxToolResultTokens and the shared budget;
-  // SDK act() dispatches rawFunction tools natively (Tool union), no interception needed here.
-  const offeredTools = vaultPath !== "" ? [...tools, buildZipperRecallTool(vaultPath)] : tools;
+  // Item 4B: zipper_recall rides alongside whenever the session has tools at all — runPrediction branches
+  // on the tool list (L554 region), so attaching it to a refused/empty-tool session would flip that reply
+  // onto the act path and break the loud "tools are unavailable" degradation contracts. No vault required:
+  // offloads accumulate under the plugin's fallback state dir (archive.ts `stateDir`) even when vaultPath is
+  // unset — a live check at 17:45 showed offered=105 while real offloads existed on disk, which is exactly
+  // the stale-gate bug this replaced. It goes through capTools like everything else; empty archives degrade
+  // to honest guidance strings inside recallOffloads — never errors into the loop.
+  const offeredTools = recallAttached ? [...tools, buildZipperRecallTool(globalConfig.get<string>("vaultPath").trim())] : tools;
 
   // And once more right before the live window opens: aborting is cheap here, mid-round it costs a
   // logged "Generation failed".
