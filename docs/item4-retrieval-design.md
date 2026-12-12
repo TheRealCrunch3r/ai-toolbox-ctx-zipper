@@ -37,7 +37,7 @@ Implemented shape (verified by gates + unit tests):
 - **Wiring** (`src/predictionLoopHandler.ts`): appended to session tools only when archiving is on (`vaultPath !== ""`) so empty vaults aren't invited; passes through capTools like every other tool, obeying maxToolResultTokens + shared budget automatically. index.ts's "we do not provide tools" stance updated: the plugin now provides exactly one, its own retrieval tool.
 - **Tests**: 5 new cases (`src/tests/recall.test.ts`) — ranking/topK, budget honesty markers, empty/missing-root degradation, evicted-file skip, tool shape + end-to-end implementation path. Suite grew to **76 tests / 8 files**.
 
-Still out of scope for v1: cross-conversation recall (corpus is per-vault root, same blast radius as automatic page-in). Live production verification awaits Owner reload — expected signal: `tools=106` in the next ToolUseSession diag line and a model invoking `zipper_recall` after seeing offload pointers.
+Still out of scope for v1: cross-conversation recall (corpus is per-vault root, same blast radius as automatic page-in). Live production verification completed 12.12 post-reload: the diag reports the true offer count as `tools=<host-session> offered=<N>` (so the expected line is `tools=105 offered=106 (+zipper_recall)`, not a bare `tools=106`), and the model invoked `zipper_recall` on an offloaded-content question (`act.onMessage fired role=assistant … names=[zipper_recall]`, twice at 17:54, returning archive hits scored 7.18 / 8.11).
 
 Goal: let the model explicitly query its archive mid-turn instead of betting on lexical luck per post.
 
