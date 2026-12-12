@@ -397,4 +397,21 @@ describe("renderTranscript honesty marker (item 7)", () => {
     const rendered = renderTranscript([msg({ role: "tool", text: "", results: [{ content: "tiny" }] })]);
     expect(rendered).not.toContain("[truncated:");
   });
+});import { stripDeliberationPreamble } from "../compaction";
+
+describe("stripDeliberationPreamble", () => {
+  it("cuts deliberation prose before the first known section heading", () => {
+    const polluted = "The user wants me to consolidate partial states into one document.\nLet me merge them.\n## Objective\nKeep this.";
+    expect(stripDeliberationPreamble(polluted)).toBe("## Objective\nKeep this.");
+  });
+
+  it("leaves a clean document untouched (heading at index 0)", () => {
+    const clean = "## Objective\nNothing to cut.";
+    expect(stripDeliberationPreamble(clean)).toBe(clean);
+  });
+
+  it("keeps text verbatim when no known heading appears", () => {
+    const odd = "Wir müssen die Teilzustände zusammenführen. Keine Überschrift vorhanden.";
+    expect(stripDeliberationPreamble(odd)).toBe(odd);
+  });
 });

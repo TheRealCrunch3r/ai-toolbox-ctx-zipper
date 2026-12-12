@@ -9,11 +9,11 @@ Deep dive into how ctx-zipper compacts a chat in place. User-facing behavior liv
 |---|---|
 | `index.ts` | Plugin entry: registers the prediction-loop handler and config schematics via `context.withGlobalConfigSchematics` (global/app-wide, since 11.12) |
 | `predictionLoopHandler.ts` | The takeover point — runs on **every iteration** of the generation loop, including the intervening model calls of a running tool round; orchestrates measure → prepareChat → compact/respond/act |
-| `compaction.ts` | Compaction engine: measurement (`measure()`), split selection (`findSplitIndex`), state-document summarization + merge, sequential S2 chunk loop |
+| `compaction.ts` | Compaction engine: measurement (`measure()`), split selection (`findSplitIndex`), state-document summarization + merge (with deliberation-preamble strip at the single model call), sequential S2 chunk loop |
 | `archiveStore.ts` | Verbatim JSONL transcript store per conversation; dedup by `index`/`seq`; 50-MiB cap with **pause-not-delete** semantics (`MAX_STORE_BYTES = 50 * 1024 * 1024`) |
 | `toolOffload.ts` | Tool results above 8000 bytes leave the context before measurement — written to `<content-hash>.txt`, replaced by a pointer with preview — and page-in is selective: `injectRelevantOffloads` lexically matches the newest user turn against pointer previews and swaps matching file heads back under an 8000-char budget; shared, deduplicated store capped at 50 MiB with mtime-based eviction (`Retention:` log lines) |
 | `toolCap.ts` | Per-tool reply ceiling (`maxToolResultTokens`) applied **before** the model sees a result — compaction runs ahead of the reply, not inside it |
-| `cache.ts` | Chunk-summary cache keyed by content hash; sealed-chunk keys stay prefix-stable across append-only growth; cache hits suppress repeat model calls (verified: `b2.calls === 0`) |
+| `cache.ts` | Chunk-summary cache keyed by content hash; sealed-chunk keys stay prefix-stable across append-only growth; cache hits suppress repeat model calls (verified: `b2.calls === 0`); keys namespaced by SUMMARIZER_TRANSCRIPT_VERSION (v4, 12.12) so format changes force one clean refill instead of mixed-format merges |
 | `sdkPort.ts` | Structural port layer over the SDK — see below |
 
 ## The prediction-loop takeover
@@ -79,7 +79,7 @@ including both config getters (per-chat twin + global reader) resolving to the s
 ## Gates & test canon
 
 `npm run typecheck` · `npm run lint` · `npm run build` · `vitest run` — last verified green 11.12.2026:
-**4 files / 47 tests** (compaction 26, archiveStore 4, sdkPort.boundary 12, toolOffload.rehydrate 5). Larger regression canon stays
+**9 files / 87 tests** (canon grew through the item-4B and COMPILOT batches; per-suite counts via `npm test`).
 with ai_toolbox; ctx-zipper's own gates are the four commands above.
 
 Terms used here are defined in [GLOSSARY.md](GLOSSARY.md).

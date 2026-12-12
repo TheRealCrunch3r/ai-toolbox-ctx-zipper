@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased - summarizer pollution fix (12.12.2026)
+
+### Fixed
+
+- **Deliberation preamble stripped from state documents** (src/compaction.ts) — thinking-capable summarizers sometimes emitted their own planning prose ("The user wants me to...", "Let me merge...", "Wir mussen...") before the actual document; production evidence: 46 of 47 stored summaries were polluted, and the junk rode into every later turn via buildChat's "# Compressed state" injection while later summarize/merge rounds copied it forward. unPrompt (the single model-call choke point) now cuts everything before the first known section-heading line; clean documents are untouched, heading-less text is kept verbatim with a [CtxZipper][diag] warning instead of silent guessing. Every cut is diag-logged with dropped-char count.
+- **Chunk-cache refill** (SUMMARIZER_TRANSCRIPT_VERSION 3 -> 4) — pre-fix polluted partials can no longer be replayed via cache HIT; the next compaction regenerates each conversation's chunks once, cleanly. Suite **87 tests / 9 files** (3 new preamble-strip unit tests).
 ## [0.1.3] - 2026-12-12
 
 ### Added

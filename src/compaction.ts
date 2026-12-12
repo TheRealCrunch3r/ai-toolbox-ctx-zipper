@@ -36,7 +36,7 @@ const OPENING_TURNS = 3;
 // prompt template itself: either reshapes what a cached entry means, so old entries must be unreachable
 // by construction. Namespacing keys with this version keeps an intentional invalidation from being
 // mistaken for cache rot, and lands it as one clean refill instead of format-mixing inside a merge.
-export const SUMMARIZER_TRANSCRIPT_VERSION = 3;
+export const SUMMARIZER_TRANSCRIPT_VERSION = 4; // v4 (12.12): forces one clean cache refill so pre-fix polluted partials can never be replayed via HIT
 const CHUNK_TOKENS = 16_000;
 
 export type TokenSource = TokenSourcePort;
@@ -308,9 +308,40 @@ function mergePrompt(partials: Array<string>): string {
  * summary further. Temperature and friends therefore ride on the model/engine settings, which is
  * where they belong for a state document that must stay factual rather than creative.
  */
+/**
+ * Deliberation-preamble strip (fix for the polluted-summaries defect, found 12.12): thinking-capable
+ * summarizers sometimes emit their own planning prose ("The user wants me to…", "Let me merge…",
+ * "Wir müssen…") before the actual state document. Left in, that prose rides into every later turn's
+ * system message via buildChat and gets copied forward by subsequent summarize/merge rounds — 46 of
+ * 47 stored summaries were polluted this way in production. A state document always opens with one
+ * of the fixed section headings; everything before the first such heading line is preamble and is cut.
+ * When no known heading appears, the text is kept untouched (never destroy a document) and a diag
+ * warns instead — observable degradation beats silent guessing.
+ */
+const SECTION_HEADING_LINES = STATE_SECTIONS.split("\n").map(line => line.trim());
+
+export function stripDeliberationPreamble(text: string): string {
+  const lines = text.split("\n");
+  for (let index = 0; index < lines.length; index += 1) {
+    const candidate = lines[index].trim();
+    if (SECTION_HEADING_LINES.some(heading => candidate.startsWith(heading))) {
+      if (index === 0) return text;
+      const droppedChars = lines.slice(0, index).join("\n").length;
+      console.log(
+        `[CtxZipper][diag] summarizer preamble stripped: ${droppedChars} chars before first section heading`,
+      );
+      return lines.slice(index).join("\n");
+    }
+  }
+  if (text.length > 0) {
+    console.log("[CtxZipper][diag] no known section heading found in summary — kept verbatim, check model output format");
+  }
+  return text;
+}
+
 async function runPrompt(source: TokenSource, prompt: string, signal: AbortSignal): Promise<string> {
   const reply = await source.respond(Chat.from([{ role: "user", content: prompt }]), { signal });
-  return reply.content.trim();
+  return stripDeliberationPreamble(reply.content.trim());
 }
 
 /**
