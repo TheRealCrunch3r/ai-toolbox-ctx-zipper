@@ -380,6 +380,7 @@ export async function summarize(
     const rendered = renderTranscript(chunks[position]);
     const key = keyPrefix + hashOf(rendered);
     const hit = await options.cache.get(key);
+    console.log(`[CtxZipper][diag] chunk-cache ${hit !== undefined ? "HIT" : "MISS"} part ${position + 1}/${chunks.length} key=${key.slice(0, 32)}…`);
     if (hit !== undefined) {
       partials.push(hit);
       continue;
