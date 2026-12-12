@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **`ToolUseSession opened=` diag emits only on state transitions** (`predictionLoopHandler.ts`, module-level `lastSessionSignature`): a stable tool set no longer re-emits ~40 identical lines per day into the very window being compressed; `ctl.debug` keeps per-round tracing.
+- The same diag line now reports what the model is **actually offered**: `tools=<host-session count> offered=<N>` plus `(zipper_recall)` when a vault is configured (`predictionLoopHandler.ts`). Previously `vaultPath` was resolved after the log, so a fresh 4B build still logged only the host-session count — indistinguishable from a stale one. The transition signature counts the recall tool as part of session state too.
 - Transcripts/rendering unchanged contract-wise: pin block rides between memoryNote and state (`compaction.ts` section push); `docs/ctx-zipper-improvements.md` removed at closeout, `docs/item4-retrieval-design.md` kept as the Part-A record + Part-B spike brief.
 
 ### Validation (12.12.2026)

@@ -88,13 +88,20 @@ export async function handlePredictionLoop(ctl: LoopHandlerControllerPort) {
     });
   }
 
+  // Resolve vaultPath before the diag below so it can report what the model is ACTUALLY offered —
+  // previously this line printed only the host-session count and could never show the plugin's own
+  // zipper_recall tool even when it was riding along, which made fresh builds look like stale ones.
+  const globalConfig = ctl.getGlobalPluginConfig(configSchematics);
+  const vaultPath = globalConfig.get<string>("vaultPath").trim();
+  const offeredCount = tools.length + (vaultPath !== "" ? 1 : 0);
+
   ctl.debug(`Tool use session: opened=${sessionOpened}, tools=${tools.length}`);
   // Log the diag line only on state transitions, not every round boundary — a stable tool set
   // would otherwise re-emit ~40 identical lines per day into the very window we compress.
-  const sessionSig = `${sessionOpened}:${tools.map(t => ((t && t.name) || "?")).join(",")}`;
+  const sessionSig = `${sessionOpened}:${offeredCount}:${tools.map(t => ((t && t.name) || "?")).join(",")}`;
   if (sessionSig !== lastSessionSignature) {
     lastSessionSignature = sessionSig;
-    console.log("[CtxZipper][diag] ToolUseSession opened=" + sessionOpened + " tools=" + tools.length + (tools.length ? " first=[" + tools.slice(0, 3).map(t => ((t && t.name) || "?")).join(",") + "]" : ""));
+    console.log("[CtxZipper][diag] ToolUseSession opened=" + sessionOpened + " tools=" + tools.length + " offered=" + offeredCount + (vaultPath !== "" ? " (+zipper_recall)" : "") + (tools.length ? " first=[" + tools.slice(0, 3).map(t => ((t && t.name) || "?")).join(",") + "]" : ""));
   }
 
   // A session that opens but hands back nothing is the failure that looks like success: the model
@@ -109,7 +116,7 @@ export async function handlePredictionLoop(ctl: LoopHandlerControllerPort) {
     });
   }
 
-  const globalConfig = ctl.getGlobalPluginConfig(configSchematics);
+  // (globalConfig and vaultPath were resolved above the diag so it can report the true offer count.)
   const maxToolResultTokens = globalConfig.get<number>("maxToolResultTokens");
   const budget = await toolBudget(source, prepared.chat, prepared.ctx);
 
@@ -117,7 +124,6 @@ export async function handlePredictionLoop(ctl: LoopHandlerControllerPort) {
   // without a vault there are no offloads to recall, so offering it would only invite empty calls. It goes
   // through capTools like everything else, so its result obeys maxToolResultTokens and the shared budget;
   // SDK act() dispatches rawFunction tools natively (Tool union), no interception needed here.
-  const vaultPath = globalConfig.get<string>("vaultPath").trim();
   const offeredTools = vaultPath !== "" ? [...tools, buildZipperRecallTool(vaultPath)] : tools;
 
   // And once more right before the live window opens: aborting is cheap here, mid-round it costs a
