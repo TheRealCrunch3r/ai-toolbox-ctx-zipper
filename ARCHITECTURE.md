@@ -79,7 +79,7 @@ including both config getters (per-chat twin + global reader) resolving to the s
 ## Gates & test canon
 
 `npm run typecheck` · `npm run lint` · `npm run build` · `vitest run` — last verified green 11.12.2026:
-**9 files / 87 tests** (canon grew through the item-4B and COMPILOT batches; per-suite counts via `npm test`).
+**9 files / 87 tests** (per-suite counts via `npm test`).
 with ai_toolbox; ctx-zipper's own gates are the four commands above.
 
 Terms used here are defined in [GLOSSARY.md](GLOSSARY.md).

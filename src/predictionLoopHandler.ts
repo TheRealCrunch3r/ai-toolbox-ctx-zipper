@@ -515,7 +515,7 @@ async function prepareChat(
     const after = await measure(source, candidate);
     const reused = result.chunksTotal - result.chunksSummarized;
 
-    // Rolling cost accounting (COMPILOT-style per-round record, arXiv 2511.00592v1): one durable JSONL
+    // Rolling cost accounting - one durable JSONL
     // line per actual fire — model, window fill before/after, trigger share, message/chunk spend — so the
     // fixed guesses (triggerPercent, DELTA_TOKEN_FLOOR) can be calibrated from evidence instead of feel.
     // Best-effort by contract: a failing disk never costs the user their reply. Placed BEFORE both return

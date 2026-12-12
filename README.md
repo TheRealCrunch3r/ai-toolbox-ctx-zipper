@@ -102,4 +102,4 @@ No test canon of its own: gate discipline stays with ai_toolbox.
 
 ## Release notes
 
-Version history → [RELEASE_NOTES.md](RELEASE_NOTES.md) · detailed log in Keep-a-Changelog format → [CHANGELOG.md](CHANGELOG.md). Latest: **v0.1.3** (Item-4B zipper_recall retrieval tool + COMPILOT-derived batch: configurable reserve knob, rolling compaction-outcome log, braille banner dial).
+Version history → [RELEASE_NOTES.md](RELEASE_NOTES.md) · detailed log in Keep-a-Changelog format → [CHANGELOG.md](CHANGELOG.md). Latest: **v0.1.3** (Item-4B zipper_recall retrieval tool plus follow-up features: configurable reserve knob, rolling compaction-outcome log, braille banner dial).

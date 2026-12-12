@@ -7,7 +7,6 @@ import { stateDir } from "./archive";
  * which model handle, how full the window was before and after, how many messages/chunks the pass spent.
  * The purpose is calibration from evidence rather than feel: triggerPercent and DELTA_TOKEN_FLOOR are
  * fixed guesses today; a persisted history of real outcomes is what lets them be tuned per model later
- * (the COMPILOT study's per-round cost tables are exactly this discipline — arXiv 2511.00592v1).
  *
  * Scope: ONE line per compaction fire, not per post — quiet chats stay silent, like telemetry.ts. The
  * file is append-only JSONL beside the other standing stores (same stateDir rulebook), capped by size so
