@@ -2,14 +2,22 @@
 <a href="README.md">English</a> · <b>Deutsch</b> · <a href="README.es.md">Español</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.zh-TW.md">繁體中文</a><br/>
 <h1>Ctx-Zipper — In-Place-Kontextkompaktierung für lokale LLMs in LM Studio</h1><hr/>
 <b>Die Kompaktierungs-Hälfte des Zwei-Plugin-Setups.</b> `ai_toolbox` liefert die Tools (117); dieses Plugin besitzt die Prediction-Schleife und komprimiert den Kontext <b>direkt an Ort und Stelle</b>, damit ein Chat weiterläuft, obwohl er sonst an die Kontextgrenze stößt.<br/>Umkehrbare Kompaktierung · sichere Schnittstellen, die Tool-Paare nie trennen · KV-cache-freundliche Summaries — vollständig lokal, keine Cloud nötig.
-<br/><a href="#"><img src="https://img.shields.io/badge/version-v0.1.2-2f80ed?style=plastic" alt="version v0.1.2"/></a> <a href="#solo-betrieb-nur-dieses-plugin"><img src="https://img.shields.io/badge/tools-0%20by%20design-7c3aed?style=plastic" alt="tools 0 by design — toolloses Companion-Plugin"/></a> <a href="#"><img src="https://img.shields.io/badge/tests-47%20green%20%C2%B7%204%20suites-3fb950?style=plastic" alt="tests 47 grün · 4 Suiten"/></a> <a href="#"><img src="https://img.shields.io/badge/LM%20Studio-plugin-e84393?style=plastic" alt="LM-Studio-Plugin"/></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/TheRealCrunch3r/ai-toolbox-ctx-zipper?style=plastic" alt="lizenz MIT (live-verifiziert aus LICENSE)"/></a> <a href="#"><img src="https://img.shields.io/badge/runtime-Node%20%E2%89%A5%2020-83cd29?style=plastic&logo=node.js" alt="runtime Node ≥ 20"/></a><br/>
+<br/><a href="#"><img src="https://img.shields.io/badge/version-v0.1.3-2f80ed?style=plastic" alt="version v0.1.3"/></a> <a href="#solo-betrieb-nur-dieses-plugin"><img src="https://img.shields.io/badge/tools-0%20by%20design-7c3aed?style=plastic" alt="tools 0 by design — toolloses Companion-Plugin"/></a> <a href="#"><img src="https://img.shields.io/badge/tests-87%20green%20%C2%B7%209%20suites-3fb950?style=plastic" alt="tests 87 grün · 9 Suiten"/></a> <a href="#"><img src="https://img.shields.io/badge/LM%20Studio-plugin-e84393?style=plastic" alt="LM-Studio-Plugin"/></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/TheRealCrunch3r/ai-toolbox-ctx-zipper?style=plastic" alt="lizenz MIT (live-verifiziert aus LICENSE)"/></a> <a href="#"><img src="https://img.shields.io/badge/runtime-Node%20%E2%89%A5%2020-83cd29?style=plastic&logo=node.js" alt="runtime Node ≥ 20"/></a><br/>
 <b>Dokumentation:</b> <a href="DOCUMENTATION.md">Documentation</a> · <a href="QUICK_START.md">Quick Start</a> · <a href="ARCHITECTURE.md">Architecture</a> · <a href="SETTINGS_REFERENCE.md">Settings Reference</a> · <a href="CHANGELOG.md">Changelog</a><br/>
 <a href="CONTRIBUTING.md">Contributing</a> · <a href="SECURITY.md">Security</a> · <a href="GLOSSARY.md">Glossary</a><br/>
 <br>
 <b>🚀 Einfache Installation:</b> <code>npm run install-plugin  (lms dev --install -y)</code> ODER den <b>dist/</b>-Ordner in das LM-Studio-Plugins-Verzeichnis kopieren<br/>
 </div>
 
-`v0.1.2` · `47 Tests grün (4 Suiten)` · `5 Sprachen` · `MIT` · `Node 20+` · Companion von [`ai_toolbox` v1.9.26](https://github.com/TheRealCrunch3r/ai-toolbox)
+`v0.1.3` · `87 Tests grün (9 Dateien)` · `5 Sprachen` · `MIT` · `Node 20+` · Companion von [`ai_toolbox` v1.9.26](https://github.com/TheRealCrunch3r/ai-toolbox)
+
+## Highlights
+
+- **In-place-Kompaktierung, die den Chat am Leben hält** — Prompts werden jenseits der Kontextgrenze komprimiert; sichere Schnitte trennen Tool-Anfrage nie von ihrem Ergebnis, Summaries sind KV-cache-freundlich.
+- **Wörtlicher Pin-Kanal (`📌 PIN:`)** — Standing Rules ziehen in jeden Prompt *byte-exakt* mit, unberührt von jedem Summarize-Aufruf.
+- **`zipper_recall` Retrieval-Tool** — das Modell kann das ausgelagerte Archiv dieser Konversation mitten im Durchlauf durchsuchen statt postsweise auf lexikalischen Glück zu setzen.
+- **Strukturierter State + never-refetched Telemetrie** — konsolidierte Notizen bewahren Entscheidungen/Pfade/offene Fragen, und das Plugin misst, welcher ausgelagerte Inhalt tatsächlich zurückkam.
+- **Empirisches Tuning ab Werk** — konfigurierbarer Tool-Budget-Reserve (`toolReservePercent`) plus ein rollierendes Kompaktierungs-Ergebnis-Log (JSONL), damit Schwellen pro Modell aus echten Zahlen kalibriert werden; das Ambient-Braille-Rad zeigt Summarize-Fortschritt live im Banner.
 
 ## Rolle im Setup
 
@@ -76,4 +84,4 @@ Kein eigener Test-Kanon: die Gate-Disziplin bleibt bei ai_toolbox.
 
 ## Versionshinweise
 
-Versionshistorie → [RELEASE_NOTES.md](RELEASE_NOTES.md) · detailliertes Protokoll im Keep-a-Changelog-Format → [CHANGELOG.md](CHANGELOG.md). Neuestes: **v0.1.2** (straffere State-Dokument-Prompts, Prompt-Struktur-Vertragstests); app-weiter Settings-Scope landete am 11.12 nach v0.1.2.
+Versionshistorie → [RELEASE_NOTES.md](RELEASE_NOTES.md) · detailliertes Protokoll im Keep-a-Changelog-Format → [CHANGELOG.md](CHANGELOG.md). Neuestes: **v0.1.3** (Item-4B zipper_recall Retrieval-Tool plus Folge-Features: konfigurierbarer Reserve-Regler, rollierendes Kompaktierungs-Ergebnis-Log, Braille-Banner-Rad).

@@ -2,14 +2,22 @@
 <a href="README.md">English</a> · <a href="README.de.md">Deutsch</a> · <a href="README.es.md">Español</a> · <a href="README.zh-CN.md">简体中文</a> · <b>繁體中文</b><br/>
 <h1>Ctx-Zipper — 面向 LM Studio 本地 LLM 的就地上下文壓縮外掛</h1><hr/>
 <b>雙外掛方案中的壓縮半邊。</b>`ai_toolbox` 提供工具（117 個）；本外掛接管預測循環，<b>就地</b>壓縮上下文，讓對話在觸及上下文上限之後仍能繼續。<br/>可逆壓縮 · 安全切點絕不拆散工具對 · KV 快取友好的分塊摘要 —— 完全本地，無需雲端。
-<br/><a href="#"><img src="https://img.shields.io/badge/version-v0.1.2-2f80ed?style=plastic" alt="version v0.1.2"/></a> <a href="#獨立運行僅本外掛"><img src="https://img.shields.io/badge/tools-0%20by%20design-7c3aed?style=plastic" alt="tools 0 by design — 無工具的伴侶外掛"/></a> <a href="#"><img src="https://img.shields.io/badge/tests-47%20green%20%C2%B7%204%20suites-3fb950?style=plastic" alt="tests 47 green · 4 suites"/></a> <a href="#"><img src="https://img.shields.io/badge/LM%20Studio-plugin-e84393?style=plastic" alt="LM Studio 外掛"/></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/TheRealCrunch3r/ai-toolbox-ctx-zipper?style=plastic" alt="license MIT (live-verified from LICENSE)"/></a> <a href="#"><img src="https://img.shields.io/badge/runtime-Node%20%E2%89%A5%2020-83cd29?style=plastic&logo=node.js" alt="runtime Node ≥ 20"/></a><br/>
+<br/><a href="#"><img src="https://img.shields.io/badge/version-v0.1.3-2f80ed?style=plastic" alt="version v0.1.3"/></a> <a href="#獨立運行僅本外掛"><img src="https://img.shields.io/badge/tools-0%20by%20design-7c3aed?style=plastic" alt="tools 0 by design — 無工具的伴侶外掛"/></a> <a href="#"><img src="https://img.shields.io/badge/tests-87%20green%20%C2%B7%209%20suites-3fb950?style=plastic" alt="tests 87 green · 9 suites"/></a> <a href="#"><img src="https://img.shields.io/badge/LM%20Studio-plugin-e84393?style=plastic" alt="LM Studio 外掛"/></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/TheRealCrunch3r/ai-toolbox-ctx-zipper?style=plastic" alt="license MIT (live-verified from LICENSE)"/></a> <a href="#"><img src="https://img.shields.io/badge/runtime-Node%20%E2%89%A5%2020-83cd29?style=plastic&logo=node.js" alt="runtime Node ≥ 20"/></a><br/>
 <b>文件：</b><a href="DOCUMENTATION.md">Documentation</a> · <a href="QUICK_START.md">Quick Start</a> · <a href="ARCHITECTURE.md">Architecture</a> · <a href="SETTINGS_REFERENCE.md">Settings Reference</a> · <a href="CHANGELOG.md">Changelog</a><br/>
 <a href="CONTRIBUTING.md">Contributing</a> · <a href="SECURITY.md">Security</a> · <a href="GLOSSARY.md">Glossary</a><br/>
 <br>
 <b>🚀 輕鬆安裝：</b><code>npm run install-plugin  (lms dev --install -y)</code> 或將 <b>dist/</b> 資料夾複製到 LM Studio 外掛目錄<br/>
 </div>
 
-`v0.1.2` · `47 項測試全綠（4 個套件）` · `5 種語言` · `MIT` · `Node 20+` · [`ai_toolbox` v1.9.26](https://github.com/TheRealCrunch3r/ai-toolbox) 的伴侶外掛
+`v0.1.3` · `87 項測試全綠（9 個檔案）` · `5 種語言` · `MIT` · `Node 20+` · [`ai_toolbox` v1.9.26](https://github.com/TheRealCrunch3r/ai-toolbox) 的伴侶外掛
+
+## 亮點
+
+- **就地壓縮，讓對話保持存活** —— 提示詞在上下文上限之外繼續被壓縮；安全切點絕不拆散工具請求與其結果，摘要對 KV 快取友好。
+- **逐字 Pin 通道（`📌 PIN:`）** —— 常設規則以*位元組精確*的方式進入每個提示詞，不受任何摘要呼叫影響。
+- **`zipper_recall` 檢索工具** —— 模型可在輪次中途搜尋本對話已卸載的歸檔，而不必寄望每則訊息的詞彙巧合。
+- **結構化狀態 + never-refetched 遙測** —— 整合筆記保留決策/路徑/未決問題；外掛並測量哪些卸載內容真正回到了上下文。
+- **開箱即用的實證調優** —— 可設定的工具預算預留（`toolReservePercent`）加滾動式壓縮結果日誌（JSONL），讓閾值按模型以真實數字校準；環境盲文表盤在橫幅上即時顯示摘要進度。
 
 ## 在方案中的角色
 
@@ -76,4 +84,4 @@ npm run typecheck      :: tsc --noEmit
 
 ## 發布說明
 
-版本歷史 → [RELEASE_NOTES.md](RELEASE_NOTES.md) · Keep-a-Changelog 格式的原詳細日誌 → [CHANGELOG.md](CHANGELOG.md)。最新：**v0.1.2**（更緊湊的狀態文件提示詞、提示詞結構契約測試）；應用程式層級全域設定範圍於 11.12 在 v0.1.2 之後落地。
+版本歷史 → [RELEASE_NOTES.md](RELEASE_NOTES.md) · Keep-a-Changelog 格式的原詳細日誌 → [CHANGELOG.md](CHANGELOG.md)。最新：**v0.1.3**（Item-4B zipper_recall 檢索工具及後續特性：可設定的預留旋鈕、滾動式壓縮結果日誌、盲文橫幅表盤）。
