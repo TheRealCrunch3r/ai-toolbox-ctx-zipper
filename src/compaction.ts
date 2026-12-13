@@ -3,6 +3,7 @@ import type { EngineMessage, EngineLLM, TokenSourcePort, ChatPort } from "./sdkP
 import { createHash } from "node:crypto";
 import { type SummaryCache } from "./cache";
 import { cachedCount } from "./tokenAccounting";
+import { type FunctionSchemaPort } from "./schemaAccounting";
 
 /**
  * The compaction core: decides where the live history gets cut, what the model still sees verbatim,
@@ -52,17 +53,30 @@ export function isLLM(source: TokenSource): source is EngineLLM {
   );
 }
 
-export interface Measurement { used: number; limit: number; }
+/** How schema-aware a measurement is: undefined on sources or passes with no tool definitions offered. */
+export interface ToolSchemaPayload {
+  /** Number of tool schemas the engine rendered into (or refused to render into) this figure. */
+  toolCount: number;
+  /** False = the template refused the definitions and the bare conversation was counted instead — the real request is larger than `used` shows. */
+  included: boolean;
+}
+
+export interface Measurement { used: number; limit: number; schema?: ToolSchemaPayload; }
 
 /**
- * Counts the history through the model's own prompt template — exact for the conversation itself.
- * Tool definitions are injected further downstream and are NOT in this figure, so callers must keep
- * headroom above it.
+ * Counts the history through the model's own prompt template — exact for the conversation, and since
+ * accurate-count arc part 2 (13.12) EXACT FOR THE SCHEMA PAYLOAD TOO when definitions are offered:
+ * SDK v1.5.0 applyPromptTemplate accepts `{ toolDefinitions }`, so the injected schemas ride into the
+ * same render the tokenizer sees. When a chat template refuses them, the bare figure is served instead
+ * and `schema.included=false` marks it — never silently under-reported. Callers holding schema-blind
+ * figures must keep headroom above what they see (the pre-13.12 doctrine).
  */
 // Consecutive measure() failures — engine template errors usually persist across turns, so the
-// handler surfaces a warning every few rounds instead of staying silently blind.
+// handler surfaces a warning every few rounds instead of staying silently blind. The schema-blind
+// streak follows the same cadence doctrine: refusals are per-template facts that persist too.
 const MEASURE_WARN_EVERY = 3;
 let consecutiveMeasureFailures = 0;
+let consecutiveSchemaBlindFailures = 0;
 
 /** Non-zero when measure() has failed this many times in a row; the handler warns on multiples. */
 export function getConsecutiveMeasureFailures(): number {
@@ -74,19 +88,67 @@ export function shouldWarnMeasureDegraded(): boolean {
   return consecutiveMeasureFailures > 0 && consecutiveMeasureFailures % MEASURE_WARN_EVERY === 0;
 }
 
-export async function measure(source: EngineLLM, chat: ChatPort): Promise<Measurement> {
+/** Non-zero when measure() counted WITHOUT tool schemas this many times in a row (template refusal, bare fallback succeeded). */
+export function getConsecutiveSchemaBlindFailures(): number {
+  return consecutiveSchemaBlindFailures;
+}
+
+/** True when the schema-blind streak has just reached a fresh warning point (every 3rd refusal). */
+export function shouldWarnSchemaBlind(): boolean {
+  return consecutiveSchemaBlindFailures > 0 && consecutiveSchemaBlindFailures % MEASURE_WARN_EVERY === 0;
+}
+
+/** Test/observability hook — clears both degraded streaks. Not for production paths. */
+export function resetMeasureStreaks(): void {
+  consecutiveMeasureFailures = 0;
+  consecutiveSchemaBlindFailures = 0;
+}
+
+export async function measure(
+  source: EngineLLM,
+  chat: ChatPort,
+  toolDefinitions?: readonly FunctionSchemaPort[],
+): Promise<Measurement> {
+  const definitions = toolDefinitions ?? [];
+  const withSchemas = definitions.length > 0;
   try {
-    const rendered = await source.applyPromptTemplate(chat);
+    // With definitions offered the engine folds them into this same render — which is what the real
+    // request carries (probe-verified against SDK v1.5.0 applyPromptTemplate opts). Copied defensively:
+    // the caller's array must survive whatever the engine does to the options it receives.
+    const rendered = await source.applyPromptTemplate(
+      chat,
+      withSchemas ? { toolDefinitions: [...definitions] } : undefined,
+    );
     const [used, limit] = await Promise.all([source.countTokens(rendered), source.getContextLength()]);
     consecutiveMeasureFailures = 0;
+    if (withSchemas) {
+      consecutiveSchemaBlindFailures = 0; // recovery: schemas rendered again → streak cleared.
+      return { used, limit, schema: { toolCount: definitions.length, included: true } };
+    }
     return { used, limit };
   } catch (error) {
-    // Engine-side template/render failures (e.g. a 500 from applyPromptTemplate) must not
-    // kill the prediction loop. Degrade to an unmeasured pass: used=0 disables the
-    // trigger heuristic, and the caller's chunkTokens budget still governs compaction.
-    console.error("[CtxZipper][diag] measure() failed; proceeding unmeasured (used=0/limit=0):", error);
-    consecutiveMeasureFailures += 1;
-    return { used: 0, limit: 0 };
+    if (!withSchemas) {
+      // Engine-side template/render failures (e.g. a 500 from applyPromptTemplate) must not
+      // kill the prediction loop. Degrade to an unmeasured pass: used=0 disables the
+      // trigger heuristic, and the caller's chunkTokens budget still governs compaction.
+      console.error("[CtxZipper][diag] measure() failed; proceeding unmeasured (used=0/limit=0):", error);
+      consecutiveMeasureFailures += 1;
+      return { used: 0, limit: 0 };
+    }
+    // The template refused the tool definitions (e.g. a chat format without tool support). Try the
+    // bare render ONCE so the trigger keeps its heuristic instead of going fully blind — and mark
+    // the figure schema-blind so every consumer knows it under-reports what is really sent.
+    try {
+      const rendered = await source.applyPromptTemplate(chat);
+      const [used, limit] = await Promise.all([source.countTokens(rendered), source.getContextLength()]);
+      consecutiveMeasureFailures = 0;
+      consecutiveSchemaBlindFailures += 1;
+      return { used, limit, schema: { toolCount: definitions.length, included: false } };
+    } catch (fallbackError) {
+      console.error("[CtxZipper][diag] measure() failed; proceeding unmeasured (used=0/limit=0):", fallbackError);
+      consecutiveMeasureFailures += 1;
+      return { used: 0, limit: 0 };
+    }
   }
 }
 

@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased — Accurate-count arc part 2: schema-aware measurement (13.12.2026)
+
+### Added
+
+- **Schema payload now counted EXACTLY, not estimated** (owner GO 18:52): the installed SDK v1.5.0 probe settled the strategy — `applyPromptTemplate` accepts `{ toolDefinitions }` in its options (`LLMApplyPromptTemplateOpts`, d.ts L4457–4473), so the ~43k of downstream tool-schema payload rides into measure()'s render and tokenizer instead of being covered by a stamped calibration constant. **New `src/schemaAccounting.ts`** reconstructs the OpenAI-function definition shape from what the session already advertises (`RemoteTool#name/description/parametersJsonSchema`, forwarded byte-faithfully; unnamed tools skipped, missing keys never fabricated). `measure()` gains an optional definitions parameter and reports honesty on every figure via `Measurement.schema = { toolCount, included }`.
+- **Handler reordered so measurements see the real offer**: the tool session opens BEFORE `prepareChat` now (a cheap host call starting no rounds — abort-safety guards preserved), so both compaction-relevant measurements (`before`/`after`) carry the schema payload. Trigger evaluation fires at true prompt size (the corrected 13.12 diagnosis: bare figures under-reported by tens of thousands of tokens with a full toolbelt); `toolBudget` headroom and `get_context_usage` become honest automatically through the shared measurement.
+- **Honest degradation, never silent:** if a chat template refuses tool definitions, measure() falls back to the bare render ONCE (trigger heuristic stays alive) and marks `schema.included=false` — surfaced as an orange status warning every 3rd consecutive refusal (same cadence doctrine as total measure failures), in diag logs, and in get_context_usage output. Recovery clears the streak on the first counted render. Total failure keeps the pre-13.12 degraded shape (`used=0/limit=0`, one warning channel).
+- **Port discipline:** `ToolPort` widened with optional `description`/`parametersJsonSchema` (sdkPort doctrine: widening is a local change); no config-surface keys touched (ARCH rule 2 — persisted defaults/ranges immutable).
+- **Pins:** `src/tests/schemaAccounting.test.ts` (9) — byte-faithful definition mapping + skip rules; measured-with-tools > bare when schemas offered; refusal → bare figure + schema-blind marker; warn cadence at 3rd refusal; recovery clears streak; double failure keeps degraded shape without bumping the schema streak. Suite now **149 tests / 16 files**; gates green at commit: typecheck/lint/build exit 0, vitest 149/16.
+
 ## Unreleased — Accurate-count arc part 1: memoized token accounting (13.12.2026)
 
 ### Added

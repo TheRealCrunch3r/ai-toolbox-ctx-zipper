@@ -28,6 +28,7 @@ import {
   findSplitIndex,
   fingerprint,
   folderName,
+  getConsecutiveSchemaBlindFailures,
   isLLM,
   measure,
   memoryNote,
@@ -35,12 +36,14 @@ import {
   pruneForSummary,
   renderTranscript,
   shouldWarnMeasureDegraded,
+  shouldWarnSchemaBlind,
   summarize,
   type Measurement,
   type SummarizeResult,
   type TokenSource,
 } from "./compaction";
 import { configSchematics } from "./config";
+import { buildToolDefinitions, type FunctionSchemaPort } from "./schemaAccounting";
 import { capTools } from "./toolCap";
 
 // Phase 4: these came from deriving the SDK's unexported controller types; the ports in
@@ -76,18 +79,19 @@ export async function handlePredictionLoop(ctl: LoopHandlerControllerPort) {
   if (signal.aborted) throw toAbortError(signal);
 
   // Compaction is the slow part of this handler — several model calls, minutes on a large vault.
-  // It must finish before the tool session and act() exist, because they are live connections:
-  // anything that aborts while they are open dies mid-round as "Generation failed" in LM Studio's
-  // log with no chance to recover. Compacting first keeps every slow step on the safe side of the
-  // live window; the checks below keep it that way if anyone ever reorders this function.
+  // It must finish before act() and any round exist, because those are live connections: anything
+  // that aborts while they are open dies mid-round as "Generation failed" in LM Studio's log with no
+  // chance to recover. The tool session opens FIRST now (a cheap host call — it starts no rounds), so
+  // the offered tools' schema payload can ride into every measurement: accurate-count arc part 2 made
+  // measure() count what the real request carries, not just the conversation history. The checks below
+  // keep abort-safety that way if anyone ever reorders this function again.
   const source = await ctl.tokenSource();
-  const prepared = await prepareChat(ctl, source, history);
 
   let session: ToolUseSession | undefined;
   let tools: Array<SessionTool> = [];
   let sessionOpened = false;
-  // An abort that landed while compaction ran is over: starting a live tool session and a model
-  // round on an already-cancelled task would only burn work the host has stopped wanting.
+  // An abort before anything else is over: opening a tool session or a model round on an
+  // already-cancelled task would only burn work the host has stopped wanting.
   if (signal.aborted) throw toAbortError(signal);
 
   try {
@@ -131,6 +135,15 @@ export async function handlePredictionLoop(ctl: LoopHandlerControllerPort) {
         "calling one is invented. Check that your tool plugins are enabled for this chat.",
     });
   }
+
+  // Schema-aware measurement payload (accurate-count part 2): the definitions the session advertises,
+  // in the shape applyPromptTemplate accepts. A refused/zero-tool session yields [] — measure() then
+  // counts the bare conversation exactly as before, with no schema figure claimed.
+  const toolDefinitions = buildToolDefinitions(tools);
+
+  // What actually goes to the window this round, decided and measured HERE (after the session is open)
+  // so every measurement below can include the real schema payload where definitions exist.
+  const prepared = await prepareChat(ctl, source, history, toolDefinitions);
 
   const maxToolResultTokens = globalConfig.get<number>("maxToolResultTokens");
   const budget = await toolBudget(source, prepared.chat, prepared.ctx, globalConfig.get<number>("toolReservePercent"));
@@ -290,10 +303,13 @@ interface PreparedChat {
   ctx?: Measurement;
 }
 
+/** `toolDefinitions` carries the session's schema payload (accurate-count part 2) into every
+ *  measurement in this pass; undefined/[] counts the bare conversation as before. */
 async function prepareChat(
   ctl: LoopHandlerControllerPort,
   source: TokenSource,
   history: Chat,
+  toolDefinitions?: readonly FunctionSchemaPort[],
 ): Promise<PreparedChat> {
   const config = ctl.getGlobalPluginConfig(configSchematics);
   const triggerPercent = config.get<number>("triggerPercent");
@@ -383,7 +399,10 @@ async function prepareChat(
       : {}),
   });
 
-  const before = await measure(source, candidate);
+  // Definitions ride into this measurement too: with a toolbelt loaded, the schema payload is part of
+  // what the model actually receives, and a trigger evaluated without it fires far too late (the
+  // corrected 13.12 diagnosis: ~43k unseen tokens under ai_toolbox's full offer).
+  const before = await measure(source, candidate, toolDefinitions);
   // Item 6: a persisted engine-side template failure disables the trigger silently — surface it every
   // third consecutive failure so "compacting blind" is never invisible (noisy over silent).
   if (shouldWarnMeasureDegraded()) {
@@ -394,6 +413,21 @@ async function prepareChat(
       "Measurement degraded — compaction is running on the chunk budget only (context fill unknown)."
     );
     console.log("[CtxZipper][diag] measure() has failed consecutively; trigger heuristic disabled until it recovers.");
+  }
+  // Accurate-count part 2: schema-blind streak — the template refused the tool definitions and the
+  // figure under-reports what is really sent. Same cadence doctrine as the failure warning above:
+  // refusals are per-template facts that persist across turns, so warn every third one, never silent.
+  if (shouldWarnSchemaBlind()) {
+    const warn = showStatus
+      ? ctl.createContentBlock({ includeInContext: false, style: { type: "customLabel", label: "Context", color: "orange" } })
+      : undefined;
+    warn?.appendText(
+      "Context measured WITHOUT tool schemas — the chat template refused them, so these figures under-report what is really sent."
+    );
+    console.log(
+      "[CtxZipper][diag] schema-blind measurement x" + getConsecutiveSchemaBlindFailures() +
+        ": template refuses tool definitions; figures exclude the schema payload until rendering recovers.",
+    );
   }
 
   if (before.used <= before.limit * triggerPercent) {
@@ -566,7 +600,9 @@ async function prepareChat(
       splitIndex,
       summary,
     });
-    const after = await measure(source, candidate);
+    // Same schema payload as the `before` figure: the post-compaction number IS what gets sent this
+    // round, schemas included where the template accepts them (honest footer + toolBudget headroom).
+    const after = await measure(source, candidate, toolDefinitions);
     const reused = result.chunksTotal - result.chunksSummarized;
 
     // Rolling cost accounting - one durable JSONL

@@ -74,6 +74,13 @@ export function buildContextUsageTool(vaultPath: string, ctx?: Measurement): Ret
         if (ctx !== undefined && ctx.limit > 0) {
           const pct = ((ctx.used / ctx.limit) * 100).toFixed(1);
           lines.push(`prompt: ${ctx.used} / ${ctx.limit} tokens (${pct}% of the window), measured after compaction — this is what was sent.`);
+          // Accurate-count part 2 honesty marker: say whether the schema payload rides in this figure.
+          // A blind figure under-reports the real prompt; the model must not trust it as complete.
+          if (ctx.schema !== undefined) {
+            lines.push(ctx.schema.included
+              ? `tool schemas for ${ctx.schema.toolCount} tool(s) ARE included in this figure — it matches the request that was sent.`
+              : `WARNING: the chat template refused the ${ctx.schema.toolCount} offered tool definition(s), so this figure EXCLUDES their schema payload — the real prompt is larger than shown; keep extra headroom.`);
+          }
         } else {
           lines.push("prompt: not measured this round (the compaction measurement failed or was skipped) — no fill figure exists, and none will be invented.");
         }

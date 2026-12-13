@@ -159,6 +159,19 @@ export interface ContentBlockControllerPort {
 export interface ToolPort {
   name?: string;
   /**
+   * The description the session advertises for this tool — present on every real remote tool
+   * (SDK: RemoteTool inherits ToolBase#description). Declared so schema-aware accounting can
+   * reconstruct what the engine will render into a prompt without naming an SDK type here.
+   */
+  description?: string;
+  /**
+   * The parameter JSON Schema exactly as the host serves it (SDK: RemoteTool#parametersJsonSchema) —
+   * the same document that gets templated into the request further downstream. Unknown-by-shape on
+   * purpose: the port forwards whatever schema arrives; filtering or re-typing it here would make our
+   * measured figure drift from what is actually sent.
+   */
+  parametersJsonSchema?: unknown;
+  /**
    * Present on every real tool (SDK RemoteTool/FunctionTool). Declared here so the
    * structural shape satisfies capTools' constraint `T extends { implementation: ... }`
    * without the handler or toolCap ever naming an SDK type.

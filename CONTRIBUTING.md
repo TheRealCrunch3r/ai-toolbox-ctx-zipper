@@ -16,7 +16,7 @@ npm install
 npm run typecheck    # tsc --noEmit
 npm run lint         # eslint src
 npm run build        # tsc -p tsconfig.json
-npm test             # vitest — currently 15 files / 140 tests green (13.12.2026)
+npm test             # vitest — currently 16 files / 149 tests green (13.12.2026)
 ```
 
 Gate discipline stays with this repo for ctx-zipper code; the large regression **canon lives in ai_toolbox** (v1.9.26: 93 suites / 1376 green). Changes that alter two-plugin contracts must be verified against a live ai_toolbox pairing before claiming "GO".
