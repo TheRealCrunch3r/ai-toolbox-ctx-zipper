@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased — Docs: safe-band guidance for low-headroom dual-plugin setups (13.12.2026)
+
+### Added
+
+- **`SETTINGS_REFERENCE.md`: new section "Low-headroom setups — safe band"** derived from the 13.12 overflow incident (35B-A3B on RTX 4090 24 GB, ~80–85 % window fill): measured fill excludes tool schemas and concurrent companion-plugin predicts share the engine KV cache, so "Context size has been exceeded" can fire below `triggerPercent`. Guidance: keep `triggerPercent` in **0.5–0.7** (never > 0.7) when a companion plugin also issues predictions; raise `toolReservePercent` to **30–40 %** for heavy schema blocks. No config-surface or code change — the non-retryable overflow gate (`isOverflowError`, predictionLoopHandler.ts retry gate + boundary pins in sdkPort.boundary.test.ts) already ships in source and in the 21:17 reinstall; companion-side coverage (mid-loop continuity deferral + post-overflow backoff) lands as ai_toolbox FIX-A-RACE. Docs-only arc: gates/canon untouched (158 tests / 17 files).
+
 ## Unreleased — Perf: two hot stores grow incrementally (13.12.2026)
 
 ### Changed

@@ -42,6 +42,20 @@ they were chosen and live-measured for this setup. Two fields you may actually t
 disk persistence) and `maxToolResultTokens` (raise to 8000 if tool results routinely get truncated too
 aggressively).
 
+## Low-headroom setups — safe band (dual-plugin / small VRAM)
+
+Derived from the 13.12 overflow incident (35B-A3B on an RTX 4090 24 GB, ~80–85 % window fill): the
+measured fill **excludes tool schemas**, and with a companion plugin installed both plugins can hold
+predictions against the same engine KV cache at once — "Context size has been exceeded" can fire even
+below your configured `triggerPercent` when the unmeasured margin is spent. Guidance for such setups:
+
+- Keep `triggerPercent` in **0.5–0.7** (never above 0.7) whenever a companion plugin also issues predictions.
+- Raise `toolReservePercent` to **30–40 %** when the tool-schema block is heavy (the reserve is what covers
+  reply + schema beyond the measured fill).
+- The companion plugin side now defers its own mid-loop checkpoint prediction while a prediction loop is in
+  flight and backs off after an engine overflow error (ai_toolbox FIX-A-RACE, 13.12) — the remaining exposure
+  is config-side, which this band closes. Calibrate from the compaction log as described above.
+
 ## Phase-2 items (not yet shipped)
 
 - ~~Config override for the reserve (`toolSchemaReserveTokens`)~~ — **resolved without a new setting**:
