@@ -12,6 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Context-overflow detection now matches LM Studio's live string** (`predictionLoopHandler.ts`) — production evidence from the 13.12 server log: the engine reports window exhaustion as a bare `"Context size has been exceeded."` inside the predict-stream error envelope, which neither existing alternative of `isOverflowError` matched. Real-world consequence on owner machines (17:26): raw "Generation failed" noise instead of the user-facing status — and, because `runPrediction`'s retry gate consults the same predicate, a blind 1/1 retry that simply re-overflowed (`act RETRY (1/1)` logged after the overflow error). Fix widens the predicate (`exceed_context_size | exceeds the available context size | context size has been exceeded`, case-insensitive for the JSON-nested live string) and makes it the **single source of truth**: `handlePredictionLoop`'s status branch carried a drifted duplicate copy that now delegates, so the two call sites can never diverge again. Deterministic overflows skip the blind retry; transient socket drops keep theirs untouched.
 - Live-installed verification: rebuilt production.js carries exactly ONE occurrence of the widened pattern (dedupe proven in the bundle), plugin registered cleanly at 17:47 with zero post-install errors. The phrased-status path manifests on the next real overflow — silent until then, by design.
 
+### Removed
+
+- `docs/item4-retrieval-design.md` — the Part-A design record + Part-B spike brief is retired by owner decision (the implemented `zipper_recall` entry above supersedes it); file deleted from the tree.
+
 ### Tests
 
 Suite progression **133 → 135 tests / 14 files**. Two new boundary regressions in `sdkPort.boundary.test.ts` pin the exact live envelope (polite status, not a raw rethrow; act runs exactly once — no blind retry on deterministic overflow). Docs swept: badges/test counts ×5 README locales, ARCHITECTURE failure-handling + gates canon, DOCUMENTATION failure-behavior paragraph, CONTRIBUTING suite table row, RELEASE_NOTES Unreleased bullet + footer.
