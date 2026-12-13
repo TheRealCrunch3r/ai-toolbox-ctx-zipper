@@ -19,7 +19,7 @@ npm run build        # tsc -p tsconfig.json
 npm test             # vitest — currently 16 files / 149 tests green (13.12.2026)
 ```
 
-Gate discipline stays with this repo for ctx-zipper code; the large regression **canon lives in ai_toolbox** (v1.9.26: 93 suites / 1376 green). Changes that alter two-plugin contracts must be verified against a live ai_toolbox pairing before claiming "GO".
+Gate discipline stays with this repo for ctx-zipper code; the large regression **canon lives in ai_toolbox** (ai_toolbox v1.9.27: 96 suites / 1403 green). Changes that alter two-plugin contracts must be verified against a live ai_toolbox pairing before claiming "GO".
 
 ## Test layout (`src/tests/`)
 
@@ -54,6 +54,6 @@ When you change engine behavior, add the pin here first — boundary tests are t
 
 ## Documentation duties
 
-Doc changes carry no code gates, but must pass the consistency rules: cross-links resolve, version/tool counts match current canon (ai_toolbox v1.9.26 / 117 tools; ctx-zipper v0.1.2), gate stamps updated when tests change, locale READMEs stay in sync with `README.md` scope (header family localized; other docs English-only).
+Doc changes carry no code gates, but must pass the consistency rules: cross-links resolve, version/tool counts match current canon (ai_toolbox v1.9.27 / 117 tools; ctx-zipper v0.1.3), gate stamps updated when tests change, locale READMEs stay in sync with `README.md` scope (header family localized; other docs English-only).
 
 Questions about the two-plugin split → [ARCHITECTURE.md](ARCHITECTURE.md#the-prediction-loop-takeover); terminology → [GLOSSARY.md](GLOSSARY.md).

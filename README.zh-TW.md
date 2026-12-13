@@ -2,7 +2,7 @@
 <a href="README.md">English</a> · <a href="README.de.md">Deutsch</a> · <a href="README.es.md">Español</a> · <a href="README.zh-CN.md">简体中文</a> · <b>繁體中文</b><br/>
 <h1>Ctx-Zipper — 面向 LM Studio 本地 LLM 的就地上下文壓縮外掛</h1><hr/>
 <b>雙外掛方案中的壓縮半邊。</b>`ai_toolbox` 提供工具（117 個）；本外掛接管預測循環，<b>就地</b>壓縮上下文，讓對話在觸及上下文上限之後仍能繼續。<br/>可逆壓縮 · 安全切點絕不拆散工具對 · KV 快取友好的分塊摘要 —— 完全本地，無需雲端。
-<br/><a href="#"><img src="https://img.shields.io/badge/version-v0.1.3-2f80ed?style=plastic" alt="version v0.1.3"/></a> <a href="#獨立運行僅本外掛"><img src="https://img.shields.io/badge/tools-2%20offered-7c3aed?style=plastic" alt="提供 2 個工具 —— recall 與 usage 隨真實會話提供"/></a> <a href="#"><img src="https://img.shields.io/badge/tests-135%20green%20%C2%B7%2014%20suites-3fb950?style=plastic" alt="tests 135 green · 14 suites"/></a> <a href="#"><img src="https://img.shields.io/badge/LM%20Studio-plugin-e84393?style=plastic" alt="LM Studio 外掛"/></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/TheRealCrunch3r/ai-toolbox-ctx-zipper?style=plastic" alt="license MIT (live-verified from LICENSE)"/></a> <a href="#"><img src="https://img.shields.io/badge/runtime-Node%20%E2%89%A5%2020-83cd29?style=plastic&logo=node.js" alt="runtime Node ≥ 20"/></a><br/>
+<br/><a href="#"><img src="https://img.shields.io/badge/version-v0.1.3-2f80ed?style=plastic" alt="version v0.1.3"/></a> <a href="#獨立運行僅本外掛"><img src="https://img.shields.io/badge/tools-2%20offered-7c3aed?style=plastic" alt="提供 2 個工具 —— recall 與 usage 隨真實會話提供"/></a> <a href="#"><img src="https://img.shields.io/badge/tests-154%20green%20%C2%B7%2017%20suites-3fb950?style=plastic" alt="tests 154 green · 17 suites"/></a> <a href="#"><img src="https://img.shields.io/badge/LM%20Studio-plugin-e84393?style=plastic" alt="LM Studio 外掛"/></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/TheRealCrunch3r/ai-toolbox-ctx-zipper?style=plastic" alt="license MIT (live-verified from LICENSE)"/></a> <a href="#"><img src="https://img.shields.io/badge/runtime-Node%20%E2%89%A5%2020-83cd29?style=plastic&logo=node.js" alt="runtime Node ≥ 20"/></a><br/>
 <b>文件：</b><a href="DOCUMENTATION.md">Documentation</a> · <a href="QUICK_START.md">Quick Start</a> · <a href="ARCHITECTURE.md">Architecture</a> · <a href="SETTINGS_REFERENCE.md">Settings Reference</a> · <a href="CHANGELOG.md">Changelog</a><br/>
 <a href="CONTRIBUTING.md">Contributing</a> · <a href="SECURITY.md">Security</a> · <a href="GLOSSARY.md">Glossary</a><br/>
 <br>
@@ -32,6 +32,8 @@ LM Studio 核心禁止在同一外掛內同時存在 tools-provider 與 `predict
 **本外掛（Ctx-Zipper）：**SDK 鉤子 `predictionLoopHandler` 在生成循環的每次迭代都會觸發——包括運行中的工具輪次之間穿插的模型呼叫。只有在那裡，壓縮才能在對話*內部*生效，先於宿主在視窗上限處的硬性停止（證據 LOG_1：128,247 / 130,205 / 131,855 令牌處的 FULL STOP）。除自帶的兩個工具（`zipper_recall` 與 `get_context_usage`，僅在真實工具會話存在時隨同提供）之外，本外掛不提供任何工具——`startToolUseSession` 在執行階段透傳外部工具。
 
 **ai_toolbox：**提供工具 schema（實測：6 個 schema = +64,725 字元 ≈ 17–18k 估計令牌的純開銷），用 governor 限制單個超大工具結果（形狀保持、共享輪次預算），並將精確的開銷密度投影進其門檻值（90% 而非 95%）。TIER-2 管理回退路徑。
+
+自 13.12 起，迴圈還會將**實測令牌數**發布到帶時間戳記的中繼檔案（精確計數橋），因此只要安裝了此外掛，ai_toolbox 的守衛就運行於實測數字——其估算流程僅作為獨立運行時的回退方案。
 
 ## 獨立運行（僅本外掛）
 

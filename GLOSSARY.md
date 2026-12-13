@@ -31,7 +31,7 @@ Terms used across the ctx-zipper docs and server logs. Behavior details → [DOC
 ## Gates & canon stamps
 
 - **Gates (this repo):** `npm run typecheck` · `npm run lint` · `npm run build` · `npm test` (vitest). Last verified green 11.12.2026 — 4 files / 47 tests (compaction 26, archiveStore 4, sdkPort.boundary 12, toolOffload.rehydrate 5).
-- **Canon:** the large regression suite lives with [ai_toolbox](https://github.com/TheRealCrunch3r/ai-toolbox) (v1.9.26: 93 suites / 1376 green); ctx-zipper has no canon of its own — gate discipline stays there.
+- **Canon:** the large regression suite lives with [ai_toolbox](https://github.com/TheRealCrunch3r/ai-toolbox) (ai_toolbox v1.9.27: 96 suites / 1403 green); ctx-zipper has no canon of its own — gate discipline stays there.
 - **SDK contract:** `@lmstudio/sdk` ^1.5.0 on both sides; verified v1.5.0 facts pinned in code comments (`respond()` accepts callbacks + abort signal only, no per-call generation parameters).
 
 ## Version stamps
