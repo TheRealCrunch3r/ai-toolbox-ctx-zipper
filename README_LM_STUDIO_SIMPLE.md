@@ -54,9 +54,11 @@ With tools (from any source) two limitations remain compared to two-plugin opera
 
 1. **No fine-grained governor:** `maxToolResultTokens` only roughly covers individual giant results;
    shape preservation with a shared turn budget comes from ai_toolbox.
-2. **Conservative threshold:** the trigger measurement does not count tool schemas; without the exact
-   overhead density of ai_toolbox, the reserve stays at `max(8k, 25 %)` rather than a deterministic
-   projection (phase-2 item: `toolSchemaReserveTokens`).
+2. **Threshold honesty is built in:** since accurate-count part 2 (13.12) the measurement counts the
+   offered tool schemas exactly through the SDK template surface (`applyPromptTemplate({ toolDefinitions })`,
+   probe-verified against SDK 1.5.0), so no projection constant and no `toolSchemaReserveTokens` are needed.
+   If a chat template refuses definitions, figures are marked schema-blind (loud orange warning every third
+   consecutive refusal) and the conservative reserve applies then — never silently under-reported.
 
 ## Recommended settings (qwen3.8-27b@q4_k_m, 128k window)
 

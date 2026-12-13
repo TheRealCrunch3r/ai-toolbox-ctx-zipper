@@ -40,7 +40,7 @@ Ohne ai_toolbox ist dies ein vollwertiger eigenständiger Kontextkompressor: sic
 Mit Tools (aus beliebiger Quelle) bleiben zwei Einschränkungen gegenüber dem Zwei-Plugin-Betrieb:
 
 1. **Kein feinmaschiger Governor:** `maxToolResultTokens` deckt nur grob einzelne riesige Ergebnisse ab; Formterhaltung mit geteiltem Rundengesamtbudget kommt von ai_toolbox.
-2. **Konservative Schwelle:** die Trigger-Messung zählt Tool-Schemas nicht mit; ohne die exakte Overhead-Dichte von ai_toolbox bleibt der Reserve bei `max(8k, 25 %)` statt einer deterministischen Projektion (Phase-2-Punkt: `toolSchemaReserveTokens`).
+2. **Ehrliche Schwelle eingebaut:** Seit Teil 2 der präzisen Zählung (13.12) zählt die Messung die angebotenen Tool-Schemas exakt über die SDK-Template-Oberfläche (`applyPromptTemplate({ toolDefinitions })`, verifiziert gegen SDK 1.5.0) — keine Projektionskonstante und kein `toolSchemaReserveTokens` nötig. Verweigert ein Chat-Template die Definitionen, werden die Zahlen als schema-blind gekennzeichnet (lauter orange Warnung bei jedem dritten Auftreten in Folge), und dann gilt der konservative Reserve — niemals stillschweigend unterberichtet.
 
 ## Empfohlene Einstellungen (qwen3.8-27b@q4_k_m, 128k-Fenster)
 

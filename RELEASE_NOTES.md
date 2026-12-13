@@ -19,7 +19,7 @@ Table view of the version history. The detailed, Keep-a-Changelog-format log liv
 - **Global settings scope (11.12)** — per-chat → app-wide registration (`withGlobalConfigSchematics`,
   ai_toolbox Option-A pattern): one shared value per field across all chats and restarts; handler reads via
   `getGlobalPluginConfig`. ⚠️ Values saved under the old per-chat registration do **not** migrate. Gates green at commit (typecheck/lint/build/3 test files). *Pending: live verification of a settings toggle persisting across chat + restart.*
-- **Phase-2 candidates (only if live verification demands it):** `toolSchemaReserveTokens` reserve override fed by ai_toolbox's exact schema-overhead measurement; governor semantics alignment (`contextGuardToolResultCap` ↔ `maxToolResultTokens`).
+- **Resolved / remaining phase-2 candidates:** the `toolSchemaReserveTokens` reserve override was made unnecessary — accurate-count part 2 (13.12) counts the offered tool schemas exactly into every measurement via the SDK template surface (`applyPromptTemplate({ toolDefinitions })`, probe-verified against SDK 1.5.0); a refusing template degrades to loudly-marked schema-blind figures instead of a config knob (suite 149/16 at commit). Remaining candidate: governor semantics alignment (`contextGuardToolResultCap` ↔ `maxToolResultTokens`).
 
 ## Companion setup note
 

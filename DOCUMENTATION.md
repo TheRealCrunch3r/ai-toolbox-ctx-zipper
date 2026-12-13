@@ -46,8 +46,11 @@ tools get the whole feature set. With tools from any source:
 
 1. `maxToolResultTokens` gives a rough per-result ceiling only; fine-grained shape preservation with shared
    turn budget (TIER-2 governor) comes from ai_toolbox.
-2. The trigger measurement does not count tool schemas, so the reserve stays at the conservative
-   `max(8k, 25 %)` instead of a deterministic overhead projection (phase-2: `toolSchemaReserveTokens`).
+2. Schema accounting is exact since part 2 (13.12): `measure()` counts the offered tool definitions through
+   the SDK template surface (`applyPromptTemplate({ toolDefinitions })`), so no deterministic-projection
+   constant and no `toolSchemaReserveTokens` are needed. A template that refuses definitions degrades to a
+   schema-blind figure — marked loudly (warning every third consecutive refusal) — where the conservative
+   reserve applies; never silently under-reported.
 
 **Two-plugin setup:** ai_toolbox v1.9.26+ supplies tools and measures schema overhead exactly; ctx-zipper owns the loop
 and compacts in place. Neither plugin can do both jobs alone — LM Studio core forbids a tools-provider +

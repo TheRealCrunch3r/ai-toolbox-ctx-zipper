@@ -44,8 +44,10 @@ aggressively).
 
 ## Phase-2 items (not yet shipped)
 
-- Config override for the reserve in `toolBudget()` — fed by ai_toolbox's exact overhead measurement
-  instead of the 25% estimate (`toolSchemaReserveTokens`), driven by `ai_toolbox.contextualizedTools` when available.
+- ~~Config override for the reserve (`toolSchemaReserveTokens`)~~ — **resolved without a new setting**:
+  schema-aware measurement (accurate-count part 2, 13.12) counts the offered tool definitions exactly via the
+  SDK template surface; the conservative estimate remains only as the fallback while figures are schema-blind.
+  Config surface untouched (ARCH rule 2).
 - Align governor semantics: ai_toolbox `contextGuardToolResultCap` ↔ here `maxToolResultTokens`.
 
 ---

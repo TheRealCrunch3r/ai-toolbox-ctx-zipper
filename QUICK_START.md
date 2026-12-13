@@ -23,7 +23,7 @@ npm run install-plugin     # = lms dev --install -y
 
 | Setting | Keep at | Why |
 |---|---|---|
-| Context fill threshold (`triggerPercent`) | **0.6** | Tool schemas don't count toward measurement; reserve `max(8k, 25%)` covers reply + schema overhead |
+| Context fill threshold (`triggerPercent`) | **0.6** | Measurement counts the offered tool schemas exactly (part 2); reserve `max(8k, 25%)` guards the reply only — raise it if a schema-blind warning appears |
 | Tail kept verbatim (`keepRecentTokens`) | **6000** | Last tool exchange stays intact; raise only if tail details go missing |
 | Chunk size (`chunkTokens`) | **16000** | Reading is ~75× cheaper than writing — don't shrink without a fidelity problem |
 | Staged compaction (P3) | **on** | Free pruning may skip the lossy summarization round entirely |
