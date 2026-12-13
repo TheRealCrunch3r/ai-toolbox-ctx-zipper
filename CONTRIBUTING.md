@@ -16,7 +16,7 @@ npm install
 npm run typecheck    # tsc --noEmit
 npm run lint         # eslint src
 npm run build        # tsc -p tsconfig.json
-npm test             # vitest — currently 4 files / 47 tests green (11.12.2026)
+npm test             # vitest — currently 15 files / 140 tests green (13.12.2026)
 ```
 
 Gate discipline stays with this repo for ctx-zipper code; the large regression **canon lives in ai_toolbox** (v1.9.26: 93 suites / 1376 green). Changes that alter two-plugin contracts must be verified against a live ai_toolbox pairing before claiming "GO".
@@ -34,6 +34,7 @@ Gate discipline stays with this repo for ctx-zipper code; the large regression *
 | `provenance.test.ts` (+15) | Authority-demotion contract from both sides — role markers and P6 imperative-override phrasings ("ignore/disregard/forget previous…", "you must/shall/will now…") quoted losslessly at every injection edge, idempotent, mid-sentence mentions untouched; legacy summaries sanitized at buildChat's edge with pins never touched |
 | `consolidation.test.ts` (6) | Fold budget semantics: byte-identical pass-through below `foldSummaryTokens`, one densifying call over budget, hysteresis prevents re-fire from folded output, non-LLM sources skip silently |
 | `attachmentSheets.test.ts` (9) | Fact-sheet extraction verbatim + content-hash addressing; restart survival and no re-extraction on stable hashes; unextractable markers with exact reasons (local refs / images); cut-scoped injection; name-smuggle demotion at injection with byte-faithful cache; degradation without throwing |
+| `tokenAccounting.test.ts` (5) | Memoized per-message counter: unchanged text counted once per process, concurrent duplicates collapse into one tokenizer call, failed counts never stick (retry loudly), bounded FIFO eviction (oldest out / newest kept) — the accurate-count arc's perf+truth foundation |
 
 When you change engine behavior, add the pin here first — boundary tests are the evidence, not nice-to-have.
 

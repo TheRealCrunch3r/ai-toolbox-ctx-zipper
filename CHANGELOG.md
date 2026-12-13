@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased — Accurate-count arc part 1: memoized token accounting (13.12.2026)
+
+### Added
+
+- **`src/tokenAccounting.ts`** — own implementation of the accurate-count recipe (owner GO 18:45, concepts only from rootmonster's src/tokens.ts, no code copied): memoized per-message token counter keyed by sha256 short identity; concurrent duplicates collapse into ONE engine tokenizer call via shared promise; failed counts are never cached (evicted on rejection, retry loudly); insertion-order FIFO bounded at `COUNT_CACHE_LIMIT = 5000`. Wired into all three recount sites — chunk grouping (`compaction.ts`), split-index walk and delta loop (`predictionLoopHandler`) — so unchanged messages are counted **once per process** across repeated compaction evaluations. Structural `TokenCountPort` keeps the port layer intact (ARCH rule 1); union return shape accepts any LMS signature version without casting.
+- **Pins:** `src/tests/tokenAccounting.test.ts` (5) — once-per-text, concurrent collapse, independent texts, failure-retry-no-stick, bounded eviction (oldest out / newest kept). Suite now **140 tests / 15 files**; gates green at commit: typecheck/lint/build exit 0.
+- **Corrected diagnosis (screenshot discrepancy, owner concern):** `measure()` ALREADY counts through the real chat template (`applyPromptTemplate`, compaction.ts L76–90) — the earlier "fast path skips template" reading was wrong; it reuses a pre-computed measurement. The ~43k gap vs LM Studio's own counter (66,7k reported / ~110K real, zero compactions fired) is **tool-schema payload injected downstream** — documented at compaction.ts L57–59 ("not in this figure, keep headroom"). Schema-aware calibration remains the pending part 2 of this arc: it needs a live SDK probe of what `applyPromptTemplate` can include per LMS version before any constant is stamped.
+
 ## Unreleased — Hub packaging tool + hub README pattern (13.12.2026)
 
 ### Added

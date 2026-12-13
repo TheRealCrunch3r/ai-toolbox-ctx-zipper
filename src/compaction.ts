@@ -2,6 +2,7 @@ import { Chat } from "@lmstudio/sdk";
 import type { EngineMessage, EngineLLM, TokenSourcePort, ChatPort } from "./sdkPort";
 import { createHash } from "node:crypto";
 import { type SummaryCache } from "./cache";
+import { cachedCount } from "./tokenAccounting";
 
 /**
  * The compaction core: decides where the live history gets cut, what the model still sees verbatim,
@@ -400,7 +401,7 @@ async function chunkBoundaries(
   // message sequence (invariant 3). Sequential awaiting here serialized one engine
   // round-trip per message for no correctness gain.
   const sizes: Array<number> = await Promise.all(
-    history.map(message => engine.countTokens(renderTranscript([message]))),
+    history.map(message => cachedCount(engine, renderTranscript([message]))),
   );
 
   const groups: Array<Array<EngineMessage>> = [];

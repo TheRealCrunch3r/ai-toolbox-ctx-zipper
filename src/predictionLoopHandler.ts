@@ -20,6 +20,7 @@ import { buildContextUsageTool } from "./usage";
 import { logCompactionOutcome, modelLabel } from "./compactionLog";
 import { extractOffloadHashes, recordTelemetry } from "./telemetry";
 import { injectRelevantOffloads, offloadLargeToolResults } from "./toolOffload";
+import { cachedCount } from "./tokenAccounting";
 import {
   buildChat,
   consolidateState,
@@ -400,7 +401,7 @@ async function prepareChat(
   }
 
   const splitIndex = await findSplitIndex(messages, systemCount, keepRecentTokens, message =>
-    source.countTokens(renderTranscript([message])),
+    cachedCount(source, renderTranscript([message])),
   );
   if (splitIndex < 0) {
     // Nothing can be cut without orphaning a tool exchange; let the backend deal with it.
@@ -428,7 +429,7 @@ async function prepareChat(
   // Item 4: hysteresis floor — skip rounds whose new material is too small to justify a model call.
   let deltaTokens = 0;
   for (const message of messages.slice(baseIndex, splitIndex)) {
-    deltaTokens += await source.countTokens(renderTranscript([message]));
+    deltaTokens += await cachedCount(source, renderTranscript([message]));
   }
   if (deltaTokens < DELTA_TOKEN_FLOOR) {
     ctl.debug(
