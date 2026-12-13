@@ -71,6 +71,31 @@ describe("logCompactionOutcome + readCompactionLog (round trip)", () => {
     expect(rows.map((r) => r.key)).toEqual(["good-one", "good-two"]);
   });
 
+  it("append path leaves earlier bytes untouched and adds exactly one newline-terminated line", async () => {
+    // Pins the incremental fast path: the pre-existing file must survive byte-for-byte — proof we no longer
+    // read-modify-write the whole log on every fire.
+    const vault = await tempVault();
+    await logCompactionOutcome(vault, outcome({ key: "seed-one" }));
+    await logCompactionOutcome(vault, outcome({ key: "seed-two" }));
+    const file = path.join(vault, "ai-toolbox-ctx-zipper-compactions.jsonl");
+    const before = await fs.readFile(file);
+    const third = outcome({ key: "fast-append" });
+    await logCompactionOutcome(vault, third);
+    const after = await fs.readFile(file, "utf8");
+    expect(after.startsWith(before.toString("utf8"))).toBe(true);
+    expect(after.slice(before.toString("utf8").length)).toBe(`${JSON.stringify(third)}\n`);
+  });
+
+  it("normalises a foreign tail lacking a newline instead of gluing lines", async () => {
+    // Corruption guard: content not written by this module (no trailing break) must still read back as two intact lines.
+    const vault = await tempVault();
+    const file = path.join(vault, "ai-toolbox-ctx-zipper-compactions.jsonl");
+    await fs.writeFile(file, JSON.stringify(outcome({ key: "legacy-tail" })), "utf8"); // no trailing newline
+    await logCompactionOutcome(vault, outcome({ key: "after-normalise" }));
+    const rows = await readCompactionLog(vault);
+    expect(rows.map((r) => r.key)).toEqual(["legacy-tail", "after-normalise"]);
+  });
+
   it("returns [] when no log exists yet (quiet chats stay silent)", async () => {
     const vault = await tempVault();
     expect(await readCompactionLog(vault)).toEqual([]);

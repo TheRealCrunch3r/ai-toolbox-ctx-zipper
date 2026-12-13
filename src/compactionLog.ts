@@ -62,31 +62,57 @@ export function modelLabel(source: unknown): string {
   return candidate || "unknown";
 }
 
+/** Reads the file's last byte positionally — O(1), used to honour the newline invariant without loading the log. */
+async function endsWithNewline(file: string): Promise<boolean> {
+  const handle = await fs.open(file, "r");
+  try {
+    const stat = await handle.stat();
+    if (stat.size === 0) return true; // Empty file trivially satisfies the invariant.
+    const buf = Buffer.alloc(1);
+    await handle.read(buf, 0, 1, stat.size - 1);
+    return buf[0] === 0x0a;
+  } finally {
+    await handle.close();
+  }
+}
+
 /** Appends one outcome line beside the plugin's other standing stores; never throws. */
 export async function logCompactionOutcome(vaultPath: string, outcome: CompactionOutcome): Promise<void> {
   const dir = stateDir(vaultPath);
   const file = `${dir}/${LOG_FILE_NAME}`;
   try {
     await fs.mkdir(dir, { recursive: true });
-    let existing = "";
-    try {
-      existing = await fs.readFile(file, "utf8");
-    } catch {
-      // No log yet — the first outcome simply creates it.
-    }
     const line = JSON.stringify(outcome);
-    let next = (existing === "" ? "" : existing.endsWith("\n") ? existing : `${existing}\n`) + line + "\n";
-    if (Buffer.byteLength(next, "utf8") > MAX_LOG_BYTES) {
-      // Trim oldest WHOLE lines until the tail fits under three quarters of the cap — never mid-line.
-      const lines = next.split("\n").filter((l) => l !== "");
-      let bytes = Buffer.byteLength(lines.join("\n"), "utf8");
-      while (lines.length > 1 && bytes > MAX_LOG_BYTES * 0.75) {
-        bytes -= Buffer.byteLength(lines[0] ?? "", "utf8") + 1;
-        lines.shift();
-      }
-      next = `${lines.join("\n")}\n`;
+
+    // Incremental fast path — one stat plus a single positional byte read of the tail. The whole-file
+    // read-modify-write this used to do on EVERY fire is gone; only crossing the size cap pays for it.
+    let size = 0;
+    try {
+      size = (await fs.stat(file)).size;
+    } catch {
+      await fs.appendFile(file, `${line}\n`, "utf8"); // No log yet — first outcome simply creates it.
+      return;
     }
-    await fs.writeFile(file, next, "utf8");
+
+    // Newline invariant: this module always writes lines ending in "\n", so foreign or legacy content
+    // is the only way to find a tail without one; normalise with a leading break instead of gluing lines.
+    const prefix = size > 0 && !(await endsWithNewline(file)) ? "\n" : "";
+    if (size + Buffer.byteLength(`${prefix}${line}\n`, "utf8") <= MAX_LOG_BYTES) {
+      await fs.appendFile(file, `${prefix}${line}\n`, "utf8");
+      return;
+    }
+
+    // Slow path — rare (roughly once per 512 KiB of history): whole-file rewrite trimming oldest WHOLE
+    // lines until the tail fits under three quarters of the cap. Same trim semantics as before, never mid-line.
+    const existing = await fs.readFile(file, "utf8");
+    const lines = `${existing}${prefix}`.split("\n").filter((l) => l !== "");
+    lines.push(line);
+    let bytes = Buffer.byteLength(lines.join("\n"), "utf8");
+    while (lines.length > 1 && bytes > MAX_LOG_BYTES * 0.75) {
+      bytes -= Buffer.byteLength(lines[0] ?? "", "utf8") + 1;
+      lines.shift();
+    }
+    await fs.writeFile(file, `${lines.join("\n")}\n`, "utf8");
   } catch (error) {
     console.log("[CtxZipper][diag] Compaction log write failed (best-effort, reply unaffected):", error instanceof Error ? error.message : String(error));
   }

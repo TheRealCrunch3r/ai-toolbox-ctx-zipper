@@ -10,6 +10,7 @@ Table view of the version history. The detailed, Keep-a-Changelog-format log liv
 | **v0.1.0** | — | Initial release: context-window compaction plugin for LM Studio — prediction-loop handler, conversation archive store, settings (`triggerPercent`, `keepRecentTokens`, `chunkTokens`). |
 
 ## Unreleased (post-v0.1.3)
+- **Compaction-log incremental append (13.12)** — `logCompactionOutcome` now grows its JSONL incrementally: one stat + a positional tail read + plain append per fire instead of a whole-file rewrite; the trim path only runs when crossing 512 KiB, with unchanged semantics (oldest whole lines dropped, newest survives). Suite **156/156 across 17 files** (+2 pins).
 
 - **Measurement-relay bridge (owner GO, 13.12)** — new `src/measurementRelay.ts` publishes each round's measured figures to a stamped relay file in the plugin data area (`{ v:1, measuredUsed, limit, stampMs }`, plus schema honesty when available), so ai_toolbox's guards run on MEASURED counts whenever this plugin is installed. Writes are best-effort — a failed write never costs a reply; stale/missing relays leave ai_toolbox's estimation unchanged.
 - **Overflow-match fix + retry gate (13.12)** — LM Studio's engine reports window exhaustion as a bare `"Context size has been exceeded."` inside the predict-stream error envelope; neither overflow alternative matched it, so real overflows surfaced as raw "Generation failed" and burned one blind retry that could only re-overflow (server-log evidence 17:26). `isOverflowError` widened (case-insensitive) and made the **single source of truth** for both call sites — user-facing status always, no retry on deterministic overflow. Live-installed verified 17:47 (one pattern occurrence in production.js proves the dedupe; clean registration, zero post-install errors). Suite **135/135 across 14 files** (+2 boundary regressions pinned to the exact live envelope); badges/test counts swept ×5 locales.
@@ -28,4 +29,4 @@ ctx-zipper is the compaction half of a two-plugin setup with
 [ai_toolbox](https://github.com/TheRealCrunch3r/ai-toolbox) (tool provider, v1.9.27 current canon: 117 tools). The two plugins version independently; tested pairing = ctx-zipper v0.1.x + ai_toolbox v1.9.x on SDK ^1.5.0.
 
 ---
-*Gates at last verification (13.12.2026, measurement-relay bridge on top of HEAD `117b271`): typecheck ✅ · lint ✅ · build ✅ · vitest **154/154 across 17 files** green.*
+*Gates at last verification (13.12.2026, compaction-log incremental append on top of HEAD `49c7fba`): typecheck ✅ · lint ✅ · build ✅ · vitest **156/156 across 17 files** green.*

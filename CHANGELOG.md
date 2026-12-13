@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased — Perf: compaction log grows incrementally (13.12.2026)
+
+### Changed
+
+- **`logCompactionOutcome` no longer rewrites the whole file per fire** (owner GO 20:37, post-parity backlog): the fast path is one `stat` plus a positional single-byte tail read plus a plain append — cost O(line), not O(file). The whole-file rewrite-trim now runs only when crossing the 512 KiB cap (rare; identical trim semantics as before: oldest WHOLE lines dropped until the tail fits under three quarters, newest outcome always survives). Foreign content whose tail lacks its trailing newline is normalised with a leading break instead of being glued into one line. Best-effort never-throws contract unchanged.
+- **Pins:** +2 in `src/tests/compactionLog.test.ts` — earlier bytes untouched by a later fire (proves the fast path appends, no rewrite) and a tail without newline reads back as two intact lines. Suite now **156 tests / 17 files**; gates green at commit: typecheck/lint/build exit 0.
+
 ## Unreleased — Accurate-count arc part 2: schema-aware measurement (13.12.2026)
 
 ### Added

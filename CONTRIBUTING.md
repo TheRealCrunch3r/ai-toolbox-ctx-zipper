@@ -16,7 +16,7 @@ npm install
 npm run typecheck    # tsc --noEmit
 npm run lint         # eslint src
 npm run build        # tsc -p tsconfig.json
-npm test             # vitest — currently 16 files / 149 tests green (13.12.2026)
+npm test             # vitest — currently 17 files / 156 tests green (13.12.2026)
 ```
 
 Gate discipline stays with this repo for ctx-zipper code; the large regression **canon lives in ai_toolbox** (ai_toolbox v1.9.27: 96 suites / 1403 green). Changes that alter two-plugin contracts must be verified against a live ai_toolbox pairing before claiming "GO".
@@ -35,6 +35,7 @@ Gate discipline stays with this repo for ctx-zipper code; the large regression *
 | `consolidation.test.ts` (6) | Fold budget semantics: byte-identical pass-through below `foldSummaryTokens`, one densifying call over budget, hysteresis prevents re-fire from folded output, non-LLM sources skip silently |
 | `attachmentSheets.test.ts` (9) | Fact-sheet extraction verbatim + content-hash addressing; restart survival and no re-extraction on stable hashes; unextractable markers with exact reasons (local refs / images); cut-scoped injection; name-smuggle demotion at injection with byte-faithful cache; degradation without throwing |
 | `tokenAccounting.test.ts` (5) | Memoized per-message counter: unchanged text counted once per process, concurrent duplicates collapse into one tokenizer call, failed counts never stick (retry loudly), bounded FIFO eviction (oldest out / newest kept) — the accurate-count arc's perf+truth foundation |
+| `compactionLog.test.ts` (10) | Rolling outcome-log contract: every field read back intact, newest-last across repeated fires, malformed lines skipped, quiet chats silent; incremental-append pins — earlier bytes untouched by a later fire (no whole-file rewrite on the fast path), foreign tail without newline normalised into two intact lines, cap trim keeps the newest outcome |
 
 When you change engine behavior, add the pin here first — boundary tests are the evidence, not nice-to-have.
 
