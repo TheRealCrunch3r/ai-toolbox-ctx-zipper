@@ -16,6 +16,7 @@ import { collectAttachmentSheets } from "./attachmentSheets";
 import { createCache } from "./cache";
 import { ingestPins, renderPinnedSection } from "./pins";
 import { buildZipperRecallTool } from "./recall";
+import { writeMeasurementRelay } from "./measurementRelay";
 import { buildContextUsageTool } from "./usage";
 import { logCompactionOutcome, modelLabel } from "./compactionLog";
 import { extractOffloadHashes, recordTelemetry } from "./telemetry";
@@ -144,6 +145,12 @@ export async function handlePredictionLoop(ctl: LoopHandlerControllerPort) {
   // What actually goes to the window this round, decided and measured HERE (after the session is open)
   // so every measurement below can include the real schema payload where definitions exist.
   const prepared = await prepareChat(ctl, source, history, toolDefinitions);
+
+  // Measurement-relay bridge (13.12 owner GO): publish this round's measured figures so companion plugin
+  // ai_toolbox can consume EXACT counts instead of char-density estimates. Fire-and-forget best-effort — a
+  // failed write degrades ai_toolbox to its estimation routine and never touches this loop. The degraded
+  // path (no measurement travels) deliberately writes nothing: the consumer's freshness gate owns staleness.
+  if (prepared.ctx !== undefined) void writeMeasurementRelay(prepared.ctx);
 
   const maxToolResultTokens = globalConfig.get<number>("maxToolResultTokens");
   const budget = await toolBudget(source, prepared.chat, prepared.ctx, globalConfig.get<number>("toolReservePercent"));
