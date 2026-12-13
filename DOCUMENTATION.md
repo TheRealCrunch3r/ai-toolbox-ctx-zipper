@@ -72,8 +72,10 @@ and compacts in place. Neither plugin can do both jobs alone — LM Studio core 
 ## Failure behavior (noisy by design)
 
 Refused tool session → loud status line + tool-less reply, not a crash. Transport failure before visible
-output → exactly one retry, then user-facing phrasing. Overflow/malformed-tool-call errors after visible
-output → phrased for the user and swallowed. `measure()` engine-500 → unmeasured pass with `[CtxZipper][diag] measure() failed`; compaction still governed by `chunkTokens`.
+output → exactly one retry, then user-facing phrasing — deterministic context overflows are exempt (the
+identical oversized prompt can only overflow again), and detection is case-insensitive so LM Studio's live
+`"Context size has been exceeded."` string is caught too. Overflow/malformed-tool-call errors after visible
+output → phrased for the user and swallowed, never surfaced as raw "Generation failed". `measure()` engine-500 → unmeasured pass with `[CtxZipper][diag] measure() failed`; compaction still governed by `chunkTokens`.
 
 ## Phase 2 (only if live verification demands it)
 

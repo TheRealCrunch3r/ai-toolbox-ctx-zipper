@@ -60,8 +60,12 @@ chat object it returns (`pre?: Measurement`) — one full template pass per turn
 ## act() failure handling
 
 - Transport failures before anything was shown: **exactly one retry**, then user-facing phrasing — never
-  a propagated crash, never an infinite loop.
-- Overflow errors (`exceed_context_size`) are phrased for the user and swallowed.
+  a propagated crash, never an infinite loop. Deterministic context overflows are exempt (the identical
+  oversized prompt can only overflow again).
+- Overflow errors are phrased for the user and swallowed. One predicate (`isOverflowError`, fix 13.12)
+  owns every known phrasing — case-insensitive, including LM Studio's live `"Context size has been
+  exceeded."` string nested in the predict-stream error envelope — and both call sites (status branch +
+  retry gate) route through it, so they can never drift apart again.
 - Malformed tool calls after visible output are phrased and swallowed (the fragment already reached UI).
 
 ## SDK decoupling via the port layer (Phase 4)
@@ -74,14 +78,15 @@ controller, tool-status controller, prediction fragments, act options, tools, co
    `Chat` values cross into `compaction.ts` public signatures anyway.
 2. The two `source.act` boundaries use one audited, commented cast to the SDK's non-exported `Tool[]` union.
 
-The boundary suite (`src/tests/sdkPort.boundary.test.ts`, 12 tests) pins this contract with plain fakes —
+The boundary suite (`src/tests/sdkPort.boundary.test.ts`, 14 tests) pins this contract with plain fakes —
 including both config getters (per-chat twin + global reader) resolving to the same values after the
-11.12 scope switch.
+11.12 scope switch, and the live-envelope overflow regressions (polite status for LM Studio's real error
+string; no blind retry on deterministic overflow).
 
 ## Gates & test canon
 
 `npm run typecheck` · `npm run lint` · `npm run build` · `vitest run` — last verified green 13.12.2026:
-**14 files / 133 tests** (per-suite counts via `npm test`). Live-verified in LMS on the installed build the same day (server-log evidence, zero post-install errors).
+**14 files / 135 tests** (per-suite counts via `npm test`). Live-verified in LMS on the installed build the same day — incl. the overflow-match fix (server-log evidence, single widened-pattern occurrence in production.js proving the dedupe, clean registration at 17:47, zero post-install errors).
 with ai_toolbox; ctx-zipper's own gates are the four commands above.
 
 Terms used here are defined in [GLOSSARY.md](GLOSSARY.md).

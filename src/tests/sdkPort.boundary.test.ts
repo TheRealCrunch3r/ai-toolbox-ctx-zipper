@@ -630,4 +630,39 @@ describe("marathon-round observability", () => {
     const errorStatuses = world.statuses.filter(s => s.initial.status === "error");
     expect(errorStatuses[0]?.initial.text).not.toContain("round(s)"); // zero rounds → nothing appended, contract 6 intact
   });
+
+  it("LM Studio's live overflow string yields the polite status — not a raw rethrow", async () => {
+    // The exact envelope this engine emits on exhaustion (13.12 server-log evidence): a bare
+    // "Context size has been exceeded." nested inside the predict-stream error JSON. Before the
+    // regex widened, this fell through to "unexpected" and surfaced as raw "Generation failed".
+    const world = makeWorld({
+      tools: [fakeTool("alpha")],
+      act: async () => {
+        throw new Error(
+          'Engine protocol predict stream returned an error: {"code":500,"message":"Context size has been exceeded.","type":"server_error"}',
+        );
+      },
+    });
+    await expect(handlePredictionLoop(world.ctl)).resolves.toBeUndefined();
+    const errorStatuses = world.statuses.filter(s => s.initial.status === "error");
+    expect(errorStatuses).toHaveLength(1);
+    expect(errorStatuses[0]?.initial.text).toMatch(/context overflowed/i); // phrased for the user, not swallowed as unexpected
+  });
+
+  it("a deterministic overflow does not burn the blind retry — act runs exactly once", async () => {
+    // Overflow is deterministic: re-sending the identical prompt into a still-full window can only
+    // fail again (the handler's own comment says so). The retry gate must skip it via isOverflowError.
+    let acts = 0;
+    const world = makeWorld({
+      tools: [fakeTool("alpha")],
+      act: async () => {
+        acts += 1;
+        throw new Error(
+          'Engine protocol predict stream returned an error: {"code":500,"message":"Context size has been exceeded.","type":"server_error"}',
+        );
+      },
+    });
+    await expect(handlePredictionLoop(world.ctl)).resolves.toBeUndefined();
+    expect(acts).toBe(1); // no second attempt — the blind retry stays reserved for transient drops
+  });
 });

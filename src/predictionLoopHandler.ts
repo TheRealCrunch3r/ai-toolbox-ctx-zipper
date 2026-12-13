@@ -208,7 +208,9 @@ export async function handlePredictionLoop(ctl: LoopHandlerControllerPort) {
       return;
     }
 
-    if (/exceed_context_size|exceeds the available context size/.test(message)) {
+    // Single source of truth: isOverflowError below owns every overflow phrasing, so this branch and
+    // runPrediction's retry gate can never drift apart again (the 13.12 bug was exactly such a drift).
+    if (isOverflowError(error)) {
       ctl.createStatus({
         status: "error",
         text:
@@ -888,10 +890,17 @@ function logFragmentTypes(stats: GenStats): void {
   console.log("[CtxZipper][diag] fragment types this reply:", JSON.stringify(stats.byType));
 }
 
-/** The overflow errors LM Studio raises when even the (already compacted) prompt no longer fits. */
+/**
+ * The overflow errors LM Studio raises when even the (already compacted) prompt no longer fits.
+ * "Context size has been exceeded." is the string this engine actually emits today (verified in the
+ * 13.12 server log: a bare 500 wrapped inside the predict-stream error envelope), matched
+ * case-insensitively because it arrives nested in JSON; the other two alternatives are older
+ * llama.cpp/LMS phrasings kept for coverage. Both call sites (handlePredictionLoop's status branch
+ * and runPrediction's retry gate) route through here — one predicate, no drifted copies.
+ */
 function isOverflowError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
-  return /exceed_context_size|exceeds the available context size/.test(message);
+  return /exceed_context_size|exceeds the available context size|context size has been exceeded/i.test(message);
 }
 
 /**
