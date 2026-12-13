@@ -29,6 +29,11 @@ Gate discipline stays with this repo for ctx-zipper code; the large regression *
 | `archiveStore.test.ts` (4) | 50-MiB pause-not-delete branch with faked `fs/promises.stat` — byte-identical file at cap, resume under cap; no real 50-MiB writes in CI |
 | `sdkPort.boundary.test.ts` (12) | Handler↔SDK port contract with plain fakes: session refusal degradation, retry-exactly-once, overflow/malformed-call swallow, measure()-500 fallback end-to-end, tool-status lifecycle, stats-footer on/off, both config getters resolving to one reader |
 | `toolOffload.rehydrate.test.ts` (5) | Selective page-in with real temp-dir fixtures: match → header stripped + toolCallId intact; no-match → identity-preserving passthrough; evicted file → pointer survives; no user turn → no-op; marker contract |
+| `recallBenchmark.seeded.test.ts` (4) | Seeded facts through the REAL production path (offload → archive/compaction → zipper_recall → rehydration), zero fs mocks: BM25 deep-fact reach under budget, honest truncation beyond it, recall idempotency, object identity for untouched messages |
+| `usage.test.ts` (5) | get_context_usage tool shape + figures: exact measured prompt line (no rounding away from truth), unmeasured honesty, archive/recall counts, compaction-log history, graceful degradation on missing vault |
+| `provenance.test.ts` (+15) | Authority-demotion contract from both sides — role markers and P6 imperative-override phrasings ("ignore/disregard/forget previous…", "you must/shall/will now…") quoted losslessly at every injection edge, idempotent, mid-sentence mentions untouched; legacy summaries sanitized at buildChat's edge with pins never touched |
+| `consolidation.test.ts` (6) | Fold budget semantics: byte-identical pass-through below `foldSummaryTokens`, one densifying call over budget, hysteresis prevents re-fire from folded output, non-LLM sources skip silently |
+| `attachmentSheets.test.ts` (9) | Fact-sheet extraction verbatim + content-hash addressing; restart survival and no re-extraction on stable hashes; unextractable markers with exact reasons (local refs / images); cut-scoped injection; name-smuggle demotion at injection with byte-faithful cache; degradation without throwing |
 
 When you change engine behavior, add the pin here first — boundary tests are the evidence, not nice-to-have.
 

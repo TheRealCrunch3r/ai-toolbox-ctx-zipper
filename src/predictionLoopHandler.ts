@@ -12,14 +12,17 @@ import {
 } from "./sdkPort";
 import { archive, loadRecord, saveRecord, stateDir } from "./archive";
 import { appendMessages, MAX_STORE_BYTES, storePath } from "./archiveStore";
+import { collectAttachmentSheets } from "./attachmentSheets";
 import { createCache } from "./cache";
 import { ingestPins, renderPinnedSection } from "./pins";
 import { buildZipperRecallTool } from "./recall";
+import { buildContextUsageTool } from "./usage";
 import { logCompactionOutcome, modelLabel } from "./compactionLog";
 import { extractOffloadHashes, recordTelemetry } from "./telemetry";
 import { injectRelevantOffloads, offloadLargeToolResults } from "./toolOffload";
 import {
   buildChat,
+  consolidateState,
   countLeadingSystemMessages,
   findSplitIndex,
   fingerprint,
@@ -49,6 +52,13 @@ type SessionTool = ToolPort;
 // this small adds nothing a reader could notice. The empty-delta guard above still covers the zero case;
 // this floor covers the "barely anything new" cases that would otherwise re-trigger every few turns.
 const DELTA_TOKEN_FLOOR = 512;
+
+// P4 mitigation (owner decision b, 13.12): true mid-turn compaction is architecturally blocked on the SDK's
+// act() surface — it owns the multi-round transcript internally and exposes observation-only hooks, so a round
+// cannot be rewritten inside one reply without owning the loop. What IS possible here: making marathon turns
+// observable. Past this round count in a single reply, window growth is compacted only at the next message
+// boundary — one diag per reply keeps an overflow within such a turn diagnosable from logs instead of mystery.
+const MARATHON_ROUND_WARN_AT = 10;
 
 // Braille dial frames for the compaction announcement (banner catalog option #5): rotated on a
 // timer while summarize() works, so the block reads as "still working" without any scripted
@@ -131,7 +141,17 @@ export async function handlePredictionLoop(ctl: LoopHandlerControllerPort) {
   // unset — a live check at 17:45 showed offered=105 while real offloads existed on disk, which is exactly
   // the stale-gate bug this replaced. It goes through capTools like everything else; empty archives degrade
   // to honest guidance strings inside recallOffloads — never errors into the loop.
-  const offeredTools = recallAttached ? [...tools, buildZipperRecallTool(globalConfig.get<string>("vaultPath").trim())] : tools;
+  const vaultPathForTools = globalConfig.get<string>("vaultPath").trim();
+  // P1b: get_context_usage rides the SAME gate as zipper_recall — only when a real tool session exists, so a
+  // refused/zero-tool session stays genuinely tool-less (boundary contracts #2/#3). Its ctx is this round's
+  // post-compaction measurement; the tools are rebuilt every reply, so no figure can go stale between rounds.
+  const offeredTools = recallAttached
+    ? [...tools, buildZipperRecallTool(vaultPathForTools), buildContextUsageTool(vaultPathForTools, prepared.ctx)]
+    : tools;
+
+  // P4 mitigation: round counter shared with runPrediction's onRoundStart — the catch below reads it to
+  // tie an overflow status back to how marathon-shaped this reply actually was. Plain object, one owner.
+  const loopTracker = { rounds: 0 };
 
   // And once more right before the live window opens: aborting is cheap here, mid-round it costs a
   // logged "Generation failed".
@@ -144,6 +164,7 @@ export async function handlePredictionLoop(ctl: LoopHandlerControllerPort) {
       prepared.chat,
       capTools(offeredTools, { maxPerResult: maxToolResultTokens, budget }),
       prepared.ctx,
+      loopTracker,
     );
   } catch (error) {
     const name = error instanceof Error ? error.name : "";
@@ -194,7 +215,10 @@ export async function handlePredictionLoop(ctl: LoopHandlerControllerPort) {
           "The context overflowed during this reply. Tool results accumulate while the model works, " +
           "after compaction has already run — so several large ones in a single turn can still " +
           `fill the window. Lower "Maximum size of a tool result" (currently ${maxToolResultTokens} ` +
-          "tokens) or ask for less at a time.",
+          "tokens) or ask for less at a time." +
+          // P4 mitigation: when the doomed reply had already run rounds, say how many — the diagnostic link
+          // between marathon shape and overflow that logs alone would otherwise require cross-referencing.
+          (loopTracker.rounds > 0 ? ` This reply had already run ${loopTracker.rounds} round(s).` : ""),
       });
       return;
     }
@@ -327,11 +351,30 @@ async function prepareChat(
   const leftHashes = [...messages, ...offloaded.messages].flatMap(message => extractOffloadHashes(message.getText()));
   await recordTelemetry(stateDir(vaultPath), key, leftHashes, rehydrated.stats.refetchedHashes);
 
+  // P5 attachment fact-sheets: every file part in context gets its first-encounter sheet cached
+  // hash-addressed beside the archive stores (best-effort inside the module — never throws here). The
+  // injection section covers ONLY attachments already below a known compaction cut: while they are still
+  // in view their raw content is the record, and duplicating it would tax the window for nothing. With no
+  // saved record there is no cut to speak of, so extraction warms the cache silently and injects nothing.
+  const sheets = await collectAttachmentSheets(
+    vaultPath,
+    messages,
+    saved !== undefined && saved.splitIndex < messages.length ? saved.splitIndex : undefined,
+  );
+  if (sheets.stats.extracted > 0 || sheets.stats.degraded) {
+    console.log(
+      `[CtxZipper][diag] Fact-sheets: ${sheets.stats.extracted} extracted, ${sheets.stats.cached} cached, ` +
+        `${sheets.stats.unextractable} unextractable` +
+        (sheets.stats.degraded ? " — DEGRADED, no sheets written" : ""),
+    );
+  }
+
   // Reuse the previous compaction verbatim while it still fits: an identical prefix is what lets the
   // KV cache survive between messages. Re-summarizing every turn would reprocess the whole prompt.
   let candidate = buildChat(history, preparedWindow, systemCount, {
     memoryNote: note,
     pinnedSection,
+    ...(sheets.section !== undefined ? { attachmentSheets: sheets.section } : {}),
     ...(saved !== undefined && saved.splitIndex < messages.length
       ? { splitIndex: saved.splitIndex, summary: saved.summary }
       : {}),
@@ -459,10 +502,18 @@ async function prepareChat(
       });
     }
 
-    const summary =
+    const mergedSummary =
       saved !== undefined && saved.summary.trim() !== ""
         ? await mergeStates(source, [saved.summary, result.summary], ctl.abortSignal)
         : result.summary;
+    // P3 consolidation (fold budget): the standing summary rides into every later prompt and only ever grows —
+    // past the configured budget one densifying call folds it back down. Below budget this is a free, byte-identical
+    // pass-through costing one token count; unmeasurable sources skip it. The verbatim archive below still receives
+    // the ORIGINAL compacted messages either way — consolidation compresses the summary, never the record.
+    const summary = await consolidateState(source, mergedSummary, {
+      signal: ctl.abortSignal,
+      budgetTokens: config.get<number>("foldSummaryTokens"),
+    });
 
     let archivedTo: string | undefined;
     // P4a observability: remember the transcript's byte size so the status line can name it. Read
@@ -606,6 +657,7 @@ async function runPrediction(
   chat: Chat,
   tools: Array<SessionTool>,
   ctx?: Measurement,
+  loopTracker?: { rounds: number },
 ): Promise<void> {
   if (tools.length === 0) {
     const block = ctl.createContentBlock();
@@ -673,6 +725,17 @@ async function runPrediction(
     signal: ctl.abortSignal,
     onRoundStart: () => {
       console.log("[CtxZipper][diag] act.onRoundStart");
+      // P4 mitigation one-shot: past the threshold this reply is marathon-shaped — window growth from here
+      // rides to the next message boundary before compaction, so logs must be able to say so exactly once.
+      if (loopTracker !== undefined) {
+        loopTracker.rounds += 1;
+        if (loopTracker.rounds === MARATHON_ROUND_WARN_AT) {
+          console.log(
+            `[CtxZipper][diag] marathon turn: ${MARATHON_ROUND_WARN_AT} rounds inside one reply — ` +
+              "context from here is compacted only at the next message boundary",
+          );
+        }
+      }
       content = undefined;
       reasoning = undefined;
     },

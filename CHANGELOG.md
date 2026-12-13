@@ -5,6 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased — Competitor-parity arc P0–P6 (13.12.2026)
+
+Closing the capability gap vs rootmonster/context-compressor while keeping our wedge intact: lossless archive + recall loop + byte-exact PINs + telemetry are untouched; every addition lands on a green-gate checkpoint, nothing committed without owner GO. Competitor reference notes stay deliberately UNTRACKED (`docs/competitor-notes.md`, per owner decision).
+
+### Added
+
+- **Seeded-fact recall benchmark** (`src/tests/recallBenchmark.seeded.test.ts`) — synthetic facts injected through the REAL production path (offload → archive/compaction → `zipper_recall` → rehydration) with zero fs mocks; proves BM25 deep-fact reach under the 8000-char rehydration budget and honest truncation beyond it, plus recall idempotency via snapshots and object-identity preservation for untouched messages.
+- **`get_context_usage` tool** (`src/usage.ts`) — model-queryable window figures: prompt tokens used/limit + %, archive size + recall availability, last compaction stats from the outcome log; rides the same `recallAttached` gate as `zipper_recall`, rebuilt every reply so no figure can go stale, honest "not measured" fallback when ctx didn't travel.
+- **Summary consolidation/fold** (`consolidateState` + config `foldSummaryTokens`, int 4000–32000 step 1000, default **12000**) — once the standing state exceeds budget, ONE extra model call folds oldest sections into a denser summary; below budget it is byte-identical pass-through (check costs a token count, never a generation); hysteresis prevents re-fire from folded output. Rides `runPrompt`, so authority demotion covers fold output too.
+- **Attachment fact-sheets** (`src/attachmentSheets.ts`) — every file attachment gets its first-encounter sheet extracted verbatim (numbers incl. intact dates, code paths, compound identifiers) and cached hash-addressed under `.context-zipper-factsheets` beside the archive stores; identical content converges on one copy, stable hashes are never re-extracted, cache survives restarts by construction. Capability limits are honest and marked: `base64:` identifiers decode offline; `local:` references need the client connection (private on the plugin surface) → explicit unextractable marker with reason; images carry metadata facts + "no vision path" marker (SDK 1.5 exposes none to plugins). Injected as a compact section between pins and compressed state — ONLY for attachments already below the compaction cut, so it replaces raw content weight instead of adding to it.
+- **Marathon-round observability** (`MARATHON_ROUND_WARN_AT = 10`) — one-shot diag past 10 tool rounds in a single reply; overflow status names the round count when rounds ran. True mid-turn compaction is architecturally blocked on SDK 1.5's `act()` surface (observation-only hooks, no history mutation/pause) — mitigation chosen by owner over replacing the act pass blind; findings recorded for a possible own-loop spike later.
+
+### Changed / Hardened (P6 audit)
+
+- **Provenance hardening extended to every injection edge** (`demoteAuthorityLines`): new whole-line-anchored override patterns ("ignore/disregard/forget previous…", "you must/shall/will now…") join the role markers; lossless quoting, idempotent, mid-sentence mentions untouched. **Legacy state documents are sanitized at `buildChat`'s injection edge** — this retires the transcript/cache version-bump question with NO refill: new summaries are already demoted at `runPrompt`, stored records stay verbatim (losslessness), pins are never touched. Fact-sheet injection demotes per entry after assembly, catching filename-smuggled markers; hostile document bodies can't ride fact lists structurally.
+- Docs parity sweep: README ×5 locales (badges → 133 tests/14 suites, tools "2 offered", new Highlights bullet), SETTINGS_REFERENCE gains the `foldSummaryTokens` row and the corrected tool-surface statement ("8 fields" header was stale — now 11).
+
+### Tests
+
+Suite progression across the arc: 90/9 → **133 tests / 14 files** green; typecheck/lint/build exit 0 at every checkpoint. New suites: recall benchmark (4), usage (5), provenance extension (+5 incl. buildChat edge + override patterns), consolidation (6), attachment sheets (9).
+
 ## Unreleased - fragment-type histogram diag (12.12.2026)
 
 ### Added

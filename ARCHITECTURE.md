@@ -14,6 +14,8 @@ Deep dive into how ctx-zipper compacts a chat in place. User-facing behavior liv
 | `toolOffload.ts` | Tool results above 8000 bytes leave the context before measurement — written to `<content-hash>.txt`, replaced by a pointer with preview — and page-in is selective: `injectRelevantOffloads` lexically matches the newest user turn against pointer previews and swaps matching file heads back under an 8000-char budget; shared, deduplicated store capped at 50 MiB with mtime-based eviction (`Retention:` log lines) |
 | `toolCap.ts` | Per-tool reply ceiling (`maxToolResultTokens`) applied **before** the model sees a result — compaction runs ahead of the reply, not inside it |
 | `cache.ts` | Chunk-summary cache keyed by content hash; sealed-chunk keys stay prefix-stable across append-only growth; cache hits suppress repeat model calls (verified: `b2.calls === 0`); keys namespaced by SUMMARIZER_TRANSCRIPT_VERSION (v4, 12.12) so format changes force one clean refill instead of mixed-format merges |
+| `attachmentSheets.ts` | First-encounter fact-sheets for file attachments: verbatim facts (numbers/paths/identifiers) from readable text, hash-addressed cache under `.context-zipper-factsheets`, explicit unextractable markers with reasons; injected between pins and compressed state only for attachments below the compaction cut (P5, 13.12) |
+| `usage.ts` | `get_context_usage` tool — window %, archive/recall figures, last-compaction stats from the outcome log; rides the same recallAttached gate as `zipper_recall`, rebuilt every reply (P1b, 13.12) |
 | `sdkPort.ts` | Structural port layer over the SDK — see below |
 
 ## The prediction-loop takeover
@@ -78,8 +80,8 @@ including both config getters (per-chat twin + global reader) resolving to the s
 
 ## Gates & test canon
 
-`npm run typecheck` · `npm run lint` · `npm run build` · `vitest run` — last verified green 11.12.2026:
-**9 files / 87 tests** (per-suite counts via `npm test`).
+`npm run typecheck` · `npm run lint` · `npm run build` · `vitest run` — last verified green 13.12.2026:
+**14 files / 133 tests** (per-suite counts via `npm test`). Live-verified in LMS on the installed build the same day (server-log evidence, zero post-install errors).
 with ai_toolbox; ctx-zipper's own gates are the four commands above.
 
 Terms used here are defined in [GLOSSARY.md](GLOSSARY.md).

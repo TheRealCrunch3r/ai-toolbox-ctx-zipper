@@ -28,7 +28,8 @@ const PREVIEW_CHARS = 400;
 /** The literal head of every offload pointer — exported so the rehydrator parses exactly what this file writes. */
 export const POINTER_MARKER = "[tool output offloaded";
 
-function offloadRoot(vaultPath: string): string {
+/** Exported so other surfaces (usage.ts) resolve the store location from exactly one rulebook — never two copies of the join. */
+export function offloadRoot(vaultPath: string): string {
   // Same rulebook as the state/archive stores: vault when configured, else this plugin's data area.
   return path.join(stateDir(vaultPath), ".context-zipper-offload");
 }

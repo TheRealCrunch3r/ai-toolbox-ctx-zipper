@@ -553,4 +553,81 @@ describe("stats footer (showStats)", () => {
     const line = String(hist);
     expect(JSON.parse(line.slice(line.indexOf("{")))).toEqual({ none: 1 });
   });
+});// ---------------------------------------------------------------------------
+// 10. P4 mitigation (owner decision b) — marathon-round observability. True mid-turn compaction is
+// architecturally blocked on act()'s observation-only surface; these pins keep marathon turns and their
+// overflow outcomes diagnosable from one log/status instead of cross-referencing two files by hand.
+// ---------------------------------------------------------------------------
+
+describe("marathon-round observability", () => {
+  it("warns exactly once when one reply crosses the round threshold, never again", async () => {
+    const world = makeWorld({
+      tools: [fakeTool("alpha")],
+      act: async opts => {
+        for (let round = 0; round < 20; round += 1) opts.onRoundStart?.(round);
+        return { content: "done" };
+      },
+    });
+    const logs: Array<string> = [];
+    const realLog = console.log;
+    console.log = (...args: Array<unknown>) => {
+      logs.push(args.map(a => String(a)).join(" "));
+    };
+    try {
+      await handlePredictionLoop(world.ctl);
+    } finally {
+      console.log = realLog;
+    }
+    const warnings = logs.filter(l => l.includes("[CtxZipper][diag] marathon turn:"));
+    expect(warnings).toHaveLength(1); // a 20-round reply still says it exactly once — one-shot at the threshold
+    expect(String(warnings[0])).toContain("10 rounds");
+  });
+
+  it("stays silent below the threshold — ordinary tool turns are not noise", async () => {
+    const world = makeWorld({
+      tools: [fakeTool("alpha")],
+      act: async opts => {
+        for (let round = 0; round < 5; round += 1) opts.onRoundStart?.(round);
+        return { content: "done" };
+      },
+    });
+    const logs: Array<string> = [];
+    const realLog = console.log;
+    console.log = (...args: Array<unknown>) => {
+      logs.push(args.map(a => String(a)).join(" "));
+    };
+    try {
+      await handlePredictionLoop(world.ctl);
+    } finally {
+      console.log = realLog;
+    }
+    expect(logs.filter(l => l.includes("[CtxZipper][diag] marathon turn:"))).toHaveLength(0);
+  });
+
+  it("the overflow status carries how many rounds the doomed reply had run", async () => {
+    const world = makeWorld({
+      tools: [fakeTool("alpha")],
+      act: async opts => {
+        for (let round = 0; round < 3; round += 1) opts.onRoundStart?.(round);
+        throw new Error("exceed_context_size: the prompt is too large");
+      },
+    });
+    await expect(handlePredictionLoop(world.ctl)).resolves.toBeUndefined();
+    const errorStatuses = world.statuses.filter(s => s.initial.status === "error");
+    expect(errorStatuses).toHaveLength(1);
+    expect(errorStatuses[0]?.initial.text).toMatch(/context overflowed/i); // existing phrasing untouched …
+    expect(errorStatuses[0]?.initial.text).toContain("3 round(s)"); // … plus the diagnostic link to this reply's shape
+  });
+
+  it("overflow without any tool rounds keeps the plain phrasing — no empty round note", async () => {
+    const world = makeWorld({
+      tools: [fakeTool("alpha")],
+      act: async () => {
+        throw new Error("exceed_context_size: the prompt is too large");
+      },
+    });
+    await expect(handlePredictionLoop(world.ctl)).resolves.toBeUndefined();
+    const errorStatuses = world.statuses.filter(s => s.initial.status === "error");
+    expect(errorStatuses[0]?.initial.text).not.toContain("round(s)"); // zero rounds → nothing appended, contract 6 intact
+  });
 });

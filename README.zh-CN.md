@@ -2,20 +2,21 @@
 <a href="README.md">English</a> · <a href="README.de.md">Deutsch</a> · <a href="README.es.md">Español</a> · <b>简体中文</b> · <a href="README.zh-TW.md">繁體中文</a><br/>
 <h1>Ctx-Zipper — 面向 LM Studio 本地 LLM 的就地上下文压缩插件</h1><hr/>
 <b>双插件方案中的压缩半边。</b>`ai_toolbox` 提供工具（117 个）；本插件接管预测循环，<b>就地</b>压缩上下文，让对话在触及上下文上限之后仍能继续。<br/>可逆压缩 · 安全切点绝不拆散工具对 · KV 缓存友好的分块摘要 —— 完全本地，无需云端。
-<br/><a href="#"><img src="https://img.shields.io/badge/version-v0.1.3-2f80ed?style=plastic" alt="version v0.1.3"/></a> <a href="#独立运行仅本插件"><img src="https://img.shields.io/badge/tools-0%20by%20design-7c3aed?style=plastic" alt="tools 0 by design — 无工具的伴侣插件"/></a> <a href="#"><img src="https://img.shields.io/badge/tests-90%20green%20%C2%B7%209%20suites-3fb950?style=plastic" alt="tests 90 green · 9 suites"/></a> <a href="#"><img src="https://img.shields.io/badge/LM%20Studio-plugin-e84393?style=plastic" alt="LM Studio 插件"/></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/TheRealCrunch3r/ai-toolbox-ctx-zipper?style=plastic" alt="license MIT (live-verified from LICENSE)"/></a> <a href="#"><img src="https://img.shields.io/badge/runtime-Node%20%E2%89%A5%2020-83cd29?style=plastic&logo=node.js" alt="runtime Node ≥ 20"/></a><br/>
+<br/><a href="#"><img src="https://img.shields.io/badge/version-v0.1.3-2f80ed?style=plastic" alt="version v0.1.3"/></a> <a href="#独立运行仅本插件"><img src="https://img.shields.io/badge/tools-2%20offered-7c3aed?style=plastic" alt="提供 2 个工具 —— recall 与 usage 随真实会话提供"/></a> <a href="#"><img src="https://img.shields.io/badge/tests-133%20green%20%C2%B7%2014%20suites-3fb950?style=plastic" alt="tests 133 green · 14 suites"/></a> <a href="#"><img src="https://img.shields.io/badge/LM%20Studio-plugin-e84393?style=plastic" alt="LM Studio 插件"/></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/TheRealCrunch3r/ai-toolbox-ctx-zipper?style=plastic" alt="license MIT (live-verified from LICENSE)"/></a> <a href="#"><img src="https://img.shields.io/badge/runtime-Node%20%E2%89%A5%2020-83cd29?style=plastic&logo=node.js" alt="runtime Node ≥ 20"/></a><br/>
 <b>文档：</b><a href="DOCUMENTATION.md">Documentation</a> · <a href="QUICK_START.md">Quick Start</a> · <a href="ARCHITECTURE.md">Architecture</a> · <a href="SETTINGS_REFERENCE.md">Settings Reference</a> · <a href="CHANGELOG.md">Changelog</a><br/>
 <a href="CONTRIBUTING.md">Contributing</a> · <a href="SECURITY.md">Security</a> · <a href="GLOSSARY.md">Glossary</a><br/>
 <br>
 <b>🚀 轻松安装：</b><code>npm run install-plugin  (lms dev --install -y)</code> 或将 <b>dist/</b> 文件夹复制到 LM Studio 插件目录<br/>
 </div>
 
-`v0.1.3` · `90 项测试全绿（9 个文件）` · `5 种语言` · `MIT` · `Node 20+` · [`ai_toolbox` v1.9.26](https://github.com/TheRealCrunch3r/ai-toolbox) 的伴侣插件
+`v0.1.3` · `133 项测试全绿（14 个文件）` · `5 种语言` · `MIT` · `Node 20+` · [`ai_toolbox` v1.9.26](https://github.com/TheRealCrunch3r/ai-toolbox) 的伴侣插件
 
 ## 亮点
 
 - **就地压缩，让对话保持存活** —— 提示词在上下文上限之外继续被压缩；安全切点绝不拆散工具请求与其结果，摘要对 KV 缓存友好。
 - **逐字 Pin 通道（`📌 PIN:`）** —— 常设规则以*字节精确*的方式进入每个提示词，不受任何摘要调用影响。
 - **`zipper_recall` 检索工具** —— 模型可在轮次中途搜索本对话已卸载的归档，而不必寄望每帖的词汇巧合。
+- **附件事实表 + `get_context_usage`** —— 每个附件在首次出现时提炼为逐字事实（数字、路径、标识符）并按内容哈希缓存；压缩之后模型仍保有这些事实，并可询问插件其上下文窗口实际已用多少。
 - **结构化状态 + never-refetched 遥测** —— 整合笔记保留决策/路径/悬而未决的问题；插件并测量哪些卸载内容真正回到了上下文。
 - **开箱即用的经验调优** —— 可配置的工具预算预留（`toolReservePercent`）加滚动式压缩结果日志（JSONL），让阈值按模型以真实数字校准；环境盲文表盘在横幅上实时显示摘要进度。
 
@@ -28,7 +29,7 @@
 
 LM Studio 核心禁止在同一插件内同时存在 tools-provider 与 `predictionLoopHandler`（启动崩溃，21.08 已验证）。因此工作被分开：
 
-**本插件（Ctx-Zipper）：**SDK 钩子 `predictionLoopHandler` 在生成循环的每次迭代都会触发——包括运行中的工具轮次之间穿插的模型调用。只有在那里，压缩才能在会话*内部*生效，先于宿主在窗口上限处的硬性停止（证据 LOG_1：128,247 / 130,205 / 131,855 令牌处的 FULL STOP）。本插件自身不提供工具——`startToolUseSession` 在运行时透传外部工具。
+**本插件（Ctx-Zipper）：**SDK 钩子 `predictionLoopHandler` 在生成循环的每次迭代都会触发——包括运行中的工具轮次之间穿插的模型调用。只有在那里，压缩才能在会话*内部*生效，先于宿主在窗口上限处的硬性停止（证据 LOG_1：128,247 / 130,205 / 131,855 令牌处的 FULL STOP）。除自带的两个工具（`zipper_recall` 与 `get_context_usage`，仅在真实工具会话存在时随同提供）之外，本插件不提供任何工具——`startToolUseSession` 在运行时透传外部工具。
 
 **ai_toolbox：**提供工具 schema（实测：6 个 schema = +64,725 字符 ≈ 17–18k 估计令牌的纯开销），用 governor 限制单个超大工具结果（形状保持、共享轮次预算），并将精确的开销密度投影进其门槛阈值（90% 而非 95%）。TIER-2 管理回退路径。
 

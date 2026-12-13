@@ -2,20 +2,21 @@
 <a href="README.md">English</a> · <b>Deutsch</b> · <a href="README.es.md">Español</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.zh-TW.md">繁體中文</a><br/>
 <h1>Ctx-Zipper — In-Place-Kontextkompaktierung für lokale LLMs in LM Studio</h1><hr/>
 <b>Die Kompaktierungs-Hälfte des Zwei-Plugin-Setups.</b> `ai_toolbox` liefert die Tools (117); dieses Plugin besitzt die Prediction-Schleife und komprimiert den Kontext <b>direkt an Ort und Stelle</b>, damit ein Chat weiterläuft, obwohl er sonst an die Kontextgrenze stößt.<br/>Umkehrbare Kompaktierung · sichere Schnittstellen, die Tool-Paare nie trennen · KV-cache-freundliche Summaries — vollständig lokal, keine Cloud nötig.
-<br/><a href="#"><img src="https://img.shields.io/badge/version-v0.1.3-2f80ed?style=plastic" alt="version v0.1.3"/></a> <a href="#solo-betrieb-nur-dieses-plugin"><img src="https://img.shields.io/badge/tools-0%20by%20design-7c3aed?style=plastic" alt="tools 0 by design — toolloses Companion-Plugin"/></a> <a href="#"><img src="https://img.shields.io/badge/tests-90%20green%20%C2%B7%209%20suites-3fb950?style=plastic" alt="tests 90 grün · 9 Suiten"/></a> <a href="#"><img src="https://img.shields.io/badge/LM%20Studio-plugin-e84393?style=plastic" alt="LM-Studio-Plugin"/></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/TheRealCrunch3r/ai-toolbox-ctx-zipper?style=plastic" alt="lizenz MIT (live-verifiziert aus LICENSE)"/></a> <a href="#"><img src="https://img.shields.io/badge/runtime-Node%20%E2%89%A5%2020-83cd29?style=plastic&logo=node.js" alt="runtime Node ≥ 20"/></a><br/>
+<br/><a href="#"><img src="https://img.shields.io/badge/version-v0.1.3-2f80ed?style=plastic" alt="version v0.1.3"/></a> <a href="#solo-betrieb-nur-dieses-plugin"><img src="https://img.shields.io/badge/tools-2%20offered-7c3aed?style=plastic" alt="tools 2 bereitgestellt — Recall + Nutzung in echten Sessions"/></a> <a href="#"><img src="https://img.shields.io/badge/tests-133%20green%20%C2%B7%2014%20suites-3fb950?style=plastic" alt="tests 133 grün · 14 Suiten"/></a> <a href="#"><img src="https://img.shields.io/badge/LM%20Studio-plugin-e84393?style=plastic" alt="LM-Studio-Plugin"/></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/TheRealCrunch3r/ai-toolbox-ctx-zipper?style=plastic" alt="lizenz MIT (live-verifiziert aus LICENSE)"/></a> <a href="#"><img src="https://img.shields.io/badge/runtime-Node%20%E2%89%A5%2020-83cd29?style=plastic&logo=node.js" alt="runtime Node ≥ 20"/></a><br/>
 <b>Dokumentation:</b> <a href="DOCUMENTATION.md">Documentation</a> · <a href="QUICK_START.md">Quick Start</a> · <a href="ARCHITECTURE.md">Architecture</a> · <a href="SETTINGS_REFERENCE.md">Settings Reference</a> · <a href="CHANGELOG.md">Changelog</a><br/>
 <a href="CONTRIBUTING.md">Contributing</a> · <a href="SECURITY.md">Security</a> · <a href="GLOSSARY.md">Glossary</a><br/>
 <br>
 <b>🚀 Einfache Installation:</b> <code>npm run install-plugin  (lms dev --install -y)</code> ODER den <b>dist/</b>-Ordner in das LM-Studio-Plugins-Verzeichnis kopieren<br/>
 </div>
 
-`v0.1.3` · `90 Tests grün (9 Dateien)` · `5 Sprachen` · `MIT` · `Node 20+` · Companion von [`ai_toolbox` v1.9.26](https://github.com/TheRealCrunch3r/ai-toolbox)
+`v0.1.3` · `133 Tests grün (14 Dateien)` · `5 Sprachen` · `MIT` · `Node 20+` · Companion von [`ai_toolbox` v1.9.26](https://github.com/TheRealCrunch3r/ai-toolbox)
 
 ## Highlights
 
 - **In-place-Kompaktierung, die den Chat am Leben hält** — Prompts werden jenseits der Kontextgrenze komprimiert; sichere Schnitte trennen Tool-Anfrage nie von ihrem Ergebnis, Summaries sind KV-cache-freundlich.
 - **Wörtlicher Pin-Kanal (`📌 PIN:`)** — Standing Rules ziehen in jeden Prompt *byte-exakt* mit, unberührt von jedem Summarize-Aufruf.
 - **`zipper_recall` Retrieval-Tool** — das Modell kann das ausgelagerte Archiv dieser Konversation mitten im Durchlauf durchsuchen statt postsweise auf lexikalischen Glück zu setzen.
+- **Anlagen-Faktenblätter + `get_context_usage`** — jede Anlage wird bei erster Begegnung in wörtliche Fakten (Zahlen, Pfade, Bezeichner) zerlegt und per Content-Hash gecacht; nach der Kompaktierung behält das Modell diese Fakten, und das Plugin beantwortet, wie voll sein Fenster tatsächlich ist.
 - **Strukturierter State + never-refetched Telemetrie** — konsolidierte Notizen bewahren Entscheidungen/Pfade/offene Fragen, und das Plugin misst, welcher ausgelagerte Inhalt tatsächlich zurückkam.
 - **Empirisches Tuning ab Werk** — konfigurierbarer Tool-Budget-Reserve (`toolReservePercent`) plus ein rollierendes Kompaktierungs-Ergebnis-Log (JSONL), damit Schwellen pro Modell aus echten Zahlen kalibriert werden; das Ambient-Braille-Rad zeigt Summarize-Fortschritt live im Banner.
 
@@ -28,7 +29,7 @@
 
 LM Studio Core verbietet Tools-Provider und `predictionLoopHandler` in *einem* Plugin (Boot-Crash, verifiziert 21.08.). Deshalb ist die Arbeit getrennt:
 
-**Dieses Plugin (Ctx-Zipper):** der SDK-Hook `predictionLoopHandler` feuert bei jeder Iteration der Generierungsschleife — auch den zwischenliegenden Modellaufrufen einer laufenden Tool-Runde. Nur dort kann Kompaktierung *innerhalb* einer Session wirken, bevor der Host hart an der Fenstergröße stoppt (Beleg LOG_1: FULL STOPs bei 128.247 / 130.205 / 131.855 Tokens). Das Plugin selbst bietet keine Tools — `startToolUseSession` gibt fremde Tools zur Laufzeit durch.
+**Dieses Plugin (Ctx-Zipper):** der SDK-Hook `predictionLoopHandler` feuert bei jeder Iteration der Generierungsschleife — auch den zwischenliegenden Modellaufrufen einer laufenden Tool-Runde. Nur dort kann Kompaktierung *innerhalb* einer Session wirken, bevor der Host hart an der Fenstergröße stoppt (Beleg LOG_1: FULL STOPs bei 128.247 / 130.205 / 131.855 Tokens). Abseits seiner zwei eigenen Helfer — `zipper_recall` und `get_context_usage`, nur neben einer echten Tool-Session angeboten — bringt das Plugin nichts selbst: `startToolUseSession` gibt fremde Tools zur Laufzeit durch.
 
 **ai_toolbox:** liefert die Tool-Schemas (gemessen: 6 Schemas = +64.725 Zeichen ≈ 17–18k geschätzte Tokens reiner Overhead), begrenzt einzelne riesige Tool-Ergebnisse mit einem Governor (Formterhaltung, geteiltes Rundengesamtbudget) und projiziert die exakte Overhead-Dichte in seine Gate-Schwelle (90 % statt 95 %). TIER-2 steuert die Fallback-Pfade.
 

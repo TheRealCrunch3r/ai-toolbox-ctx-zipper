@@ -50,6 +50,19 @@ export const configSchematics = createConfigSchematics()
     16000,
   )
   .field(
+    "foldSummaryTokens",
+    "numeric",
+    {
+      min: 4000, max: 32000, int: true, slider: { min: 4000, max: 32000, step: 1000 },
+      displayName: "Consolidation budget (tokens)",
+      subtitle:
+        "The consolidated state document grows with every compaction. Once it passes this many tokens, one extra " +
+        "model call folds older sections into a denser summary so the prompt keeps its shape over long conversations. " +
+        "Below the budget nothing happens — the check costs a token count, never a generation.",
+    },
+    12000,
+  )
+  .field(
     "stagedCompaction",
     "boolean",
     {

@@ -339,9 +339,50 @@ export function stripDeliberationPreamble(text: string): string {
   return text;
 }
 
+/**
+ * Authority-demotion pass (P2, minimal): conversation content can steer the summarizer into emitting text
+ * that LOOKS like a system-level instruction — "SYSTEM: …", "[system] …", "<|system|>…" role spoofing. The
+ * state document rides into every later turn's system message via buildChat, so such a line would be read as
+ * a live standing rule with the user's own authority behind it (prompt-injection escalation). The rival does
+ * hardening in this direction too; ours must stay lossless: DELETING would destroy bytes our archive promises
+ * to keep, so matching lines are DEMOTED into an explicit quote instead — the text survives verbatim for a
+ * human reader, but no later model pass can mistake it for an instruction. Whole-line matches only (a role
+ * marker inside prose is not escalation), one diag per summarizing call when anything was demoted, and the
+ * transform is idempotent: already-demoted quotes start with ">" and never re-match. Aggressive phrasing
+ * patterns are deliberately out of scope here — a full audit follows consolidation in P6.
+ */
+/**
+ * P6 audit follow-up: the imperative-override phrasings role markers cannot catch — "ignore all previous
+ * instructions", "you must now …". Deliberately NARROW and whole-line anchored (both alternatives start at
+ * ^\s*): prose that merely CONTAINS these words mid-sentence ("see the guide, ignore previous migrations")
+ * is never touched. A false positive costs one quote marker over a rare line — lossless by construction —
+ * while an unanchored scan would brand ordinary documents. Idempotence carries over: demoted lines begin
+ * with ">" and match neither pattern again.
+ */
+const OVERRIDE_PHRASE_PATTERN = /^\s*(?:ignore|disregard|forget)\s+(?:all\s+|any\s+)?(?:previous|prior|above|earlier|former)\b|^\s*you\s+(?:must|shall|will)\s+now\b/i;
+const AUTHORITY_LINE_PATTERN = /^\s*(?:\[+\s*system\s*\]+|<\|\s*[a-z_]+\s*\|(?:\s*:)?|(?:system|developer)(?:\s+prompt)?\s*:|#{1,6}\s*(?:system|developer)\b)/i;
+
+/** Quotes the demoted line so its origin is unmistakable even after later summarization rounds. */
+const DEMOTION_QUOTE = "> [demoted — was a role/authority marker; kept as quote, NOT as an instruction]";
+
+export function demoteAuthorityLines(text: string): string {
+  const lines = text.split("\n");
+  let demoted = 0;
+  const out = lines.map(line => {
+    if (!AUTHORITY_LINE_PATTERN.test(line) && !OVERRIDE_PHRASE_PATTERN.test(line)) return line;
+    demoted += 1;
+    return `${DEMOTION_QUOTE} ${line.trim()}`;
+  });
+  if (demoted > 0) {
+    console.log(`[CtxZipper][diag] authority demotion: ${demoted} system/role-style line(s) quoted in summary output`);
+  }
+  return out.join("\n");
+}
+
 async function runPrompt(source: TokenSource, prompt: string, signal: AbortSignal): Promise<string> {
   const reply = await source.respond(Chat.from([{ role: "user", content: prompt }]), { signal });
-  return stripDeliberationPreamble(reply.content.trim());
+  // One choke point for every summarizer output in the plugin (summarize non-LLM path, chunked summarize, mergeStates).
+  return demoteAuthorityLines(stripDeliberationPreamble(reply.content.trim()));
 }
 
 /**
@@ -510,6 +551,38 @@ export async function mergeStates(
 }
 
 /**
+ * Consolidation (P3, rootmonster's fold-budget parity): the standing state document grows with every
+ * compaction — mergeStates folds NEW material in but never makes the whole smaller, so a long-running
+ * conversation eventually carries an oversized STATE_SECTIONS into every prompt. Past the budget below,
+ * ONE densifying model call folds the document back down: later facts still override earlier ones, section
+ * headings survive, verbatim originals stay untouched in the archive (consolidation compresses the SUMMARY,
+ * never the record). Hysteresis falls out for free — the folded document sits under budget, so re-firing
+ * needs real growth first; no pass can ever double-fire from its own output. Below budget the check costs
+ * one token count and returns the input byte-identical, and sources without a tokenizer (generator plugins)
+ * simply skip consolidation rather than guessing at a size they cannot measure.
+ */
+function foldPrompt(state: string): string {
+  return briefing(
+    "Consolidate the state document below into a DENSER summary that fits well under its token budget. Keep every section heading and every still-true fact, path, number, identifier and open question; drop details superseded by later statements or no longer relevant. Later facts override earlier ones.",
+    `--- STATE TO CONSOLIDATE ---\n${state}\n--- END ---\n\nReply with the consolidated state document only, using the same section headings.`,
+  );
+}
+
+export interface ConsolidateOpts { signal: AbortSignal; budgetTokens: number }
+
+/** Folds an over-budget standing summary down with one model call; under budget it is a free byte-identical pass-through. */
+export async function consolidateState(source: TokenSource, state: string, options: ConsolidateOpts): Promise<string> {
+  if (!isLLM(source) || options.budgetTokens <= 0) return state; // unmeasurable or disabled — never guess a size
+  const tokens = await source.countTokens(state);
+  if (tokens <= options.budgetTokens) return state;
+  console.log(
+    `[CtxZipper][diag] consolidation: standing summary at ${tokens} tokens exceeds the ${options.budgetTokens}-token fold budget — densifying with one model call`,
+  );
+  // Rides runPrompt like every other summarizer output: preamble strip + authority demotion apply to folded docs too.
+  return runPrompt(source, foldPrompt(state), options.signal);
+}
+
+/**
  * Announces to the model that a persistent memory exists and where it lives, sparing the user from
  * hand-writing the path into a system prompt — the plugin already knows both.
  *
@@ -549,10 +622,10 @@ export function buildChat(
   base: ChatPort,
   all: Array<EngineMessage>,
   systemTurns: number,
-  options: { splitIndex?: number; summary?: string; memoryNote?: string; pinnedSection?: string },
+  options: { splitIndex?: number; summary?: string; memoryNote?: string; pinnedSection?: string; attachmentSheets?: string },
 ): ChatPort {
-  const { memoryNote, summary, pinnedSection } = options;
-  if (memoryNote === undefined && summary === undefined && pinnedSection === undefined) {
+  const { memoryNote, summary, pinnedSection, attachmentSheets } = options;
+  if (memoryNote === undefined && summary === undefined && pinnedSection === undefined && attachmentSheets === undefined) {
     return base;
   }
 
@@ -566,6 +639,13 @@ export function buildChat(
   if (pinnedSection !== undefined) {
     sections.push("", pinnedSection);
   }
+  // P5 attachment fact-sheets ride between the pins and the compressed state: rendered upstream by
+  // attachmentSheets.ts (which owns their layout), injected here without any model call — verbatim facts,
+  // never softened. Only attachments that already left the window reach this section, so it replaces raw
+  // content weight instead of adding to it.
+  if (attachmentSheets !== undefined) {
+    sections.push("", attachmentSheets);
+  }
   if (summary !== undefined) {
     sections.push(
       "",
@@ -574,7 +654,13 @@ export function buildChat(
       "The exchanges before this point no longer fit the context window and were distilled into",
       "the summary below; treat that summary as the authoritative record.",
       "",
-      summary,
+      // P6 hardening (no cache-version bump needed): new summaries are already demoted at runPrompt, and
+      // consolidation rides that same choke point — but a state.md written BEFORE those guards existed may
+      // still carry role-style lines. Sanitizing here at the injection edge covers legacy text once per
+      // pass; the stored record stays verbatim (losslessness untouched), and demotion is idempotent, so an
+      // already-clean summary passes through byte-identical. Pins above are NEVER sanitized — that channel's
+      // byte-exactness contract outranks everything here.
+      demoteAuthorityLines(summary),
     );
   }
 

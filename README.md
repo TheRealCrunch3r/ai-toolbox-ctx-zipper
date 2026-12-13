@@ -2,20 +2,21 @@
 <b>English</b> · <a href="README.de.md">Deutsch</a> · <a href="README.es.md">Español</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.zh-TW.md">繁體中文</a><br/>
 <h1>Ctx-Zipper — In-Place Context Compaction for Local LLMs in LM Studio</h1><hr/>
 <b>The compaction half of the two-plugin setup.</b> `ai_toolbox` provides the tools (117); this plugin owns the prediction loop and compresses the context <b>in place</b>, so a chat keeps running past the context-limit wall.<br/>Reversible compaction · safe cuts that never split tool pairs · KV-cache-friendly summaries — fully local, no cloud required.
-<br/><a href="#"><img src="https://img.shields.io/badge/version-v0.1.3-2f80ed?style=plastic" alt="version v0.1.3"/></a> <a href="#solo-operation-this-plugin-only"><img src="https://img.shields.io/badge/tools-0%20by%20design-7c3aed?style=plastic" alt="tools 0 by design — tool-less companion plugin"/></a> <a href="#"><img src="https://img.shields.io/badge/tests-90%20green%20%C2%B7%209%20suites-3fb950?style=plastic" alt="tests 90 green · 9 suites"/></a> <a href="#"><img src="https://img.shields.io/badge/LM%20Studio-plugin-e84393?style=plastic" alt="LM Studio plugin"/></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/TheRealCrunch3r/ai-toolbox-ctx-zipper?style=plastic" alt="license MIT (live-verified from LICENSE)"/></a> <a href="#"><img src="https://img.shields.io/badge/runtime-Node%20%E2%89%A5%2020-83cd29?style=plastic&logo=node.js" alt="runtime Node ≥ 20"/></a><br/>
+<br/><a href="#"><img src="https://img.shields.io/badge/version-v0.1.3-2f80ed?style=plastic" alt="version v0.1.3"/></a> <a href="#solo-operation-this-plugin-only"><img src="https://img.shields.io/badge/tools-2%20offered-7c3aed?style=plastic" alt="tools 2 offered — recall + usage ride real sessions"/></a> <a href="#"><img src="https://img.shields.io/badge/tests-133%20green%20%C2%B7%2014%20suites-3fb950?style=plastic" alt="tests 133 green · 14 suites"/></a> <a href="#"><img src="https://img.shields.io/badge/LM%20Studio-plugin-e84393?style=plastic" alt="LM Studio plugin"/></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/TheRealCrunch3r/ai-toolbox-ctx-zipper?style=plastic" alt="license MIT (live-verified from LICENSE)"/></a> <a href="#"><img src="https://img.shields.io/badge/runtime-Node%20%E2%89%A5%2020-83cd29?style=plastic&logo=node.js" alt="runtime Node ≥ 20"/></a><br/>
 <b>Docs:</b> <a href="DOCUMENTATION.md">Documentation</a> · <a href="QUICK_START.md">Quick Start</a> · <a href="ARCHITECTURE.md">Architecture</a> · <a href="SETTINGS_REFERENCE.md">Settings Reference</a> · <a href="CHANGELOG.md">Changelog</a><br/>
 <a href="CONTRIBUTING.md">Contributing</a> · <a href="SECURITY.md">Security</a> · <a href="GLOSSARY.md">Glossary</a><br/>
 <br>
 <b>🚀 Easy install:</b> <code>npm run install-plugin  (lms dev --install -y)</code> OR copy the <b>dist/</b> folder into your LM Studio plugins directory<br/>
 </div>
 
-`v0.1.3` · `90 tests green (9 files)` · `5 locales` · `MIT` · `Node 20+` · companion of [`ai_toolbox` v1.9.26](https://github.com/TheRealCrunch3r/ai-toolbox)
+`v0.1.3` · `133 tests green (14 files)` · `5 locales` · `MIT` · `Node 20+` · companion of [`ai_toolbox` v1.9.26](https://github.com/TheRealCrunch3r/ai-toolbox)
 
 ## Highlights
 
 - **In-place compaction that keeps the chat alive** — prompts are compressed past the context-limit wall; safe cuts never split a tool request from its result, summaries are KV-cache friendly.
 - **Verbatim pin channel (`📌 PIN:`)** — standing rules ride into every prompt *byte-exact*, untouched by any summary call.
 - **`zipper_recall` retrieval tool** — the model can search this conversation's offloaded archive mid-turn instead of relying on lexical luck per post.
+- **Attachment fact-sheets + `get_context_usage`** — every attachment is distilled into verbatim facts (numbers, paths, identifiers) at first encounter and cached by content hash; after compaction the model still gets those facts, and can ask the plugin how full its window actually is.
 - **Structured state + never-refetched telemetry** — consolidated notes keep decisions/paths/open questions, and the plugin measures which offloaded content actually came back.
 - **Empirical tuning out of the box** — configurable tool-budget reserve (`toolReservePercent`) plus a rolling compaction-outcome log (JSONL) so thresholds are calibrated per model from real numbers; ambient braille dial shows summarize progress live on the banner.
 
@@ -35,7 +36,8 @@ verified 21.08.). So the work is separate:
 **This plugin (Ctx-Zipper):** the SDK hook `predictionLoopHandler` fires on every iteration of the
 generation loop — including the intervening model calls of a running tool round. Only there can
 compression take effect *inside* a session, before the host stops hard at the window limit (evidence
-LOG_1: FULL STOPs at 128,247 / 130,205 / 131,855 tokens). The plugin itself provides no tools —
+LOG_1: FULL STOPs at 128,247 / 130,205 / 131,855 tokens). Beyond its own two helpers — `zipper_recall` and
+`get_context_usage`, offered only alongside a real tool session — the plugin adds nothing:
 `startToolUseSession` passes foreign tools through at runtime.
 
 **ai_toolbox:** delivers the tool schemas (measured: 6 schemas = +64,725 chars ≈ 17–18k est. tokens of

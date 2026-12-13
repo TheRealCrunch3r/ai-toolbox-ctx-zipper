@@ -2,7 +2,9 @@
 
 Every field ctx-zipper exposes in LM Studio's settings panel, its range, default and recommendation.
 (Companion doc to [README.md](README.md) — this file takes the role `TOOLS_REFERENCE.md` plays in
-[ai_toolbox](https://github.com/TheRealCrunch3r/ai-toolbox); ctx-zipper exposes no tools of its own.)
+[ai_toolbox](https://github.com/TheRealCrunch3r/ai-toolbox). ctx-zipper's only tool surface is its two
+self-provided helpers — `zipper_recall` and `get_context_usage` — offered alongside a real tool session;
+everything else passes through unchanged.)
 
 ## Scope: GLOBAL, app-wide (since 11.12)
 
@@ -17,7 +19,7 @@ The field keys in `src/config.ts` are a **persisted contract** — users' saved 
 `config.get()` call reference them by name, so keys, ranges and defaults stay frozen; only labels and
 help texts may be reworded.
 
-## The 8 fields
+## The 11 fields
 
 | Field | Type / Range | Default | Recommendation | What it does |
 |---|---|---|---|---|
@@ -25,6 +27,7 @@ help texts may be reworded.
 | `toolReservePercent` | int (%), 5–50 (step 5) | **25** | **25**, raise on small windows / heavy tool schemas | Share of the context window kept free for reply + tool schemas — replaces the old hard-coded quarter (`max(8k, 25%)`). Never below `RESERVE_FLOOR_TOKENS = 8000` tokens regardless of percentage; clamped to 5–50 % whatever is stored. Calibrate from the compaction log (`ai-toolbox-ctx-zipper-compactions.jsonl`): if replies truncate mid-sentence while tools are offered, raise it. |
 | `keepRecentTokens` | int, 500–32000 (step 500) | **6000** | **6000** | Tokens at the end of the conversation never summarized. Budgeted in **tokens, not messages** — one tool result can outweigh forty ordinary replies, and a message-count window could overflow by itself. Raise only if details are lost from the tail. |
 | `chunkTokens` | int, 2000–32000 (step 1000) | **16000** | **16000** | Tokens of older history each summary chunk covers; every chunk costs exactly one model call. Reading is ~75× cheaper than writing → don't shrink without a fidelity problem. Lower only if summaries lose detail. |
+| `foldSummaryTokens` | int, 4000–32000 (step 1000) | **12000** | **12000** | Consolidation budget: once the standing state document passes this many tokens, ONE extra model call folds its oldest sections into a denser summary so long conversations keep their prompt shape. Below the budget nothing happens — the check costs a token count, never a generation, and a folded state can never re-fire from its own output (hysteresis). Lower only if summaries drift too dense; raise for more verbatim detail retained across folds. |
 | `stagedCompaction` | boolean | **true** | **true** (P3) | Removes empty turns and offloaded tool results *before* LLM summarization — zero cost, may save a full round of lossy compression when under threshold after pruning. |
 | `maxToolResultTokens` | int, 500–32000 (step 500) | **4000** | **4000–8000** with tools active | Per-tool reply ceiling, applied before the model sees it. Servers ship no limit of their own — one large file can exceed the whole window and kill the turn on the spot; compaction runs ahead of the reply, not inside it. In solo operation this is a rough cover only: shape preservation with shared turn budget comes from ai_toolbox (TIER-2 governor). |
 | `vaultPath` | string | **empty** | optional — Obsidian vault path | Where each compaction writes its two artifacts: the verbatim transcript and the consolidated state note. Leave empty to keep everything in memory and touch no disk. See [SECURITY.md](SECURITY.md). |
@@ -34,7 +37,7 @@ help texts may be reworded.
 
 ## Recommended preset (verified reference setup)
 
-**qwen3.8-27b @ q4_k_m · 128k context window:** all eight defaults above are the recommended values —
+**qwen3.8-27b @ q4_k_m · 128k context window:** all defaults above are the recommended values —
 they were chosen and live-measured for this setup. Two fields you may actually touch: `vaultPath` (opt-in
 disk persistence) and `maxToolResultTokens` (raise to 8000 if tool results routinely get truncated too
 aggressively).
