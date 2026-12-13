@@ -9,7 +9,7 @@
 <b>🚀 輕鬆安裝：</b><code>npm run install-plugin  (lms dev --install -y)</code> 或將 <b>dist/</b> 資料夾複製到 LM Studio 外掛目錄<br/>
 </div>
 
-`v0.1.3` · `135 項測試全綠（14 個檔案）` · `5 種語言` · `MIT` · `Node 20+` · [`ai_toolbox` v1.9.26](https://github.com/TheRealCrunch3r/ai-toolbox) 的伴侶外掛
+`v0.1.3` · `154 項測試全綠（17 個檔案）` · `5 種語言` · `MIT` · `Node 20+` · [`ai_toolbox` v1.9.27](https://github.com/TheRealCrunch3r/ai-toolbox) 的伴侶外掛
 
 ## 亮點
 

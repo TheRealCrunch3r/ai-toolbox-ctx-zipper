@@ -9,7 +9,7 @@
 <b>🚀 Easy install:</b> <code>npm run install-plugin  (lms dev --install -y)</code> OR copy the <b>dist/</b> folder into your LM Studio plugins directory<br/>
 </div>
 
-`v0.1.3` · `135 tests green (14 files)` · `5 locales` · `MIT` · `Node 20+` · companion of [`ai_toolbox` v1.9.26](https://github.com/TheRealCrunch3r/ai-toolbox)
+`v0.1.3` · `154 tests green (17 files)` · `5 locales` · `MIT` · `Node 20+` · companion of [`ai_toolbox` v1.9.27](https://github.com/TheRealCrunch3r/ai-toolbox)
 
 ## Highlights
 
@@ -44,6 +44,8 @@ LOG_1: FULL STOPs at 128,247 / 130,205 / 131,855 tokens). Beyond its own two hel
 pure overhead), caps individual giant tool results with a governor (shape preservation, shared turn
 budget) and projects the exact overhead density into its gate threshold (90 % instead of 95 %).
 TIER-2 governs the fallback paths.
+
+Since 13.12 the loop also **publishes its measured token figures** to a stamped relay file (exact-count bridge), so ai_toolbox's guards run on MEASURED counts whenever this plugin is installed — its estimation routine remains only as the standalone fallback.
 
 ## Solo operation (this plugin only)
 

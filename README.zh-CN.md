@@ -9,7 +9,7 @@
 <b>🚀 轻松安装：</b><code>npm run install-plugin  (lms dev --install -y)</code> 或将 <b>dist/</b> 文件夹复制到 LM Studio 插件目录<br/>
 </div>
 
-`v0.1.3` · `135 项测试全绿（14 个文件）` · `5 种语言` · `MIT` · `Node 20+` · [`ai_toolbox` v1.9.26](https://github.com/TheRealCrunch3r/ai-toolbox) 的伴侣插件
+`v0.1.3` · `154 项测试全绿（17 个文件）` · `5 种语言` · `MIT` · `Node 20+` · [`ai_toolbox` v1.9.27](https://github.com/TheRealCrunch3r/ai-toolbox) 的伴侣插件
 
 ## 亮点
 

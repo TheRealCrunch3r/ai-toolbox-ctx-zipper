@@ -53,7 +53,7 @@ tools get the whole feature set. With tools from any source:
    reserve applies; never silently under-reported.
 
 **Two-plugin setup:** ai_toolbox v1.9.26+ supplies tools and measures schema overhead exactly; ctx-zipper owns the loop
-and compacts in place. Neither plugin can do both jobs alone — LM Studio core forbids a tools-provider +
+and compacts in place — and since 13.12 PUBLISHES its measured token figures to a stamped relay file (`src/measurementRelay.ts`, plugin data area, one figure per loop round) so ai_toolbox's guards work on MEASURED counts whenever it is installed; stale or missing relay leaves ai_toolbox on its estimation routine unchanged (exact-count bridge, owner GO 13.12). Neither plugin can do both jobs alone — LM Studio core forbids a tools-provider +
 `predictionLoopHandler` pair inside one plugin (boot crash, verified 21.08.).
 
 ## In-chat reporting
@@ -87,4 +87,4 @@ output → phrased for the user and swallowed, never surfaced as raw "Generation
 - Governor semantics alignment: ai_toolbox `contextGuardToolResultCap` ↔ here `maxToolResultTokens`.
 
 ---
-*Gates at last verification (11.12.2026): typecheck ✅ · lint ✅ · build ✅ · vitest 4 files / 47 tests green.*
+*Gates at last verification (13.12.2026): typecheck ✅ · lint ✅ · build ✅ · vitest 17 files / 154 tests green — incl. live-verified measurement-relay publication in LMS (relay file on disk with a schema-included exact figure).*

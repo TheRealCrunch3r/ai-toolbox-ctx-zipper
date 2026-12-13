@@ -86,7 +86,7 @@ string; no blind retry on deterministic overflow).
 ## Gates & test canon
 
 `npm run typecheck` · `npm run lint` · `npm run build` · `vitest run` — last verified green 13.12.2026:
-**14 files / 135 tests** (per-suite counts via `npm test`). Live-verified in LMS on the installed build the same day — incl. the overflow-match fix (server-log evidence, single widened-pattern occurrence in production.js proving the dedupe, clean registration at 17:47, zero post-install errors).
+**17 files / 154 tests** (per-suite counts via `npm test`; incl. the measurement-relay bridge suite). The cross-plugin channel since 13.12 is `src/measurementRelay.ts`: every round publishes `{v, measuredUsed, limit, stampMs, schemaIncluded?}` to the plugin data area; ai_toolbox reads it when fresh and falls back to its estimation routine otherwise. Live-verified in LMS on the installed build the same day — incl. the overflow-match fix (server-log evidence, single widened-pattern occurrence in production.js proving the dedupe, clean registration at 17:47, zero post-install errors).
 with ai_toolbox; ctx-zipper's own gates are the four commands above.
 
 Terms used here are defined in [GLOSSARY.md](GLOSSARY.md).
