@@ -5,12 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased — Perf: compaction log grows incrementally (13.12.2026)
+## Unreleased — Perf: two hot stores grow incrementally (13.12.2026)
 
 ### Changed
 
 - **`logCompactionOutcome` no longer rewrites the whole file per fire** (owner GO 20:37, post-parity backlog): the fast path is one `stat` plus a positional single-byte tail read plus a plain append — cost O(line), not O(file). The whole-file rewrite-trim now runs only when crossing the 512 KiB cap (rare; identical trim semantics as before: oldest WHOLE lines dropped until the tail fits under three quarters, newest outcome always survives). Foreign content whose tail lacks its trailing newline is normalised with a leading break instead of being glued into one line. Best-effort never-throws contract unchanged.
 - **Pins:** +2 in `src/tests/compactionLog.test.ts` — earlier bytes untouched by a later fire (proves the fast path appends, no rewrite) and a tail without newline reads back as two intact lines. Suite now **156 tests / 17 files**; gates green at commit: typecheck/lint/build exit 0.
+- **BM25 corpus maintenance went incremental in the same pass** (`loadCorpus`, toolOffload.ts): a single added or evicted file no longer re-reads the whole offload archive — additions are indexed individually, retention drops go stale-entry removal in place (cached keys stay valid across eviction+re-offload because a name IS the content hash). Pins: +2 in recallBenchmark.seeded.test.ts (add-after-build finds the new term with survivors byte-identical; eviction leaves no ghost scoring). Suite now **158 tests / 17 files**.
 
 ## Unreleased — Accurate-count arc part 2: schema-aware measurement (13.12.2026)
 
@@ -29,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`src/tokenAccounting.ts`** — own implementation of the accurate-count recipe (owner GO 18:45, concepts only from rootmonster's src/tokens.ts, no code copied): memoized per-message token counter keyed by sha256 short identity; concurrent duplicates collapse into ONE engine tokenizer call via shared promise; failed counts are never cached (evicted on rejection, retry loudly); insertion-order FIFO bounded at `COUNT_CACHE_LIMIT = 5000`. Wired into all three recount sites — chunk grouping (`compaction.ts`), split-index walk and delta loop (`predictionLoopHandler`) — so unchanged messages are counted **once per process** across repeated compaction evaluations. Structural `TokenCountPort` keeps the port layer intact (ARCH rule 1); union return shape accepts any LMS signature version without casting.
 - **Pins:** `src/tests/tokenAccounting.test.ts` (5) — once-per-text, concurrent collapse, independent texts, failure-retry-no-stick, bounded eviction (oldest out / newest kept). Suite now **140 tests / 15 files**; gates green at commit: typecheck/lint/build exit 0.
+- **BM25 corpus maintenance went incremental in the same pass** (`loadCorpus`, toolOffload.ts): a single added or evicted file no longer re-reads the whole offload archive — additions are indexed individually, retention drops go stale-entry removal in place (cached keys stay valid across eviction+re-offload because a name IS the content hash). Pins: +2 in recallBenchmark.seeded.test.ts (add-after-build finds the new term with survivors byte-identical; eviction leaves no ghost scoring). Suite now **158 tests / 17 files**.
 - **Corrected diagnosis (screenshot discrepancy, owner concern):** `measure()` ALREADY counts through the real chat template (`applyPromptTemplate`, compaction.ts L76–90) — the earlier "fast path skips template" reading was wrong; it reuses a pre-computed measurement. The ~43k gap vs LM Studio's own counter (66,7k reported / ~110K real, zero compactions fired) is **tool-schema payload injected downstream** — documented at compaction.ts L57–59 ("not in this figure, keep headroom"). Schema-aware calibration remains the pending part 2 of this arc: it needs a live SDK probe of what `applyPromptTemplate` can include per LMS version before any constant is stamped.
 
 ## Unreleased — Hub packaging tool + hub README pattern (13.12.2026)

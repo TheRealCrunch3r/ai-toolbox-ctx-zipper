@@ -2,14 +2,14 @@
 <a href="README.md">English</a> · <a href="README.de.md">Deutsch</a> · <a href="README.es.md">Español</a> · <a href="README.zh-CN.md">简体中文</a> · <b>繁體中文</b><br/>
 <h1>Ctx-Zipper — 面向 LM Studio 本地 LLM 的就地上下文壓縮外掛</h1><hr/>
 <b>雙外掛方案中的壓縮半邊。</b>`ai_toolbox` 提供工具（117 個）；本外掛接管預測循環，<b>就地</b>壓縮上下文，讓對話在觸及上下文上限之後仍能繼續。<br/>可逆壓縮 · 安全切點絕不拆散工具對 · KV 快取友好的分塊摘要 —— 完全本地，無需雲端。
-<br/><a href="#"><img src="https://img.shields.io/badge/version-v0.1.3-2f80ed?style=plastic" alt="version v0.1.3"/></a> <a href="#獨立運行僅本外掛"><img src="https://img.shields.io/badge/tools-2%20offered-7c3aed?style=plastic" alt="提供 2 個工具 —— recall 與 usage 隨真實會話提供"/></a> <a href="#"><img src="https://img.shields.io/badge/tests-156%20green%20%C2%B7%2017%20suites-3fb950?style=plastic" alt="tests 156 green · 17 suites"/></a> <a href="#"><img src="https://img.shields.io/badge/LM%20Studio-plugin-e84393?style=plastic" alt="LM Studio 外掛"/></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/TheRealCrunch3r/ai-toolbox-ctx-zipper?style=plastic" alt="license MIT (live-verified from LICENSE)"/></a> <a href="#"><img src="https://img.shields.io/badge/runtime-Node%20%E2%89%A5%2020-83cd29?style=plastic&logo=node.js" alt="runtime Node ≥ 20"/></a><br/>
+<br/><a href="#"><img src="https://img.shields.io/badge/version-v0.1.3-2f80ed?style=plastic" alt="version v0.1.3"/></a> <a href="#獨立運行僅本外掛"><img src="https://img.shields.io/badge/tools-2%20offered-7c3aed?style=plastic" alt="提供 2 個工具 —— recall 與 usage 隨真實會話提供"/></a> <a href="#"><img src="https://img.shields.io/badge/tests-158%20green%20%C2%B7%2017%20suites-3fb950?style=plastic" alt="tests 158 green · 17 suites"/></a> <a href="#"><img src="https://img.shields.io/badge/LM%20Studio-plugin-e84393?style=plastic" alt="LM Studio 外掛"/></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/TheRealCrunch3r/ai-toolbox-ctx-zipper?style=plastic" alt="license MIT (live-verified from LICENSE)"/></a> <a href="#"><img src="https://img.shields.io/badge/runtime-Node%20%E2%89%A5%2020-83cd29?style=plastic&logo=node.js" alt="runtime Node ≥ 20"/></a><br/>
 <b>文件：</b><a href="DOCUMENTATION.md">Documentation</a> · <a href="QUICK_START.md">Quick Start</a> · <a href="ARCHITECTURE.md">Architecture</a> · <a href="SETTINGS_REFERENCE.md">Settings Reference</a> · <a href="CHANGELOG.md">Changelog</a><br/>
 <a href="CONTRIBUTING.md">Contributing</a> · <a href="SECURITY.md">Security</a> · <a href="GLOSSARY.md">Glossary</a><br/>
 <br>
 <b>🚀 輕鬆安裝：</b><code>npm run install-plugin  (lms dev --install -y)</code> 或將 <b>dist/</b> 資料夾複製到 LM Studio 外掛目錄<br/>
 </div>
 
-`v0.1.3` · `156 項測試全綠（17 個檔案）` · `5 種語言` · `MIT` · `Node 20+` · [`ai_toolbox` v1.9.27](https://github.com/TheRealCrunch3r/ai-toolbox) 的伴侶外掛
+`v0.1.3` · `158 項測試全綠（17 個檔案）` · `5 種語言` · `MIT` · `Node 20+` · [`ai_toolbox` v1.9.27](https://github.com/TheRealCrunch3r/ai-toolbox) 的伴侶外掛
 
 ## 亮點
 

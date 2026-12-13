@@ -8,7 +8,7 @@
 <b>🚀 Easy install:</b> <code>npm run install-plugin  (lms dev --install -y)</code> OR copy the <b>dist/</b> folder into your LM Studio plugins directory<br/>
 </div>
 
-`v0.1.3` · `156 tests green (17 files)` · `5 locales` · `MIT` · `Node 20+` · companion of [`ai_toolbox` v1.9.27](https://github.com/TheRealCrunch3r/ai-toolbox)
+`v0.1.3` · `158 tests green (17 files)` · `5 locales` · `MIT` · `Node 20+` · companion of [`ai_toolbox` v1.9.27](https://github.com/TheRealCrunch3r/ai-toolbox)
 
 ## Highlights
 

@@ -326,7 +326,7 @@ export function meanDocumentLength(docs: Iterable<Bm25Document>): number {
   return count === 0 ? 0 : total / count;
 }
 
-/** Per-root lazy corpus index: hashed .txt files → indexed documents. Rebuilt when the file set changes. */
+/** Per-root lazy corpus index: hashed .txt files → indexed documents. Maintained incrementally on each load. */
 interface Bm25Corpus {
   docs: Map<string, Bm25Document>;
 }
@@ -334,9 +334,13 @@ interface Bm25Corpus {
 const bm25Cache = new Map<string, Bm25Corpus>();
 
 /**
- * Loads (or reuses) the corpus for one offload root. Offload folders are small — a handful of hashed
- * files — so a rebuild costs one readdir plus reads of only files not yet indexed; steady-state posts
- * pay just the listing. An unreadable file is simply absent from scoring, never fatal.
+ * Loads (or reuses) the corpus for one offload root — INCREMENTALLY. The old build re-indexed EVERY file
+ * whenever a single file appeared or vanished, so once offloading trickled in, each query paid O(archive).
+ * Now the cache is maintained in place: only files not yet indexed are read and added; entries whose file
+ * is gone (retention evictions) are dropped. A steady round costs one readdir plus set bookkeeping — the
+ * archive itself is never re-read. Cached keys stay valid across eviction+re-offload because a name IS the
+ * content hash: same name always means identical bytes, so tokenization can never go stale. An unreadable
+ * file stays absent from scoring and is simply retried on the next load — never fatal.
  */
 async function loadCorpus(root: string): Promise<Bm25Corpus> {
   const cached = bm25Cache.get(root);
@@ -346,10 +350,29 @@ async function loadCorpus(root: string): Promise<Bm25Corpus> {
   } catch {
     return cached ?? { docs: new Map() };
   }
-  // Same file set as last build → reuse; any addition or removal triggers a fresh pass.
-  if (cached !== undefined && cached.docs.size === names.length && names.every(name => cached.docs.has(name.slice(0, -4)))) {
+
+  if (cached !== undefined) {
+    // Additions: index only what the cache has never seen.
+    const present = new Set<string>();
+    for (const name of names) {
+      const key = name.slice(0, -4);
+      present.add(key);
+      if (!cached.docs.has(key)) {
+        try {
+          cached.docs.set(key, bm25IndexDocument(stripOffloadHeader(await fs.readFile(path.join(root, name), "utf8"))));
+        } catch {
+          // Unreadable file: absent from the corpus — its pointer will fail the score gate anyway.
+        }
+      }
+    }
+    // Removals: retention (or anything else) evicting files drops their entries in place. Checking every
+    // cached key covers simultaneous add+remove rounds too, where sizes alone would look unchanged.
+    for (const key of [...cached.docs.keys()]) {
+      if (!present.has(key)) cached.docs.delete(key);
+    }
     return cached;
   }
+
   const docs = new Map<string, Bm25Document>();
   for (const name of names) {
     try {

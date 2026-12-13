@@ -205,3 +205,50 @@ describe("P1a seeded-fact recall benchmark", () => {
     expect(post).toBe(pre);
   });
 });
+
+describe("incremental BM25 corpus maintenance (perf fix)", () => {
+  // Own vault so this block never shares cached corpus state with the benchmark above.
+  const incrRoot = path.join(os.tmpdir(), "ctxzipper-incr-" + process.pid);
+  afterAll(async () => {
+    await fs.rm(incrRoot, { recursive: true, force: true });
+  });
+
+  const bodyAlpha = "fishing log\nzebrafish chromosome markers mapped against assembly line seven\n";
+  const bodyBeta = "physics memo\nquantum tunneling diode measured at cryostat temperature 4.2 kelvin\n";
+
+  function recallFor(query: string): Promise<string> {
+    const impl = (buildZipperRecallTool(incrRoot) as unknown as { implementation: (p: Record<string, unknown>) => Promise<string> })
+      .implementation;
+    return impl({ query, topK: 3 });
+  }
+
+  async function plant(body: string): Promise<void> {
+    const root = path.join(incrRoot, ".context-zipper-offload");
+    await fs.mkdir(root, { recursive: true });
+    await fs.writeFile(path.join(root, hashOf(body) + ".txt"), body, "utf8"); // content-hash name, verbatim body
+  }
+
+  it("indexes files added after the corpus was first built and keeps existing hits intact", async () => {
+    await plant(bodyAlpha);
+    const first = await recallFor("zebrafish chromosome");
+    expect(first).toContain(hashOf(bodyAlpha)); // corpus built here — warm from this call on
+
+    await plant(bodyBeta); // arrives AFTER the cache exists: only this file may be read and added
+    const second = await recallFor("quantum tunneling diode");
+    expect(second).toContain(hashOf(bodyBeta)); // incremental add found mid-archive without a rebuild pass
+
+    const third = await recallFor("zebrafish chromosome");
+    expect(third).toBe(first); // survivors byte-identical — partial maintenance corrupts nothing
+  });
+
+  it("drops evicted files from scoring while survivors still score", async () => {
+    // Retention-style eviction: the file vanishes underneath the cache; its entry must not linger.
+    await fs.unlink(path.join(incrRoot, ".context-zipper-offload", hashOf(bodyAlpha) + ".txt"));
+    const gone = await recallFor("zebrafish chromosome");
+    expect(gone).not.toContain(hashOf(bodyAlpha)); // stale entry evicted in place — no ghost scoring
+    expect(gone).toMatch(/among the \d+ archived result/);
+
+    const stillThere = await recallFor("quantum tunneling diode");
+    expect(stillThere).toContain(hashOf(bodyBeta)); // survivor untouched by the eviction pass
+  });
+});

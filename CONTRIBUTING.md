@@ -16,7 +16,7 @@ npm install
 npm run typecheck    # tsc --noEmit
 npm run lint         # eslint src
 npm run build        # tsc -p tsconfig.json
-npm test             # vitest — currently 17 files / 156 tests green (13.12.2026)
+npm test             # vitest — currently 17 files / 158 tests green (13.12.2026)
 ```
 
 Gate discipline stays with this repo for ctx-zipper code; the large regression **canon lives in ai_toolbox** (ai_toolbox v1.9.27: 96 suites / 1403 green). Changes that alter two-plugin contracts must be verified against a live ai_toolbox pairing before claiming "GO".
@@ -29,7 +29,7 @@ Gate discipline stays with this repo for ctx-zipper code; the large regression *
 | `archiveStore.test.ts` (4) | 50-MiB pause-not-delete branch with faked `fs/promises.stat` — byte-identical file at cap, resume under cap; no real 50-MiB writes in CI |
 | `sdkPort.boundary.test.ts` (14) | Handler↔SDK port contract with plain fakes: session refusal degradation, retry-exactly-once, overflow/malformed-call swallow — incl. LM Studio's live `"Context size has been exceeded."` envelope (polite status; no blind retry on deterministic overflow), measure()-500 fallback end-to-end, tool-status lifecycle, stats-footer on/off, both config getters resolving to one reader |
 | `toolOffload.rehydrate.test.ts` (5) | Selective page-in with real temp-dir fixtures: match → header stripped + toolCallId intact; no-match → identity-preserving passthrough; evicted file → pointer survives; no user turn → no-op; marker contract |
-| `recallBenchmark.seeded.test.ts` (4) | Seeded facts through the REAL production path (offload → archive/compaction → zipper_recall → rehydration), zero fs mocks: BM25 deep-fact reach under budget, honest truncation beyond it, recall idempotency, object identity for untouched messages |
+| `recallBenchmark.seeded.test.ts` (6) | Seeded facts through the REAL production path (offload → archive/compaction → zipper_recall → rehydration), zero fs mocks: BM25 deep-fact reach under budget, honest truncation beyond it, recall idempotency, object identity for untouched messages |
 | `usage.test.ts` (5) | get_context_usage tool shape + figures: exact measured prompt line (no rounding away from truth), unmeasured honesty, archive/recall counts, compaction-log history, graceful degradation on missing vault |
 | `provenance.test.ts` (+15) | Authority-demotion contract from both sides — role markers and P6 imperative-override phrasings ("ignore/disregard/forget previous…", "you must/shall/will now…") quoted losslessly at every injection edge, idempotent, mid-sentence mentions untouched; legacy summaries sanitized at buildChat's edge with pins never touched |
 | `consolidation.test.ts` (6) | Fold budget semantics: byte-identical pass-through below `foldSummaryTokens`, one densifying call over budget, hysteresis prevents re-fire from folded output, non-LLM sources skip silently |
