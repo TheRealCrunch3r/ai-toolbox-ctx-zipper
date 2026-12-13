@@ -48,6 +48,7 @@ When you change engine behavior, add the pin here first — boundary tests are t
 
 - Keep-a-Changelog format in [CHANGELOG.md](CHANGELOG.md) (the detailed log); [RELEASE_NOTES.md](RELEASE_NOTES.md) mirrors it as a table — update both in the same commit when shipping.
 - Version bumps touch `package.json` + `manifest.json` (`version`, bump `revision` for LMS update detection).
+- Hub packaging (owner ruling 13.12): `scripts/pack_hub.js` is an **owner-local tool, deliberately NOT in version control** (gitignored; lives on the owner's disk only — do not expect it in a fresh clone). It builds the whitelist package `publish/ai-toolbox-ctx-zipper/` (also gitignored) — next step `cd publish\ai-toolbox-ctx-zipper && lms push`. The packaged README.md is the tracked `README_LM_STUDIO_SIMPLE.md` renamed (hub-facing simple readme: badge-free, absolute locale hrefs; keep it in sync with `README.md` during canon sweeps — missing file = ABORT). Excludes `src/*.test.ts`; aborts on a missing referenced doc or >128 files.
 - Push only on explicit owner GO (house rule); local commits with gate stamps in the changelog are fine.
 
 ## Documentation duties

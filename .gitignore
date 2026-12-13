@@ -7,6 +7,10 @@ npm-debug.log*
 Thumbs.db
 .session_context/
 .tmp/
+publish/
+
+# Owner-local publish tooling (kept on disk for `lms push` prep, deliberately out of version control — owner ruling 13.12)
+scripts/pack_hub.js
 
 # Editor/tooling backup files (e.g. replace_text_in_file creates *.ts.bak next to the source)
 *.bak

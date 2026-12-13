@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased — Hub packaging tool + hub README pattern (13.12.2026)
+
+### Added
+
+- **Hub pack tool** (`scripts/pack_hub.js`) — builds the LM Studio hub package `publish/ai-toolbox-ctx-zipper/` for `lms push`, ported from ai_toolbox's pack_hub to this repo's facts: whitelist staging (fresh rm+rebuild), root runtime/build files, `.VERSION` copied only when present, full `src/` minus `*.test.ts` (hub needs no suites), the nine root docs with missing-file abort. 128-file hub limit enforced pre-push. Verified live: **31 files**. **Owner ruling 13.12: the script is an owner-local tool, deliberately OUT of version control** — gitignored alongside `publish/`; it exists on the owner's disk only and must not be assumed present in a fresh clone (CONTRIBUTING updated accordingly). Suite unchanged at 135/14 green.
+- **`README_LM_STUDIO_SIMPLE.md`** (new, tracked) — the hub-facing simple README after the ai_toolbox pattern (owner GO 13.12): derived byte-faithfully from `README.md` via badge-line removal + absolute GitHub locale hrefs; stamp quote line kept. **The packaged `README.md` IS this file renamed** — pack_hub sources it, aborts when missing, and its cleaning block is now an idempotent safety net (href-anchored relative-link rewrite only) instead of the primary transform. Verified live: packaged README hash == SIMPLE hash (cleaning delta 0 bytes); all gates green at commit.
+
 ## Unreleased — Overflow-match fix + retry gate (13.12.2026)
 
 ### Fixed
