@@ -443,17 +443,25 @@ export async function injectRelevantOffloads(
           continue;
         }
         const hash = hashArr[1];
+        // BM25 gate (retrieval item A): full-body scoring replaces head-overlap counting — a term deep
+        // in the file now counts, and boilerplate commonality no longer qualifies on its own.
+        // The corpus is scored FIRST and the file is only read for actual matches: loadCorpus is
+        // maintained incrementally, so a corpus hit is exactly "the offload file exists and is
+        // readable". The old order hit the disk for EVERY pointer in the window on every post,
+        // including the ones that would score 0 and stay untouched.
+        const doc = corpus.docs.get(hash);
+        const score = doc !== undefined ? bm25Score(wanted, doc, avgLength) : 0;
+        if (doc === undefined || score <= 0) {
+          parts.push({ ...(result.toolCallId !== undefined ? { toolCallId: result.toolCallId } : {}), type: "toolCallResult", content: result.content });
+          continue;
+        }
         let body: string | undefined;
         try {
           body = stripOffloadHeader(await fs.readFile(path.join(root, `${hash}.txt`), "utf8"));
         } catch {
-          // Evicted or never written — the pointer stays exactly as it was.
+          // Evicted between index and read — the pointer stays exactly as it was.
         }
-        // BM25 gate (retrieval item A): full-body scoring replaces head-overlap counting — a term deep
-        // in the file now counts, and boilerplate commonality no longer qualifies on its own.
-        const doc = body !== undefined ? corpus.docs.get(hash) ?? bm25IndexDocument(body) : undefined;
-        const score = doc !== undefined ? bm25Score(wanted, doc, avgLength) : 0;
-        if (body === undefined || score <= 0) {
+        if (body === undefined) {
           parts.push({ ...(result.toolCallId !== undefined ? { toolCallId: result.toolCallId } : {}), type: "toolCallResult", content: result.content });
           continue;
         }

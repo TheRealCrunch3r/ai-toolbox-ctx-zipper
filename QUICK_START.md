@@ -48,7 +48,7 @@ Full pre-GO checklist → [DOCUMENTATION.md](DOCUMENTATION.md#verification-check
 npm run typecheck    # tsc --noEmit
 npm run lint         # eslint src
 npm run build        # tsc -p tsconfig.json
-npm test             # vitest — 4 files / 47 tests green (11.12.2026)
+npm test             # vitest — 17 files / 160 tests green (16.12.2026)
 ```
 
 Dev workflow and gate discipline → [CONTRIBUTING.md](CONTRIBUTING.md).

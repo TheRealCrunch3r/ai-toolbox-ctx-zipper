@@ -487,9 +487,17 @@ async function prepareChat(
   }
 
   // Item 4: hysteresis floor — skip rounds whose new material is too small to justify a model call.
+  // Counted in bounded parallel batches (same doctrine as chunkBoundaries in compaction.ts: the engine
+  // tolerates concurrent countTokens and every count is memoized) — the sequential await was pure
+  // wall-clock cost on a cold cache; the sum is order-independent, so the gate behaves identically.
+  const deltaMessages = messages.slice(baseIndex, splitIndex);
   let deltaTokens = 0;
-  for (const message of messages.slice(baseIndex, splitIndex)) {
-    deltaTokens += await cachedCount(source, renderTranscript([message]));
+  for (let start = 0; start < deltaMessages.length; start += 8) {
+    const batch = deltaMessages.slice(start, start + 8);
+    const sizes = await Promise.all(batch.map(message => cachedCount(source, renderTranscript([message]))));
+    for (const size of sizes) {
+      deltaTokens += size;
+    }
   }
   if (deltaTokens < DELTA_TOKEN_FLOOR) {
     ctl.debug(

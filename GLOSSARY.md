@@ -10,7 +10,7 @@ Terms used across the ctx-zipper docs and server logs. Behavior details → [DOC
 | **Tail budget** (`keepRecentTokens`) | The verbatim, never-summarized end of the conversation — counted in **tokens**, not messages, because a single tool result can outweigh forty ordinary replies. Default 6000. |
 | **State document** | The consolidated note summarizer output: decisions/state/constraints only, no process narrative; final versions win over earlier ones; exact identifiers reproduced verbatim. Written per compaction (next to the transcript when `vaultPath` is set). |
 | **Offload pointer** (`toolOffload`) | In-context replacement for a tool result above 8000 bytes: a short preview + reference into `.context-zipper-offload\`. The full content lives in `<content-hash>.txt` — hash = filename, so identical content collapses to one shared copy. |
-| **Rehydration / page-in** (`injectRelevantOffloads`) | The reverse path: the newest user turn is lexically matched against pointer previews; a matching offload file's head (≤8000 chars per turn) returns to its slot marked `[rehydrated from offload …]`. Window copy only — durable stores never change. |
+| **Rehydration / page-in** (`injectRelevantOffloads`) | The reverse path: the newest user turn is BM25-scored against the offload corpus (full bodies, maintained incrementally); only actual matches are read from disk (score-before-read, 16.12), and a matching file's head (≤8000 chars per turn) returns to its slot marked `[rehydrated from offload …]`. Window copy only — durable stores never change. |
 | **Staged compaction** (P3, `stagedCompaction`) | Zero-cost pre-pass that removes empty turns and offloaded tool results *before* LLM summarization; if pruning drops the prompt under threshold, the lossy round is skipped entirely. Default on. |
 | **Prediction-loop takeover** | The SDK hook `predictionLoopHandler` firing on every generation-loop iteration — including intervening model calls of a running tool round — which is the only place compression can take effect inside a session before the host hard-stops at the window limit. |
 | **KV-prefix stability** | Sealed-chunk summary cache keys derive from content hashes and stay prefix-stable across append-only history growth, so the shared prompt prefix survives between compactions and the KV-cache stays warm; a cache hit suppresses the model call. |
@@ -30,7 +30,7 @@ Terms used across the ctx-zipper docs and server logs. Behavior details → [DOC
 
 ## Gates & canon stamps
 
-- **Gates (this repo):** `npm run typecheck` · `npm run lint` · `npm run build` · `npm test` (vitest). Last verified green 11.12.2026 — 4 files / 47 tests (compaction 26, archiveStore 4, sdkPort.boundary 12, toolOffload.rehydrate 5).
+- **Gates (this repo):** `npm run typecheck` · `npm run lint` · `npm run build` · `npm test` (vitest). Last verified green 16.12.2026 — 17 files / 160 tests (per-suite counts via `npm test`; archiveStore carries 6 pins incl. the 16.12 watermark fast path).
 - **Canon:** the large regression suite lives with [ai_toolbox](https://github.com/TheRealCrunch3r/ai-toolbox) (ai_toolbox v1.9.27: 96 suites / 1403 green); ctx-zipper has no canon of its own — gate discipline stays there.
 - **SDK contract:** `@lmstudio/sdk` ^1.5.0 on both sides; verified v1.5.0 facts pinned in code comments (`respond()` accepts callbacks + abort signal only, no per-call generation parameters).
 
@@ -38,8 +38,9 @@ Terms used across the ctx-zipper docs and server logs. Behavior details → [DOC
 
 | Stamp | Meaning |
 |---|---|
-| **v0.1.2** (2026-12-05) | Tighter state-document prompts, pinned SDK/loop constraints as comments, prompt-structure contract tests. Current release (`manifest.json` revision 1). |
-| **Global scope (11.12)** | Settings registered app-wide via `withGlobalConfigSchematics`, read through `getGlobalPluginConfig`; no per-chat migration — post-0.1.2, unreleased. |
+| **v0.1.3** (2026-12-12) | Configurable tool-budget reserve, rolling compaction-outcome log, braille progress dial, `zipper_recall` retrieval tool. Current release (`package.json` at 0.1.3). |
+| **v0.1.2** (2026-12-05) | Tighter state-document prompts, pinned SDK/loop constraints as comments, prompt-structure contract tests. |
+| **Global scope (11.12)** | Settings registered app-wide via `withGlobalConfigSchematics`, read through `getGlobalPluginConfig`; no per-chat migration — shipped with v0.1.3. |
 
 **P-numbers** (P3 staged compaction, P4 SDK decoupling, P4b retention cap) are provenance tags from the
 design arcs recorded in [CHANGELOG.md](CHANGELOG.md).

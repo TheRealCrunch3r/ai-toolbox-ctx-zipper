@@ -16,7 +16,7 @@ npm install
 npm run typecheck    # tsc --noEmit
 npm run lint         # eslint src
 npm run build        # tsc -p tsconfig.json
-npm test             # vitest — currently 17 files / 158 tests green (13.12.2026)
+npm test             # vitest — currently 17 files / 160 tests green (16.12.2026)
 ```
 
 Gate discipline stays with this repo for ctx-zipper code; the large regression **canon lives in ai_toolbox** (ai_toolbox v1.9.27: 96 suites / 1403 green). Changes that alter two-plugin contracts must be verified against a live ai_toolbox pairing before claiming "GO".
@@ -26,7 +26,7 @@ Gate discipline stays with this repo for ctx-zipper code; the large regression *
 | Suite | Pins |
 |---|---|
 | `compaction.test.ts` (24) | Cut-rule safety (`isSafeCut`), split selection, fingerprint/hash/folder-name contracts, prune purity, merge pass-through rules, chunk-cache prefix stability + prompt-structure contract tests through the real SDK surface |
-| `archiveStore.test.ts` (4) | 50-MiB pause-not-delete branch with faked `fs/promises.stat` — byte-identical file at cap, resume under cap; no real 50-MiB writes in CI |
+| `archiveStore.test.ts` (6) | 50-MiB pause-not-delete branch with faked `fs/promises.stat` — byte-identical file at cap, resume under cap; no real 50-MiB writes in CI; watermark fast path (16.12) produces byte-identical records (seq/index continuous, tool metadata intact) and an overlapping range still converges through the full dedup path |
 | `sdkPort.boundary.test.ts` (14) | Handler↔SDK port contract with plain fakes: session refusal degradation, retry-exactly-once, overflow/malformed-call swallow — incl. LM Studio's live `"Context size has been exceeded."` envelope (polite status; no blind retry on deterministic overflow), measure()-500 fallback end-to-end, tool-status lifecycle, stats-footer on/off, both config getters resolving to one reader |
 | `toolOffload.rehydrate.test.ts` (5) | Selective page-in with real temp-dir fixtures: match → header stripped + toolCallId intact; no-match → identity-preserving passthrough; evicted file → pointer survives; no user turn → no-op; marker contract |
 | `recallBenchmark.seeded.test.ts` (6) | Seeded facts through the REAL production path (offload → archive/compaction → zipper_recall → rehydration), zero fs mocks: BM25 deep-fact reach under budget, honest truncation beyond it, recall idempotency, object identity for untouched messages |

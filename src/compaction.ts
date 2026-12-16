@@ -267,15 +267,37 @@ export async function findSplitIndex(
   tailBudget: number,
   tokenCount: (message: EngineMessage) => Promise<number>,
 ): Promise<number> {
+  // Backward budget walk, batched: message sizes inside each window are counted in PARALLEL (the
+  // engine tolerates concurrent countTokens — chunkBoundaries below fans out the same way), while the
+  // accumulation stays strictly backward-order, so the result is identical to the sequential walk:
+  // the earliest open index whose tail fits under tailBudget. Early exit is preserved — an
+  // overflowing window ends the walk and no window below it is ever counted.
+  const COUNT_WINDOW = 8;
   const feasibleFrom = await (async (): Promise<number> => {
     let tally = 0;
     let open = history.length;
-    for (let i = history.length - 1; i > systemTurns; i -= 1) {
-      tally += await tokenCount(history[i]);
-      if (tally > tailBudget) {
+    let end = history.length - 1;
+    while (end > systemTurns) {
+      const floor = Math.max(systemTurns + 1, end - COUNT_WINDOW + 1);
+      const indices: Array<number> = [];
+      for (let i = end; i >= floor; i -= 1) indices.push(i);
+      const sizes = await Promise.all(indices.map(i => tokenCount(history[i])));
+      let overflowAt = -1;
+      for (let k = 0; k < indices.length; k += 1) {
+        tally += sizes[k];
+        if (tally > tailBudget) {
+          overflowAt = k;
+          break;
+        }
+      }
+      if (overflowAt >= 0) {
+        // The messages above the overflow point are the ones that fit: the last fitting index is
+        // indices[overflowAt - 1]; overflowing on the very last message leaves nothing open.
+        open = overflowAt > 0 ? indices[overflowAt - 1] : history.length;
         break;
       }
-      open = i;
+      open = floor;
+      end = floor - 1;
     }
     return open;
   })();

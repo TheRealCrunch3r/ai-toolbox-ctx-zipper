@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased — Perf: the compaction walk goes parallel + store fast path (16.12.2026)
+
+### Changed
+
+- **The two sequential tokenizer walks are now batched-parallel** (owner analysis 16.12 — the cold-cache compaction path paid one engine round-trip per message, serialized): `findSplitIndex`'s backward budget walk counts each window of 8 messages via `Promise.all` while accumulating strictly backward-order — the result is identical to the sequential walk (earliest open index whose tail fits under `tailBudget`) and the early exit is preserved (an overflowing window ends the walk, no window below is counted). The handler's delta-floor loop batches the same way. Doctrine matches `chunkBoundaries`, which already fanned out; every count stays memoized (source-aware since the defect-wave fix), so warm posts are unchanged and cold posts drop from ~1 engine call per message to ~1 per window.
+- **Rehydration scores before it reads** (`injectRelevantOffloads`, toolOffload.ts): the BM25 gate now runs against the incrementally-maintained corpus FIRST, and the offload file is only read for actual matches. Previously every pointer in the window hit the disk on every post, including the ones that scored 0 and stayed untouched. Corpus semantics make this exact: `loadCorpus` indexes every readable file, so a corpus hit ⇔ "file exists and is readable"; an unreadable/evicted file is absent from the corpus and scores nothing — same outcome as before, minus the I/O.
+- **Verbatim store skips the whole-file scan when no overlap is possible** (`appendMessages`, archiveStore.ts): a process-level watermark (`file → lastAppendedIndex/lastSeq`) proves that consecutive compactions of one chat append strictly higher indices, so the dedup/seq scan of the full store (up to the 50 MiB cap, re-read and re-parsed on EVERY append) is skipped and records are appended directly. The watermark is an optimization, never a source of truth: it only enables the fast path when the file demonstrably exists (stat), was written by a completed append in this process (header proven compatible), and the incoming baseIndex sits strictly above everything stored — any overlap, restart, or missing file falls through to the full read, so dedup and seq ordering are untouched. Record construction is shared by both paths (`buildRecord`), so shapes cannot drift.
+- **Pins:** +2 in `src/tests/archiveStore.test.ts` — the fast path produces byte-identical records (seq/index continuous, tool-call metadata intact) and an overlapping range still converges through the full path with dedup intact. Suite now **160 tests / 17 files**; gates green: typecheck/lint exit 0, vitest 160/17.
+- **Not touched (deliberately):** the sequential chunk-generation calls in `summarize` (KV-memory doctrine — parallel generations on one local model contend), `CHUNK_TOKENS` (load-bearing for cache invariants), and `measure()` (schema-exact counting is the 13.12 lesson). The dominant compaction cost remains summarizer generation speed, which is engine-side, not code-side.
+
 ## Unreleased — Fixed: code-review defect wave (16.12.2026)
 
 ### Fixed

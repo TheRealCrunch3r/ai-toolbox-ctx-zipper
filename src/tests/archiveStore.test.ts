@@ -130,4 +130,38 @@ describe("archiveStore paused-archive branch", () => {
     expect(back.records[2]?.index).toBe(2);
     expect(back.records[2]?.seq).toBe(3);
   });
+
+  it("watermark fast path: a strictly higher baseIndex appends directly, seq/index stay continuous", async () => {
+    // The previous test stored indices 0-2 in this process, so baseIndex 3 is strictly above the
+    // watermark → the scan-free append path must produce the exact same record shape as the full path.
+    const result = await appendMessages(file, "fp-test", [msg("assistant", "more work", [{ name: "read_file" }])], 3);
+    expect(result.ok).toBe(true);
+    expect(result.appended).toBe(1);
+    expect(result.skipped).toBe(0);
+
+    const back = await readStore(file);
+    expect(back.records).toHaveLength(4);
+    expect(back.records[3]?.index).toBe(3);
+    expect(back.records[3]?.seq).toBe(4);
+    expect(back.records[3]?.calls).toEqual([{ name: "read_file" }]);
+  });
+
+  it("watermark never defeats dedup: an overlapping range still converges through the full path", async () => {
+    // baseIndex 2 sits AT the watermark → full path; indices 2 and 3 are already stored, so only the
+    // genuinely new one is appended and the file stays free of duplicates.
+    const result = await appendMessages(
+      file,
+      "fp-test",
+      [msg("user", "under the cap"), msg("assistant", "again"), msg("user", "genuinely new")],
+      2,
+    );
+    expect(result.ok).toBe(true);
+    expect(result.appended).toBe(1);
+    expect(result.skipped).toBe(2);
+
+    const back = await readStore(file);
+    expect(back.records).toHaveLength(5);
+    expect(back.records.map(record => record.index)).toEqual([0, 1, 2, 3, 4]);
+    expect(back.records.map(record => record.seq)).toEqual([1, 2, 3, 4, 5]);
+  });
 });

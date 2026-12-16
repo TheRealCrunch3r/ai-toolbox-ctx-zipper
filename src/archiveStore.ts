@@ -102,6 +102,28 @@ export async function readStore(
   return { ...(header !== undefined ? { header } : {}), records, truncatedTail };
 }
 
+/** One stored message record: `seq` orders appends, `index` is the message's live-history position. */
+function buildRecord(message: ChatMessage, seq: number, index: number): StoreRecord {
+  const record: StoreRecord = { type: "record", seq, index, role: message.getRole(), text: message.getText() };
+  const calls = message.getToolCallRequests();
+  if (calls.length > 0) {
+    record.calls = calls.map(call => ({ ...(call.id !== undefined ? { id: call.id } : {}), name: call.name }));
+  }
+  return record;
+}
+
+/**
+ * Process-level watermark of what this process has appended to each store file. Consecutive compactions
+ * of one chat append strictly higher indices, so when the watermark proves no overlap is possible the
+ * whole-file dedup/seq scan can be skipped (a 50 MiB store would otherwise be re-read and re-parsed on
+ * EVERY append). The watermark is an optimization, never a source of truth: it only ever enables the
+ * fast path when (a) the file demonstrably exists (the stat above), (b) it was written by a completed
+ * append in this process (so its header is compatible), and (c) the incoming baseIndex sits strictly
+ * above everything stored. Any overlap, a restart (empty memo), or a missing file falls through to the
+ * full read — correctness never depends on the memo.
+ */
+const watermarks = new Map<string, { lastAppendedIndex: number; lastSeq: number }>();
+
 /**
  * Appends the messages about to leave the context to their conversation's store. The handler calls this
  * BEFORE saveRecord advances splitIndex — that order is an invariant, not a preference: if state said
@@ -128,14 +150,32 @@ export async function appendMessages(
     // the only verbatim copy "what was actually said" exists in. The caller turns `paused` into a
     // visible in-chat note; nothing about that promise is left to whether the file shrinks again.
     let storeSize = 0;
+    let fileExists = false;
     try {
       storeSize = (await fs.stat(file)).size;
+      fileExists = true;
     } catch (statError) {
       if ((statError as NodeJS.ErrnoException).code !== "ENOENT") throw statError;
     }
     if (storeSize >= MAX_STORE_BYTES && messages.length > 0) {
       result.paused = true;
       return { ...result, ok: true };
+    }
+
+    // Watermark fast path: no overlap possible and the file's header already proven compatible —
+    // append directly, skipping the whole-file read (see the watermark note above for the guarantees).
+    const mark = watermarks.get(file);
+    if (fileExists && mark !== undefined && messages.length > 0 && baseIndex > mark.lastAppendedIndex) {
+      const fastLines: Array<string> = [];
+      for (let offset = 0; offset < messages.length; offset += 1) {
+        const message = messages[offset];
+        fastLines.push(JSON.stringify(buildRecord(message, mark.lastSeq + 1 + offset, baseIndex + offset)));
+      }
+      result.appended = messages.length;
+      await fs.appendFile(file, `${fastLines.join("\n")}\n`, "utf8");
+      watermarks.set(file, { lastAppendedIndex: baseIndex + messages.length - 1, lastSeq: mark.lastSeq + messages.length });
+      result.ok = true;
+      return result;
     }
 
     let header: StoreHeader | undefined;
@@ -171,17 +211,16 @@ export async function appendMessages(
       );
     }
 
+    let highestSeq = 0;
     messages.forEach((message, offset) => {
       const index = baseIndex + offset;
       if (seenIndexes.has(index)) {
         result.skipped += 1;
         return;
       }
-      const record: StoreRecord = { type: "record", seq: nextSeq++, index, role: message.getRole(), text: message.getText() };
-      const calls = message.getToolCallRequests();
-      if (calls.length > 0) {
-        record.calls = calls.map(call => ({ ...(call.id !== undefined ? { id: call.id } : {}), name: call.name }));
-      }
+      const record = buildRecord(message, nextSeq, index);
+      nextSeq += 1;
+      highestSeq = record.seq;
       lines.push(JSON.stringify(record));
     });
 
@@ -192,6 +231,11 @@ export async function appendMessages(
       const content = lines.join("\n") + "\n";
       if (rewrite) await fs.writeFile(file, content, "utf8");
       else await fs.appendFile(file, content, "utf8");
+    }
+    // Watermark update: every index in the range is now stored (appended or dedup-skipped because it
+    // already was), so the fast-path claim stays true for any higher baseIndex.
+    if (messages.length > 0) {
+      watermarks.set(file, { lastAppendedIndex: baseIndex + messages.length - 1, lastSeq: highestSeq });
     }
     result.ok = true;
   } catch (error) {
