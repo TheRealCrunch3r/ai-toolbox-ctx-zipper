@@ -2,14 +2,14 @@
 <a href="README.md">English</a> · <a href="README.de.md">Deutsch</a> · <b>Español</b> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.zh-TW.md">繁體中文</a><br/>
 <h1>Ctx-Zipper — Compactación de contexto in situ para LLMs locales en LM Studio</h1><hr/>
 <b>La mitad de compactación del setup de dos plugins.</b> `ai_toolbox` provee las herramientas (117); este plugin posee el bucle de predicción y compacta el contexto <b>in situ</b>, para que un chat siga funcionando más allá del muro del límite de contexto.<br/>Compactación reversible · cortes seguros que nunca separan pares de herramientas · resúmenes amigables con la KV-cache — todo local, sin nube.
-<br/><a href="#"><img src="https://img.shields.io/badge/version-v0.1.3-2f80ed?style=plastic" alt="version v0.1.3"/></a> <a href="#operación-solo-este-plugin-solo"><img src="https://img.shields.io/badge/tools-2%20offered-7c3aed?style=plastic" alt="tools 2 ofrecidos — recall y uso en sesiones reales"/></a> <a href="#"><img src="https://img.shields.io/badge/tests-160%20green%20%C2%B7%2017%20suites-3fb950?style=plastic" alt="tests 160 verdes · 17 suites"/></a> <a href="#"><img src="https://img.shields.io/badge/LM%20Studio-plugin-e84393?style=plastic" alt="plugin de LM Studio"/></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/TheRealCrunch3r/ai-toolbox-ctx-zipper?style=plastic" alt="licencia MIT (verificada en vivo desde LICENSE)"/></a> <a href="#"><img src="https://img.shields.io/badge/runtime-Node%20%E2%89%A5%2020-83cd29?style=plastic&logo=node.js" alt="runtime Node ≥ 20"/></a><br/>
+<br/><a href="#"><img src="https://img.shields.io/badge/version-v0.1.4-2f80ed?style=plastic" alt="version v0.1.4"/></a> <a href="#operación-solo-este-plugin-solo"><img src="https://img.shields.io/badge/tools-2%20offered-7c3aed?style=plastic" alt="tools 2 ofrecidos — recall y uso en sesiones reales"/></a> <a href="#"><img src="https://img.shields.io/badge/tests-160%20green%20%C2%B7%2017%20suites-3fb950?style=plastic" alt="tests 160 verdes · 17 suites"/></a> <a href="#"><img src="https://img.shields.io/badge/LM%20Studio-plugin-e84393?style=plastic" alt="plugin de LM Studio"/></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/TheRealCrunch3r/ai-toolbox-ctx-zipper?style=plastic" alt="licencia MIT (verificada en vivo desde LICENSE)"/></a> <a href="#"><img src="https://img.shields.io/badge/runtime-Node%20%E2%89%A5%2020-83cd29?style=plastic&logo=node.js" alt="runtime Node ≥ 20"/></a><br/>
 <b>Documentación:</b> <a href="DOCUMENTATION.md">Documentation</a> · <a href="QUICK_START.md">Quick Start</a> · <a href="ARCHITECTURE.md">Architecture</a> · <a href="SETTINGS_REFERENCE.md">Settings Reference</a> · <a href="CHANGELOG.md">Changelog</a><br/>
 <a href="CONTRIBUTING.md">Contributing</a> · <a href="SECURITY.md">Security</a> · <a href="GLOSSARY.md">Glossary</a><br/>
 <br>
 <b>🚀 Instalación fácil:</b> <code>npm run install-plugin  (lms dev --install -y)</code> O copia la carpeta <b>dist/</b> al directorio de plugins de LM Studio<br/>
 </div>
 
-`v0.1.3` · `160 tests verdes (17 archivos)` · `5 idiomas` · `MIT` · `Node 20+` · companion de [`ai_toolbox` v1.9.27](https://github.com/TheRealCrunch3r/ai-toolbox)
+`v0.1.4` · `160 tests verdes (17 archivos)` · `5 idiomas` · `MIT` · `Node 20+` · companion de [`ai_toolbox` v1.9.27](https://github.com/TheRealCrunch3r/ai-toolbox)
 
 ## Highlights
 
@@ -87,4 +87,4 @@ Sin canon de pruebas propio: la disciplina de puertas se queda con ai_toolbox.
 
 ## Notas de versión
 
-Historial de versiones → [RELEASE_NOTES.md](RELEASE_NOTES.md) · registro detallado en formato Keep-a-Changelog → [CHANGELOG.md](CHANGELOG.md). Lo más nuevo: **v0.1.3** (herramienta de recuperación zipper_recall del elemento-4B más funciones posteriores: perilla configurable de reserva, log rodante de resultados de compactación, rueda braille en el banner).
+Historial de versiones → [RELEASE_NOTES.md](RELEASE_NOTES.md) · registro detallado en formato Keep-a-Changelog → [CHANGELOG.md](CHANGELOG.md). Lo más nuevo: **v0.1.4** — ola de defectos de la auditoría externa de código (13 correcciones/endurecimientos incl. almacenes de archivos atómicos, idempotencia de reintentos y correcciones de colisión de claves de caché) más la ola de rendimiento (recorridos de tokenizador en paralelo, rehidratación con puntaje antes de lectura, ruta rápida de marca de agua en el almacén de archivo). Detalle completo → CHANGELOG.md.

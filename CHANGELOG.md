@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased — Perf: the compaction walk goes parallel + store fast path (16.12.2026)
+## [0.1.4] - 2026-12-16 (arc: Perf: the compaction walk goes parallel + store fast path (16.12.2026)
 
 ### Changed
 
@@ -15,7 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Pins:** +2 in `src/tests/archiveStore.test.ts` — the fast path produces byte-identical records (seq/index continuous, tool-call metadata intact) and an overlapping range still converges through the full path with dedup intact. Suite now **160 tests / 17 files**; gates green: typecheck/lint exit 0, vitest 160/17.
 - **Not touched (deliberately):** the sequential chunk-generation calls in `summarize` (KV-memory doctrine — parallel generations on one local model contend), `CHUNK_TOKENS` (load-bearing for cache invariants), and `measure()` (schema-exact counting is the 13.12 lesson). The dominant compaction cost remains summarizer generation speed, which is engine-side, not code-side.
 
-## Unreleased — Fixed: code-review defect wave (16.12.2026)
+## [0.1.4] - 2026-12-16 (arc: Fixed: code-review defect wave (16.12.2026)
 
 ### Fixed
 
@@ -33,13 +33,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Session dispose guard** (`predictionLoopHandler.ts`): `session[Symbol.dispose]()` in `finally` is wrapped — a throw there could replace a successful reply with a crash.
 - **Tests:** `schemaAccounting.test.ts` + `attachmentSheets.test.ts` adapted to the per-source streak API and the new sheet addressing. Suite stays **158 tests / 17 files**; gates green: typecheck/lint exit 0, vitest 158/17.
 
-## Unreleased — Docs: safe-band guidance for low-headroom dual-plugin setups (13.12.2026)
+## [0.1.4] - 2026-12-16 (arc: Docs: safe-band guidance for low-headroom dual-plugin setups (13.12.2026)
 
 ### Added
 
 - **`SETTINGS_REFERENCE.md`: new section "Low-headroom setups — safe band"** derived from the 13.12 overflow incident (35B-A3B on RTX 4090 24 GB, ~80–85 % window fill): measured fill excludes tool schemas and concurrent companion-plugin predicts share the engine KV cache, so "Context size has been exceeded" can fire below `triggerPercent`. Guidance: keep `triggerPercent` in **0.5–0.7** (never > 0.7) when a companion plugin also issues predictions; raise `toolReservePercent` to **30–40 %** for heavy schema blocks. No config-surface or code change — the non-retryable overflow gate (`isOverflowError`, predictionLoopHandler.ts retry gate + boundary pins in sdkPort.boundary.test.ts) already ships in source and in the 21:17 reinstall; companion-side coverage (mid-loop continuity deferral + post-overflow backoff) lands as ai_toolbox FIX-A-RACE. Docs-only arc: gates/canon untouched (158 tests / 17 files).
 
-## Unreleased — Perf: two hot stores grow incrementally (13.12.2026)
+## [0.1.4] - 2026-12-16 (arc: Perf: two hot stores grow incrementally (13.12.2026)
 
 ### Changed
 
@@ -47,7 +47,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Pins:** +2 in `src/tests/compactionLog.test.ts` — earlier bytes untouched by a later fire (proves the fast path appends, no rewrite) and a tail without newline reads back as two intact lines. Suite now **156 tests / 17 files**; gates green at commit: typecheck/lint/build exit 0.
 - **BM25 corpus maintenance went incremental in the same pass** (`loadCorpus`, toolOffload.ts): a single added or evicted file no longer re-reads the whole offload archive — additions are indexed individually, retention drops go stale-entry removal in place (cached keys stay valid across eviction+re-offload because a name IS the content hash). Pins: +2 in recallBenchmark.seeded.test.ts (add-after-build finds the new term with survivors byte-identical; eviction leaves no ghost scoring). Suite now **158 tests / 17 files**.
 
-## Unreleased — Accurate-count arc part 2: schema-aware measurement (13.12.2026)
+## [0.1.4] - 2026-12-16 (arc: Accurate-count arc part 2: schema-aware measurement (13.12.2026)
 
 ### Added
 
@@ -58,7 +58,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Port discipline:** `ToolPort` widened with optional `description`/`parametersJsonSchema` (sdkPort doctrine: widening is a local change); no config-surface keys touched (ARCH rule 2 — persisted defaults/ranges immutable).
 - **Pins:** `src/tests/schemaAccounting.test.ts` (9) — byte-faithful definition mapping + skip rules; measured-with-tools > bare when schemas offered; refusal → bare figure + schema-blind marker; warn cadence at 3rd refusal; recovery clears streak; double failure keeps degraded shape without bumping the schema streak. Suite now **149 tests / 16 files**; gates green at commit: typecheck/lint/build exit 0, vitest 149/16.
 
-## Unreleased — Accurate-count arc part 1: memoized token accounting (13.12.2026)
+## [0.1.4] - 2026-12-16 (arc: Accurate-count arc part 1: memoized token accounting (13.12.2026)
 
 ### Added
 
@@ -67,14 +67,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **BM25 corpus maintenance went incremental in the same pass** (`loadCorpus`, toolOffload.ts): a single added or evicted file no longer re-reads the whole offload archive — additions are indexed individually, retention drops go stale-entry removal in place (cached keys stay valid across eviction+re-offload because a name IS the content hash). Pins: +2 in recallBenchmark.seeded.test.ts (add-after-build finds the new term with survivors byte-identical; eviction leaves no ghost scoring). Suite now **158 tests / 17 files**.
 - **Corrected diagnosis (screenshot discrepancy, owner concern):** `measure()` ALREADY counts through the real chat template (`applyPromptTemplate`, compaction.ts L76–90) — the earlier "fast path skips template" reading was wrong; it reuses a pre-computed measurement. The ~43k gap vs LM Studio's own counter (66,7k reported / ~110K real, zero compactions fired) is **tool-schema payload injected downstream** — documented at compaction.ts L57–59 ("not in this figure, keep headroom"). Schema-aware calibration remains the pending part 2 of this arc: it needs a live SDK probe of what `applyPromptTemplate` can include per LMS version before any constant is stamped.
 
-## Unreleased — Hub packaging tool + hub README pattern (13.12.2026)
+## [0.1.4] - 2026-12-16 (arc: Hub packaging tool + hub README pattern (13.12.2026)
 
 ### Added
 
 - **Hub pack tool** (`scripts/pack_hub.js`) — builds the LM Studio hub package `publish/ai-toolbox-ctx-zipper/` for `lms push`, ported from ai_toolbox's pack_hub to this repo's facts: whitelist staging (fresh rm+rebuild), root runtime/build files, `.VERSION` copied only when present, full `src/` minus `*.test.ts` (hub needs no suites), the nine root docs with missing-file abort. 128-file hub limit enforced pre-push. Verified live: **31 files**. **Owner ruling 13.12: the script is an owner-local tool, deliberately OUT of version control** — gitignored alongside `publish/`; it exists on the owner's disk only and must not be assumed present in a fresh clone (CONTRIBUTING updated accordingly). Suite unchanged at 135/14 green.
 - **`README_LM_STUDIO_SIMPLE.md`** (new, tracked) — the hub-facing simple README after the ai_toolbox pattern (owner GO 13.12): derived byte-faithfully from `README.md` via badge-line removal + absolute GitHub locale hrefs; stamp quote line kept. **The packaged `README.md` IS this file renamed** — pack_hub sources it, aborts when missing, and its cleaning block is now an idempotent safety net (href-anchored relative-link rewrite only) instead of the primary transform. Verified live: packaged README hash == SIMPLE hash (cleaning delta 0 bytes); all gates green at commit.
 
-## Unreleased — Overflow-match fix + retry gate (13.12.2026)
+## [0.1.4] - 2026-12-16 (arc: Overflow-match fix + retry gate (13.12.2026)
 
 ### Fixed
 
@@ -89,7 +89,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Suite progression **133 → 135 tests / 14 files**. Two new boundary regressions in `sdkPort.boundary.test.ts` pin the exact live envelope (polite status, not a raw rethrow; act runs exactly once — no blind retry on deterministic overflow). Docs swept: badges/test counts ×5 README locales, ARCHITECTURE failure-handling + gates canon, DOCUMENTATION failure-behavior paragraph, CONTRIBUTING suite table row, RELEASE_NOTES Unreleased bullet + footer.
 
-## Unreleased — Competitor-parity arc P0–P6 (13.12.2026)
+## [0.1.4] - 2026-12-16 (arc: Competitor-parity arc P0–P6 (13.12.2026)
 
 Closing the capability gap vs rootmonster/context-compressor while keeping our wedge intact: lossless archive + recall loop + byte-exact PINs + telemetry are untouched; every addition lands on a green-gate checkpoint, nothing committed without owner GO. Competitor reference notes stay deliberately UNTRACKED (`docs/competitor-notes.md`, per owner decision).
 
@@ -110,13 +110,13 @@ Closing the capability gap vs rootmonster/context-compressor while keeping our w
 
 Suite progression across the arc: 90/9 → **133 tests / 14 files** green; typecheck/lint/build exit 0 at every checkpoint. New suites: recall benchmark (4), usage (5), provenance extension (+5 incl. buildChat edge + override patterns), consolidation (6), attachment sheets (9).
 
-## Unreleased - fragment-type histogram diag (12.12.2026)
+## [0.1.4] - 2026-12-16 (arc: fragment-type histogram diag, 12.12.2026)
 
 ### Added
 
 - **One `[CtxZipper][diag] fragment types this reply:` line per completed reply** (`predictionLoopHandler.ts`) — counts every fragment's `reasoningType` key (structural delimiters included) into a JSON histogram emitted when the reply completes, on both the act() and the tool-less path. Purpose: settle from logs, not inference, the owner-reported symptom "deliberation renders as plain text / no thinking box": if the histogram shows no `reasoning`/delimiter keys, classification never happened upstream (model template / LM Studio parsing) and there is nothing a loop handler can route into a collapsible block. Routing itself is now pinned by three new boundary tests (thinking-block routing + delimiter non-leak; histogram counting incl. structural fragments; one diag line per reply). Suite **90 tests / 9 files**.
 
-## Unreleased - summarizer pollution fix (12.12.2026)
+## [0.1.4] - 2026-12-16 (arc: summarizer pollution fix, 12.12.2026)
 
 ### Fixed
 
@@ -130,7 +130,7 @@ Suite progression across the arc: 90/9 → **133 tests / 14 files** green; typec
 - **Rolling compaction-outcome log (`src/compactionLog.ts`, new)** — one JSONL record appended to `ai-toolbox-ctx-zipper-compactions.jsonl` beside the state dir on **every** compaction fire, including still-too-big failures: timestamp, fingerprint key, duck-typed model label, context limit, tokens before → after, triggerPercent, message/chunk counts. Best-effort write (a failing disk never costs a reply; diag line only), trimmed by dropping oldest whole lines at `MAX_LOG_BYTES = 512 KiB` down to the 75 % target. Purpose: calibrate `triggerPercent` empirically per model instead of by intuition. Live-verified: two real entries post-reload (`101737 → 7247`, −93 %, trigger 0.40; `72040 → 11507`, −84 %, trigger 0.10), model label degrading to `"unknown"` exactly as designed on this SDK version. Suite **84 tests across 9 files**.
 - **Braille dial on the compaction banner (`predictionLoopHandler.ts`)** — ambient spinner (option #5 frame set `⠋⠙⠹⠸⠼⠴⠦⠧`) rotated every 150 ms while `summarize()` works, sharing one line with the summarizer's live progress text via its existing `onProgress` hook. Purely cosmetic layer: final resting banner unchanged on all paths, dial stopped via `finally`, fully inert when `showStatus` is off — no changes to `compaction.ts`/`sdkPort.ts`.
 
-## Unreleased — Item 4B: zipper_recall retrieval tool (12.12.2026)
+## [0.1.4] - 2026-12-16 (arc: Item 4B: zipper_recall retrieval tool (12.12.2026)
 
 ### Added
 
@@ -141,7 +141,7 @@ Suite progression across the arc: 90/9 → **133 tests / 14 files** green; typec
 
 - `predictionLoopHandler.ts`: appends the recall tool to session tools when `vaultPath !== ""`; gate rationale documented inline (empty vault = nothing to recall). `index.ts`'s "we do not provide tools" comment superseded — one deliberate exception exists.
 
-## Unreleased — Improvement arc items 1–4 (12.12.2026, commit `67a984a`)
+## [0.1.4] - 2026-12-16 (arc: Improvement arc items 1–4 (12.12.2026, commit `67a984a`)
 
 ### Added
 
@@ -163,7 +163,7 @@ Suite progression across the arc: 90/9 → **133 tests / 14 files** green; typec
 - Item-3 **live-verified 12.12**: the diag fired in production (`[CtxZipper][diag] memory telemetry: 2 fact(s) left the window, 0 re-fetched, 2 never re-fetched (+1 new this post)` at 17:20:43). End-to-end chain proven on live messages: extraction reads pointer text from multi-part tool-message content (`getText()` surfaces it), incremental gating holds (silent turns between changes emit nothing), and the `never re-fetched` counter is the measurable signal item 4A's design doc targeted. Pointer format at `toolOffload.ts` L140 matches the extraction regex `/content-hash ([0-9a-f]{16})/` (L398).
 - Item 4B (`zipper_recall`) remains deferred: `index.ts` deliberately provides no tools ("We do not provide tools") — pickup requires an sdkPort/tool-registration extension reviewed on its own merits (Phase 4 fence).
 
-## Unreleased — LLM-perspective improvement arc (11.12.2026)
+## [0.1.4] - 2026-12-16 (arc: LLM-perspective improvement arc (11.12.2026)
 
 ### Added
 

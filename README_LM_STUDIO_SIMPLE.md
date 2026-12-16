@@ -8,7 +8,7 @@
 <b>🚀 Easy install:</b> <code>npm run install-plugin  (lms dev --install -y)</code> OR copy the <b>dist/</b> folder into your LM Studio plugins directory<br/>
 </div>
 
-`v0.1.3` · `160 tests green (17 files)` · `5 locales` · `MIT` · `Node 20+` · companion of [`ai_toolbox` v1.9.27](https://github.com/TheRealCrunch3r/ai-toolbox)
+`v0.1.4` · `160 tests green (17 files)` · `5 locales` · `MIT` · `Node 20+` · companion of [`ai_toolbox` v1.9.27](https://github.com/TheRealCrunch3r/ai-toolbox)
 
 ## Highlights
 
@@ -107,4 +107,4 @@ No test canon of its own: gate discipline stays with ai_toolbox.
 
 ## Release notes
 
-Version history → [RELEASE_NOTES.md](RELEASE_NOTES.md) · detailed log in Keep-a-Changelog format → [CHANGELOG.md](CHANGELOG.md). Latest: **v0.1.3** (Item-4B zipper_recall retrieval tool plus follow-up features: configurable reserve knob, rolling compaction-outcome log, braille banner dial).
+Version history → [RELEASE_NOTES.md](RELEASE_NOTES.md) · detailed log in Keep-a-Changelog format → [CHANGELOG.md](CHANGELOG.md). Latest: **v0.1.4** — external-audit defect wave (13 correctness/hardening fixes incl. atomic file stores, retry idempotency and cache-key collision fixes) plus the perf wave (parallel tokenizer walks, score-before-read rehydration, archive-store watermark fast path). Full detail → CHANGELOG.md.

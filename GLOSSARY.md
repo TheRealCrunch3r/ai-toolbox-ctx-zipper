@@ -38,7 +38,8 @@ Terms used across the ctx-zipper docs and server logs. Behavior details → [DOC
 
 | Stamp | Meaning |
 |---|---|
-| **v0.1.3** (2026-12-12) | Configurable tool-budget reserve, rolling compaction-outcome log, braille progress dial, `zipper_recall` retrieval tool. Current release (`package.json` at 0.1.3). |
+| **v0.1.4** (2026-12-16) | External-audit defect wave (13 fixes incl. atomic shared file stores, retry idempotency, cache-key collision fixes) + perf wave (parallel tokenizer walks, score-before-read rehydration, watermark fast path). Current release (`package.json` at 0.1.4; `.VERSION` file present; manifest rev 1). |
+| **v0.1.3** (2026-12-12) | Configurable tool-budget reserve, rolling compaction-outcome log, braille progress dial, `zipper_recall` retrieval tool. |
 | **v0.1.2** (2026-12-05) | Tighter state-document prompts, pinned SDK/loop constraints as comments, prompt-structure contract tests. |
 | **Global scope (11.12)** | Settings registered app-wide via `withGlobalConfigSchematics`, read through `getGlobalPluginConfig`; no per-chat migration — shipped with v0.1.3. |
 
