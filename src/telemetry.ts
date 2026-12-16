@@ -1,4 +1,5 @@
 import * as fs from "fs/promises";
+import { parseJsonObject, withFileLock, writeJsonAtomic } from "./fileStore";
 
 /**
  * Never-refetched telemetry: the observability bridge from "compression happened" to "memory loss
@@ -36,11 +37,27 @@ export function emptyRecord(): TelemetryRecord {
 const memoryTelemetry = new Map<string, TelemetryRecord>();
 
 async function loadFile(dir: string): Promise<Record<string, TelemetryRecord>> {
+  // Shape-guarded parse: a corrupt file (or one record whose leftWindow is not an array) degrades to
+  // "no record" instead of throwing later at `record.leftWindow.push(...)` inside the best-effort chain.
+  let parsed: Record<string, unknown> | undefined;
   try {
-    return JSON.parse(await fs.readFile(`${dir}/${TELEMETRY_FILE_NAME}`, "utf8")) as Record<string, TelemetryRecord>;
+    parsed = parseJsonObject(await fs.readFile(`${dir}/${TELEMETRY_FILE_NAME}`, "utf8"));
   } catch {
-    return {};
+    parsed = undefined;
   }
+  const file: Record<string, TelemetryRecord> = {};
+  if (parsed !== undefined) {
+    for (const [key, value] of Object.entries(parsed)) {
+      if (
+        value !== null && typeof value === "object" &&
+        Array.isArray((value as TelemetryRecord).leftWindow) &&
+        Array.isArray((value as TelemetryRecord).refetched)
+      ) {
+        file[key] = value as TelemetryRecord;
+      }
+    }
+  }
+  return file;
 }
 
 export interface TelemetryEvent {
@@ -64,44 +81,59 @@ export async function recordTelemetry(
   hashesLeftWindow: Iterable<string>,
   hashesRefetched: Iterable<string>,
 ): Promise<TelemetryEvent> {
-  const file = await loadFile(dir);
-  const record = memoryTelemetry.get(key) ?? file[key] ?? emptyRecord();
+  // Serialized per file: the merge below spans an await boundary, so two parallel chats writing the
+  // shared file would otherwise both load the same old content and the second write would overwrite
+  // the first chat's entry (lost update). Atomic write keeps a crash from leaving a corrupt file.
+  return withFileLock(`${dir}/${TELEMETRY_FILE_NAME}`, async () => {
+    const file = await loadFile(dir);
+    const record = memoryTelemetry.get(key) ?? file[key] ?? emptyRecord();
 
-  const leftSet = new Set(record.leftWindow);
-  const refetchSet = new Set(record.refetched);
-  let added = 0;
-  for (const hash of hashesLeftWindow) {
-    if (!leftSet.has(hash)) {
-      leftSet.add(hash);
-      record.leftWindow.push(hash);
-      added += 1;
+    // Entries that reached disk outside this process's memory must survive the write-back below.
+    const onDisk = file[key];
+    if (memoryTelemetry.get(key) !== undefined && onDisk !== undefined && onDisk !== memoryTelemetry.get(key)) {
+      const leftPresent = new Set(record.leftWindow);
+      for (const hash of onDisk.leftWindow) {
+        if (!leftPresent.has(hash)) {
+          record.leftWindow.push(hash);
+          leftPresent.add(hash);
+        }
+      }
     }
-  }
-  let refetchedNow = 0;
-  for (const hash of hashesRefetched) {
-    // A fetch only counts if the fact was actually seen leaving — a bare hash out of nowhere is noise.
-    if (leftSet.has(hash) && !refetchSet.has(hash)) {
-      refetchSet.add(hash);
-      record.refetched.push(hash);
-      refetchedNow += 1;
+
+    const leftSet = new Set(record.leftWindow);
+    const refetchSet = new Set(record.refetched);
+    let added = 0;
+    for (const hash of hashesLeftWindow) {
+      if (!leftSet.has(hash)) {
+        leftSet.add(hash);
+        record.leftWindow.push(hash);
+        added += 1;
+      }
     }
-  }
+    let refetchedNow = 0;
+    for (const hash of hashesRefetched) {
+      // A fetch only counts if the fact was actually seen leaving — a bare hash out of nowhere is noise.
+      if (leftSet.has(hash) && !refetchSet.has(hash)) {
+        refetchSet.add(hash);
+        record.refetched.push(hash);
+        refetchedNow += 1;
+      }
+    }
 
-  const neverRefetched = record.leftWindow.length - record.refetched.length;
-  memoryTelemetry.set(key, record);
-  file[key] = record;
-  await fs.mkdir(dir, { recursive: true }).then(() =>
-    fs.writeFile(`${dir}/${TELEMETRY_FILE_NAME}`, JSON.stringify(file, null, 2), "utf8"),
-  ).catch(() => {});
+    const neverRefetched = record.leftWindow.length - record.refetched.length;
+    memoryTelemetry.set(key, record);
+    file[key] = record;
+    await writeJsonAtomic(`${dir}/${TELEMETRY_FILE_NAME}`, file).catch(() => {});
 
-  if (added > 0 || refetchedNow > 0) {
-    console.log(
-      `[CtxZipper][diag] memory telemetry: ${record.leftWindow.length} fact(s) left the window, ` +
-        `${record.refetched.length} re-fetched, ${neverRefetched} never re-fetched` +
-        (added > 0 ? ` (+${added} new this post)` : "") + (refetchedNow > 0 ? ` (+${refetchedNow} refetched this post)` : ""),
-    );
-  }
-  return { added, refetchedNow, neverRefetched, totalLeft: record.leftWindow.length };
+    if (added > 0 || refetchedNow > 0) {
+      console.log(
+        `[CtxZipper][diag] memory telemetry: ${record.leftWindow.length} fact(s) left the window, ` +
+          `${record.refetched.length} re-fetched, ${neverRefetched} never re-fetched` +
+          (added > 0 ? ` (+${added} new this post)` : "") + (refetchedNow > 0 ? ` (+${refetchedNow} refetched this post)` : ""),
+      );
+    }
+    return { added, refetchedNow, neverRefetched, totalLeft: record.leftWindow.length };
+  });
 }
 
 /** Reads a conversation's standing counts without merging anything (footer/diag consumers). */

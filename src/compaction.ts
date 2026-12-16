@@ -74,34 +74,53 @@ export interface Measurement { used: number; limit: number; schema?: ToolSchemaP
 // Consecutive measure() failures — engine template errors usually persist across turns, so the
 // handler surfaces a warning every few rounds instead of staying silently blind. The schema-blind
 // streak follows the same cadence doctrine: refusals are per-template facts that persist too.
+//
+// Streaks are per SOURCE, not module-global: several chats/models can be measured in the same process,
+// and a success in chat A must not reset chat B's failure streak (and a warning cadence computed from
+// interleaved sources would fire for the wrong chat). Keyed by the engine handle itself.
 const MEASURE_WARN_EVERY = 3;
-let consecutiveMeasureFailures = 0;
-let consecutiveSchemaBlindFailures = 0;
 
-/** Non-zero when measure() has failed this many times in a row; the handler warns on multiples. */
-export function getConsecutiveMeasureFailures(): number {
-  return consecutiveMeasureFailures;
+interface MeasureStreaks {
+  failures: number;
+  schemaBlind: number;
+}
+
+const streaksBySource = new Map<EngineLLM, MeasureStreaks>();
+
+function streaksFor(source: EngineLLM): MeasureStreaks {
+  let streaks = streaksBySource.get(source);
+  if (streaks === undefined) {
+    streaks = { failures: 0, schemaBlind: 0 };
+    streaksBySource.set(source, streaks);
+  }
+  return streaks;
+}
+
+/** Non-zero when measure() has failed this many times in a row for THIS source; the handler warns on multiples. */
+export function getConsecutiveMeasureFailures(source: EngineLLM): number {
+  return streaksBySource.get(source)?.failures ?? 0;
 }
 
 /** True when the failure streak has just reached a fresh warning point (every 3rd failure). */
-export function shouldWarnMeasureDegraded(): boolean {
-  return consecutiveMeasureFailures > 0 && consecutiveMeasureFailures % MEASURE_WARN_EVERY === 0;
+export function shouldWarnMeasureDegraded(source: EngineLLM): boolean {
+  const failures = streaksBySource.get(source)?.failures ?? 0;
+  return failures > 0 && failures % MEASURE_WARN_EVERY === 0;
 }
 
 /** Non-zero when measure() counted WITHOUT tool schemas this many times in a row (template refusal, bare fallback succeeded). */
-export function getConsecutiveSchemaBlindFailures(): number {
-  return consecutiveSchemaBlindFailures;
+export function getConsecutiveSchemaBlindFailures(source: EngineLLM): number {
+  return streaksBySource.get(source)?.schemaBlind ?? 0;
 }
 
 /** True when the schema-blind streak has just reached a fresh warning point (every 3rd refusal). */
-export function shouldWarnSchemaBlind(): boolean {
-  return consecutiveSchemaBlindFailures > 0 && consecutiveSchemaBlindFailures % MEASURE_WARN_EVERY === 0;
+export function shouldWarnSchemaBlind(source: EngineLLM): boolean {
+  const schemaBlind = streaksBySource.get(source)?.schemaBlind ?? 0;
+  return schemaBlind > 0 && schemaBlind % MEASURE_WARN_EVERY === 0;
 }
 
-/** Test/observability hook — clears both degraded streaks. Not for production paths. */
+/** Test/observability hook — clears every source's degraded streaks. Not for production paths. */
 export function resetMeasureStreaks(): void {
-  consecutiveMeasureFailures = 0;
-  consecutiveSchemaBlindFailures = 0;
+  streaksBySource.clear();
 }
 
 export async function measure(
@@ -120,33 +139,49 @@ export async function measure(
       withSchemas ? { toolDefinitions: [...definitions] } : undefined,
     );
     const [used, limit] = await Promise.all([source.countTokens(rendered), source.getContextLength()]);
-    consecutiveMeasureFailures = 0;
+    const streaks = streaksFor(source);
+    streaks.failures = 0;
     if (withSchemas) {
-      consecutiveSchemaBlindFailures = 0; // recovery: schemas rendered again → streak cleared.
+      streaks.schemaBlind = 0; // recovery: schemas rendered again → streak cleared.
       return { used, limit, schema: { toolCount: definitions.length, included: true } };
     }
     return { used, limit };
   } catch (error) {
+    // Cancellation is not a measurement failure: it must reach the caller AS cancellation, never
+    // degrade into a {0,0} the trigger would silently read as "nothing to compact".
+    if (error instanceof Error && error.name === "AbortError") throw error;
+
     if (!withSchemas) {
       // Engine-side template/render failures (e.g. a 500 from applyPromptTemplate) must not
       // kill the prediction loop. Degrade to an unmeasured pass: used=0 disables the
       // trigger heuristic, and the caller's chunkTokens budget still governs compaction.
       console.error("[CtxZipper][diag] measure() failed; proceeding unmeasured (used=0/limit=0):", error);
-      consecutiveMeasureFailures += 1;
+      streaksFor(source).failures += 1;
       return { used: 0, limit: 0 };
     }
-    // The template refused the tool definitions (e.g. a chat format without tool support). Try the
-    // bare render ONCE so the trigger keeps its heuristic instead of going fully blind — and mark
-    // the figure schema-blind so every consumer knows it under-reports what is really sent.
+    // The bare retry exists for ONE cause: the template refusing the tool definitions (e.g. a chat
+    // format without tool support). Engine-down failures make it a second, equally doomed call per
+    // measure, so the retry is gated on an error shape that names the refusal. Misclassifying an
+    // engine failure merely degrades to {0,0} with the loud warning — the safe direction; a
+    // misclassified refusal costs the trigger heuristic until the next recovery, also loud.
+    const looksLikeRefusal = error instanceof Error && /tool|schema|definition/i.test(error.message);
+    if (!looksLikeRefusal) {
+      console.error("[CtxZipper][diag] measure() failed; proceeding unmeasured (used=0/limit=0):", error);
+      streaksFor(source).failures += 1;
+      return { used: 0, limit: 0 };
+    }
+    // Try the bare render ONCE so the trigger keeps its heuristic instead of going fully blind — and
+    // mark the figure schema-blind so every consumer knows it under-reports what is really sent.
     try {
       const rendered = await source.applyPromptTemplate(chat);
       const [used, limit] = await Promise.all([source.countTokens(rendered), source.getContextLength()]);
-      consecutiveMeasureFailures = 0;
-      consecutiveSchemaBlindFailures += 1;
+      const streaks = streaksFor(source);
+      streaks.failures = 0;
+      streaks.schemaBlind += 1;
       return { used, limit, schema: { toolCount: definitions.length, included: false } };
     } catch (fallbackError) {
       console.error("[CtxZipper][diag] measure() failed; proceeding unmeasured (used=0/limit=0):", fallbackError);
-      consecutiveMeasureFailures += 1;
+      streaksFor(source).failures += 1;
       return { used: 0, limit: 0 };
     }
   }
@@ -169,17 +204,16 @@ export function hashOf(content: string): string {
  * which is exactly what "the same chat" means here. folderName keeps a hash suffix as a tie-breaker
  * for two chats that began with the same words.
  *
- * The derivation (role:text of the first three conversation turns, sha256, 16 hex chars) is part of
- * the persisted contract: state records and archive files are keyed by it, so it must stay stable
- * across versions.
+ * The derivation (JSON-encoded [role, text] pairs of the first three conversation turns, sha256, 16 hex
+ * chars) is part of the persisted contract: state records and archive files are keyed by it. NOTE: the
+ * encoding changed from "\n"-joined `role:text` to JSON on purpose — the old form was not injective (a
+ * multi-line message could imitate adjacent turns, colliding two different chats onto one key). Existing
+ * fingerprints rotate once: each known chat re-summarizes its history a single time under its new key.
  */
 export function fingerprint(messages: Array<EngineMessage>): string {
   const conversation = messages.filter(message => message.getRole() !== "system");
   const opening = (conversation.length > 0 ? conversation : messages).slice(0, OPENING_TURNS);
-  const identity = opening.reduce(
-    (carry, message) => `${carry}${carry === "" ? "" : "\n"}${message.getRole()}:${message.getText()}`,
-    "",
-  );
+  const identity = JSON.stringify(opening.map(message => [message.getRole(), message.getText()]));
   return hashOf(identity);
 }
 
@@ -445,7 +479,19 @@ export function demoteAuthorityLines(text: string): string {
 async function runPrompt(source: TokenSource, prompt: string, signal: AbortSignal): Promise<string> {
   const reply = await source.respond(Chat.from([{ role: "user", content: prompt }]), { signal });
   // One choke point for every summarizer output in the plugin (summarize non-LLM path, chunked summarize, mergeStates).
-  return demoteAuthorityLines(stripDeliberationPreamble(reply.content.trim()));
+  const text = reply.content.trim();
+  // An empty summarizer output is a FAILURE, not a result: caching "" and letting the caller advance
+  // splitIndex on it would strand the compacted range behind the archive only — never re-summarized
+  // again. Loud failure per invariant 5 (the caller degrades to sending the full history instead).
+  // Checked after the preamble strip too: an output that IS nothing but deliberation is equally empty.
+  if (text === "") {
+    throw new Error("Summarizer returned an empty response — refusing to cache or advance on it");
+  }
+  const cleaned = demoteAuthorityLines(stripDeliberationPreamble(text));
+  if (cleaned.trim() === "") {
+    throw new Error("Summarizer returned only deliberation preamble — refusing to cache or advance on it");
+  }
+  return cleaned;
 }
 
 /**
@@ -500,6 +546,13 @@ export async function summarize(
   transcript: Array<EngineMessage>,
   options: SummarizeOpts,
 ): Promise<SummarizeResult> {
+  // Nothing to summarize: never send empty material to a model call. Without this guard the chunked
+  // path falls through with zero partials into mergePrompt([]) — the handler guards this today, but
+  // the exported function must not rely on its caller.
+  if (transcript.length === 0) {
+    return { summary: "", chunksTotal: 0, chunksSummarized: 0 };
+  }
+
   if (!isLLM(engine)) {
     const summary = await runPrompt(engine, summarizePrompt(renderTranscript(transcript)), options.signal);
     return { summary, chunksTotal: 1, chunksSummarized: 1 };

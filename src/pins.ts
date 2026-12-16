@@ -1,4 +1,5 @@
 import * as fs from "fs/promises";
+import { parseJsonObject, withFileLock, writeJsonAtomic } from "./fileStore";
 import { hashOf } from "./compaction";
 
 /**
@@ -45,11 +46,23 @@ function pinsFile(dir: string): string {
 const memoryPins = new Map<string, PinRecord>();
 
 async function loadPinFile(dir: string): Promise<PinFile> {
+  // Shape-guarded parse: a corrupt file degrades to {} instead of a value whose `file[key]` access
+  // throws outside any try/catch downstream (JSON.parse of `null` would do exactly that).
+  let parsed: Record<string, unknown> | undefined;
   try {
-    return JSON.parse(await fs.readFile(pinsFile(dir), "utf8")) as PinFile;
+    parsed = parseJsonObject(await fs.readFile(pinsFile(dir), "utf8"));
   } catch {
-    return {};
+    parsed = undefined;
   }
+  const file: PinFile = {};
+  if (parsed !== undefined) {
+    for (const [key, value] of Object.entries(parsed)) {
+      if (value !== null && typeof value === "object" && Array.isArray((value as PinRecord).entries)) {
+        file[key] = value as PinRecord;
+      }
+    }
+  }
+  return file;
 }
 
 /** Extracts the pinned texts of one message, in order. Marker lines contribute their tail verbatim. */
@@ -98,35 +111,55 @@ export async function ingestPins(
   messages: Array<{ getRole(): string; getText(): string }>,
   budgetChars: number,
 ): Promise<Array<string>> {
-  const file = await loadPinFile(dir);
-  const record = memoryPins.get(key) ?? file[key] ?? { entries: [] };
+  // Serialized per file: the read-merge-write below spans an await boundary, so two parallel ingests
+  // (two chats) would otherwise both load the same old file and the second write would lose the first.
+  return withFileLock(pinsFile(dir), async () => {
+    const file = await loadPinFile(dir);
+    const record = memoryPins.get(key) ?? file[key] ?? { entries: [] };
 
-  const known = new Set(record.entries.map(entry => hashOf(entry.text)));
-  let added = 0;
-  for (const entry of harvestPins(messages)) {
-    if (known.has(hashOf(entry.text))) continue;
-    known.add(hashOf(entry.text));
-    record.entries.push(entry);
-    added += 1;
-  }
+    // Entries that reached disk outside this process's memory (another instance, a hand edit) must
+    // survive the write-back below — merging by hash keeps the write idempotent.
+    const onDisk = file[key];
+    if (memoryPins.get(key) !== undefined && onDisk !== undefined && onDisk !== memoryPins.get(key)) {
+      const present = new Set(record.entries.map(entry => hashOf(entry.text)));
+      for (const entry of onDisk.entries) {
+        if (!present.has(hashOf(entry.text))) {
+          record.entries.push(entry);
+          present.add(hashOf(entry.text));
+        }
+      }
+    }
 
-  let chars = record.entries.reduce((carry, entry) => carry + entry.text.length, 0);
-  while (chars > budgetChars && record.entries.length > 1) {
-    const [evicted] = record.entries.splice(0, 1);
-    chars -= evicted.text.length;
-    console.log(`[CtxZipper][diag] pin evicted (budget ${budgetChars} chars): "${evicted.text.slice(0, 60)}"`);
-  }
+    const known = new Set(record.entries.map(entry => hashOf(entry.text)));
+    let added = 0;
+    for (const entry of harvestPins(messages)) {
+      if (known.has(hashOf(entry.text))) continue;
+      known.add(hashOf(entry.text));
+      record.entries.push(entry);
+      added += 1;
+    }
 
-  memoryPins.set(key, record);
-  file[key] = record;
-  await fs.mkdir(dir, { recursive: true }).then(() =>
-    fs.writeFile(pinsFile(dir), JSON.stringify(file, null, 2), "utf8"),
-  ).catch(() => {});
+    let chars = record.entries.reduce((carry, entry) => carry + entry.text.length, 0);
+    while (chars > budgetChars && record.entries.length > 1) {
+      const [evicted] = record.entries.splice(0, 1);
+      chars -= evicted.text.length;
+      // Never log the text itself: pins can carry secrets or decisive personal data. Hash + size are
+      // enough to trace an eviction without putting the content into a log file.
+      console.log(
+        `[CtxZipper][diag] pin evicted (budget ${budgetChars} chars): hash ${hashOf(evicted.text).slice(0, 8)}, ` +
+          `${evicted.text.length} chars dropped — text deliberately not logged`,
+      );
+    }
 
-  if (added > 0) {
-    console.log(`[CtxZipper][diag] pins harvested: ${added} new, ${record.entries.length} standing`);
-  }
-  return record.entries.map(entry => entry.text);
+    memoryPins.set(key, record);
+    file[key] = record;
+    await writeJsonAtomic(pinsFile(dir), file).catch(() => {});
+
+    if (added > 0) {
+      console.log(`[CtxZipper][diag] pins harvested: ${added} new, ${record.entries.length} standing`);
+    }
+    return record.entries.map(entry => entry.text);
+  });
 }
 
 /** Renders the pinned section for buildChat. Each fact appears byte-exact; only the list layout is fixed. */

@@ -194,13 +194,17 @@ export async function offloadLargeToolResults(
             "utf8",
           );
         }
+        const pointer = pointerText(`.context-zipper-offload\\${fileName}`, bytes, hash, result.content);
         parts.push({
           ...(result.toolCallId !== undefined ? { toolCallId: result.toolCallId } : {}),
           type: "toolCallResult",
-          content: pointerText(`.context-zipper-offload\\${fileName}`, bytes, hash, result.content),
+          content: pointer,
         });
         stats.offloaded += 1;
-        stats.savedBytes += Math.max(0, bytes - PREVIEW_CHARS);
+        // Honest win: what left the prompt is the full result, what replaced it is the whole pointer —
+        // both counted in bytes. The old figure mixed chars and bytes and ignored the pointer header,
+        // so it systematically overstated what the window gained back.
+        stats.savedBytes += Math.max(0, bytes - Buffer.byteLength(pointer, "utf8"));
         touched = true;
       }
 
@@ -260,11 +264,18 @@ function wordTokens(text: string): Set<string> {
   return tokens;
 }
 
-/** Recovers the verbatim body from an offload file: strips its leading #-comment header lines. */
+/**
+ * Recovers the verbatim body from an offload file by stripping EXACTLY the three lines the writer puts
+ * in front (two #-comment lines + one blank line). The generic "drop every leading #/blank line" variant
+ * this replaces ate real content: a tool output that itself starts with Markdown headings or comments
+ * lost its first lines on every rehydrate/recall, silently breaking the verbatim promise.
+ */
 function stripOffloadHeader(fileText: string): string {
   const lines = fileText.split("\n");
   let start = 0;
-  while (start < lines.length && (lines[start].startsWith("#") || lines[start] === "")) start += 1;
+  if (lines[start] !== undefined && lines[start].startsWith("# Offloaded tool output")) start += 1;
+  if (lines[start] !== undefined && lines[start].startsWith("# Written by ai-toolbox-ctx-zipper")) start += 1;
+  if (lines[start] !== undefined && lines[start] === "") start += 1;
   return lines.slice(start).join("\n");
 }
 
@@ -415,6 +426,13 @@ export async function injectRelevantOffloads(
       let touched = false;
       const parts: Array<{ type: "toolCallResult"; toolCallId?: string; content: string }> = [];
       for (const result of results) {
+        // Budget can run out MID-message (checked per message above, spent per result below). Remaining
+        // pointers stay untouched instead of injecting an empty slice — "first 0 of N chars" would be a
+        // pointer that reclaims nothing while still counting as a rehydration.
+        if (budget <= 0) {
+          parts.push({ ...(result.toolCallId !== undefined ? { toolCallId: result.toolCallId } : {}), type: "toolCallResult", content: result.content });
+          continue;
+        }
         if (!result.content.includes(POINTER_MARKER)) {
           parts.push({ ...(result.toolCallId !== undefined ? { toolCallId: result.toolCallId } : {}), type: "toolCallResult", content: result.content });
           continue;

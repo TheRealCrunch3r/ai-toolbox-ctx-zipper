@@ -56,8 +56,12 @@ function capDeep(value: unknown, budget: { left: number }): unknown {
     // exists to prevent. Only genuinely long text earns rationing.
     if (value.length > STRUCTURAL_STRING_MAX) {
       const limit = Math.max(0, budget.left);
-      budget.left -= Math.min(value.length, limit);
-      return capText(value, limit);
+      const capped = capText(value, limit);
+      // Account for what is actually returned (kept slice + truncation notice), not the input length:
+      // the notice is injected bytes too, and subtracting only the input under-counts the walk, letting
+      // later strings in the same result overspend the shared budget.
+      budget.left -= capped.length;
+      return capped;
     }
     return value;
   }
@@ -135,9 +139,16 @@ export function capTools<T extends { implementation: (...args: never[]) => unkno
       const invoke = tool.implementation as unknown as (...a: Array<unknown>) => unknown;
       // One reply shares one budget across all of its tools — the per-call allowance is what remains
       // of it, floored at zero once exhausted. The tool itself still runs regardless (see above).
+      //
+      // The allowance is RESERVED synchronously, before the await: parallel calls inside one turn all
+      // read `spent` at entry, so without the reservation every concurrent call sees the same stale
+      // stand and each takes the full remaining budget — the shared ceiling gets oversubscribed exactly
+      // when the model fires its tools concurrently. The unused remainder is refunded afterwards.
+      const allowance = Math.min(opts.maxPerResult, Math.max(0, opts.budget - spent));
+      spent += allowance;
       const result = await invoke(...args);
-      const bounded = capResult(result, Math.min(opts.maxPerResult, Math.max(0, opts.budget - spent)));
-      spent += measureTokens(bounded);
+      const bounded = capResult(result, allowance);
+      spent = Math.max(0, spent - allowance + measureTokens(bounded));
       return bounded;
     },
   }));

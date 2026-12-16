@@ -110,30 +110,30 @@ describe("measure — schema payload counted exactly (part 2)", () => {
     expect(m.used).toBe("conversation".length); // bare figure kept the trigger heuristic alive
     expect(m.limit).toBe(100_000);
     expect(m.schema).toEqual({ toolCount: 1, included: false });
-    expect(getConsecutiveSchemaBlindFailures()).toBe(1);
-    expect(shouldWarnSchemaBlind()).toBe(false); // warns on every 3rd refusal, not the 1st
+    expect(getConsecutiveSchemaBlindFailures(engine as unknown as LLM)).toBe(1);
+    expect(shouldWarnSchemaBlind(engine as unknown as LLM)).toBe(false); // warns on every 3rd refusal, not the 1st
   });
 
   it("schema-blind warning fires on the 3rd consecutive refusal", async () => {
     const engine = makeEngine({ refuseDefs: true });
     const defs = buildToolDefinitions([{ name: "aTool", implementation: () => null }]);
     for (let i = 0; i < 2; i += 1) await measure(engine as unknown as LLM, chatArg, defs);
-    expect(shouldWarnSchemaBlind()).toBe(false);
+    expect(shouldWarnSchemaBlind(engine as unknown as LLM)).toBe(false);
     await measure(engine as unknown as LLM, chatArg, defs);
-    expect(getConsecutiveSchemaBlindFailures()).toBe(3);
-    expect(shouldWarnSchemaBlind()).toBe(true);
+    expect(getConsecutiveSchemaBlindFailures(engine as unknown as LLM)).toBe(3);
+    expect(shouldWarnSchemaBlind(engine as unknown as LLM)).toBe(true);
   });
 
   it("recovery clears the schema-blind streak on a counted render", async () => {
     const refusing = makeEngine({ refuseDefs: true });
     const defs = buildToolDefinitions([{ name: "aTool", implementation: () => null }]);
     await measure(refusing as unknown as LLM, chatArg, defs);
-    expect(getConsecutiveSchemaBlindFailures()).toBe(1);
+    expect(getConsecutiveSchemaBlindFailures(refusing as unknown as LLM)).toBe(1);
 
     const healed = makeEngine(); // same engine shape, template now accepts definitions
     const m = await measure(healed as unknown as LLM, chatArg, defs);
     expect(m.schema).toEqual({ toolCount: 1, included: true });
-    expect(getConsecutiveSchemaBlindFailures()).toBe(0);
+    expect(getConsecutiveSchemaBlindFailures(healed as unknown as LLM)).toBe(0);
   });
 
   it("total failure (bare render also throws) keeps the degraded path and does NOT bump the schema streak", async () => {
@@ -147,7 +147,7 @@ describe("measure — schema payload counted exactly (part 2)", () => {
     const m = await measure(engine as unknown as LLM, chatArg, defs);
 
     expect(m).toEqual({ used: 0, limit: 0 }); // pre-13.12 degraded shape preserved
-    expect(getConsecutiveMeasureFailures()).toBe(1);
-    expect(getConsecutiveSchemaBlindFailures()).toBe(0); // one loud warning channel, not two
+    expect(getConsecutiveMeasureFailures(engine as unknown as LLM)).toBe(1);
+    expect(getConsecutiveSchemaBlindFailures(engine as unknown as LLM)).toBe(0); // one loud warning channel, not two
   });
 });

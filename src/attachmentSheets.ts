@@ -138,7 +138,15 @@ export function readAttachmentBytes(ref: AttachmentRef): AttachmentBytes {
     };
   }
   try {
-    const bytes = Buffer.from(ref.identifier.slice("base64:".length), "base64");
+    const payload = ref.identifier.slice("base64:".length);
+    // Node decodes invalid base64 LENIENTLY (it never throws and silently drops bad characters), so a
+    // syntax check has to happen before decoding: without it a corrupt payload is decoded to garbage
+    // bytes, extracted as "text" and cached under a wrong address forever. The try/catch stays only as
+    // a belt-and-braces net — the regex is the real guard.
+    if (!/^[A-Za-z0-9+/]*={0,2}$/.test(payload.replace(/\s+/g, ""))) {
+      return { reason: "attachment's embedded base64 payload could not be decoded" };
+    }
+    const bytes = Buffer.from(payload, "base64");
     // An identifier that decodes to nothing usable is treated as unreachable rather than cached as empty.
     if (bytes.length === 0) {
       return { reason: "attachment carried an empty base64 payload" };
@@ -273,7 +281,10 @@ function buildTextSheet(header: Array<string>, text: string): FactSheetBuild {
  * honest marker cached exactly once.
  */
 export function sheetAddress(ref: AttachmentRef, access: AttachmentBytes): string {
-  if (access.bytes !== undefined) return hashOf(access.bytes.toString("utf8"));
+  // Hash the RAW bytes (base64-encoded so the digest is over the exact payload): hashing the utf8
+  // decoding collapses every binary file onto the same \uFFFD replacement string — two different
+  // attachments would collide onto one sheet and the wrong content gets injected.
+  if (access.bytes !== undefined) return hashOf(access.bytes.toString("base64"));
   return hashOf(`${ref.identifier}|${ref.name}|${ref.fileType}|${ref.sizeBytes}`);
 }
 

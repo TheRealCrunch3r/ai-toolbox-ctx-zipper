@@ -24,12 +24,31 @@ function shortIdentity(content: string): string {
   return createHash("sha256").update(content, "utf8").digest("hex").substring(0, 16);
 }
 
+/**
+ * Duck-typed source identity (same guard philosophy as modelLabel in compactionLog.ts): the cache is
+ * shared across the whole process, and LM Studio can serve several chats/models at once. Two models
+ * with different tokenizers count the same text differently, so the identity rides into the key —
+ * without it, a count taken for model A would be replayed as a hit for model B, corrupting every
+ * figure that feeds splitIndex/delta decisions. Unreadable descriptors degrade to a shared "unknown"
+ * bucket, which is exactly the pre-fix behaviour for such sources.
+ */
+function sourceIdentity(source: TokenCountPort): string {
+  const probe = source as { descriptor?: { modelKey?: unknown }; id?: unknown };
+  if (typeof probe.descriptor?.modelKey === "string" && probe.descriptor.modelKey !== "") {
+    return probe.descriptor.modelKey;
+  }
+  if (typeof probe.id === "string" && probe.id !== "") {
+    return probe.id;
+  }
+  return "unknown-source";
+}
+
 /** Cached token count for one rendered message text. A miss performs the engine call; a hit returns the
  *  shared promise (concurrency-safe: parallel duplicates of the same text collapse into ONE tokenizer call).
  *  Failed counts are NEVER cached — the entry is evicted on rejection and the error propagates, so the next
  *  evaluation retries loudly instead of silently serving a stale failure. */
 export async function cachedCount(source: TokenCountPort, renderedText: string): Promise<number> {
-  const key = shortIdentity(renderedText);
+  const key = `${sourceIdentity(source)}:${shortIdentity(renderedText)}`;
   const hit = cache.get(key);
   if (hit !== undefined) return await hit;
 

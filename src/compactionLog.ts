@@ -1,4 +1,5 @@
 import * as fs from "fs/promises";
+import { withFileLock } from "./fileStore";
 import { stateDir } from "./archive";
 
 /**
@@ -80,39 +81,44 @@ async function endsWithNewline(file: string): Promise<boolean> {
 export async function logCompactionOutcome(vaultPath: string, outcome: CompactionOutcome): Promise<void> {
   const dir = stateDir(vaultPath);
   const file = `${dir}/${LOG_FILE_NAME}`;
+  // Serialized per file: two chats compacting in parallel would otherwise race between the stat/tail
+  // check and the append (or between the readFile and writeFile of the trim rewrite), losing lines or
+  // overwriting a foreign append. The lock spans the whole decision, not just the write.
   try {
-    await fs.mkdir(dir, { recursive: true });
-    const line = JSON.stringify(outcome);
+    await withFileLock(file, async () => {
+      await fs.mkdir(dir, { recursive: true });
+      const line = JSON.stringify(outcome);
 
-    // Incremental fast path — one stat plus a single positional byte read of the tail. The whole-file
-    // read-modify-write this used to do on EVERY fire is gone; only crossing the size cap pays for it.
-    let size = 0;
-    try {
-      size = (await fs.stat(file)).size;
-    } catch {
-      await fs.appendFile(file, `${line}\n`, "utf8"); // No log yet — first outcome simply creates it.
-      return;
-    }
+      // Incremental fast path — one stat plus a single positional byte read of the tail. The whole-file
+      // read-modify-write this used to do on EVERY fire is gone; only crossing the size cap pays for it.
+      let size = 0;
+      try {
+        size = (await fs.stat(file)).size;
+      } catch {
+        await fs.appendFile(file, `${line}\n`, "utf8"); // No log yet — first outcome simply creates it.
+        return;
+      }
 
-    // Newline invariant: this module always writes lines ending in "\n", so foreign or legacy content
-    // is the only way to find a tail without one; normalise with a leading break instead of gluing lines.
-    const prefix = size > 0 && !(await endsWithNewline(file)) ? "\n" : "";
-    if (size + Buffer.byteLength(`${prefix}${line}\n`, "utf8") <= MAX_LOG_BYTES) {
-      await fs.appendFile(file, `${prefix}${line}\n`, "utf8");
-      return;
-    }
+      // Newline invariant: this module always writes lines ending in "\n", so foreign or legacy content
+      // is the only way to find a tail without one; normalise with a leading break instead of gluing lines.
+      const prefix = size > 0 && !(await endsWithNewline(file)) ? "\n" : "";
+      if (size + Buffer.byteLength(`${prefix}${line}\n`, "utf8") <= MAX_LOG_BYTES) {
+        await fs.appendFile(file, `${prefix}${line}\n`, "utf8");
+        return;
+      }
 
-    // Slow path — rare (roughly once per 512 KiB of history): whole-file rewrite trimming oldest WHOLE
-    // lines until the tail fits under three quarters of the cap. Same trim semantics as before, never mid-line.
-    const existing = await fs.readFile(file, "utf8");
-    const lines = `${existing}${prefix}`.split("\n").filter((l) => l !== "");
-    lines.push(line);
-    let bytes = Buffer.byteLength(lines.join("\n"), "utf8");
-    while (lines.length > 1 && bytes > MAX_LOG_BYTES * 0.75) {
-      bytes -= Buffer.byteLength(lines[0] ?? "", "utf8") + 1;
-      lines.shift();
-    }
-    await fs.writeFile(file, `${lines.join("\n")}\n`, "utf8");
+      // Slow path — rare (roughly once per 512 KiB of history): whole-file rewrite trimming oldest WHOLE
+      // lines until the tail fits under three quarters of the cap. Same trim semantics as before, never mid-line.
+      const existing = await fs.readFile(file, "utf8");
+      const lines = `${existing}${prefix}`.split("\n").filter((l) => l !== "");
+      lines.push(line);
+      let bytes = Buffer.byteLength(lines.join("\n"), "utf8");
+      while (lines.length > 1 && bytes > MAX_LOG_BYTES * 0.75) {
+        bytes -= Buffer.byteLength(lines[0] ?? "", "utf8") + 1;
+        lines.shift();
+      }
+      await fs.writeFile(file, `${lines.join("\n")}\n`, "utf8");
+    });
   } catch (error) {
     console.log("[CtxZipper][diag] Compaction log write failed (best-effort, reply unaffected):", error instanceof Error ? error.message : String(error));
   }
@@ -128,7 +134,14 @@ export async function readCompactionLog(vaultPath: string): Promise<CompactionOu
       .filter((l) => l !== "")
       .flatMap((line) => {
         try {
-          return [JSON.parse(line) as CompactionOutcome];
+          const parsed: unknown = JSON.parse(line);
+          // Shape-guarded: valid JSON of the wrong form (null, 42, [], "x") would otherwise pass the
+          // filter, and consumers like usage.ts would dereference it (latest.at) and throw — one bad
+          // line must not take the whole usage output down with it.
+          if (parsed === null || typeof parsed !== "object") return [];
+          const outcome = parsed as CompactionOutcome;
+          if (typeof outcome.at !== "string" || typeof outcome.key !== "string") return [];
+          return [outcome];
         } catch {
           return [];
         }

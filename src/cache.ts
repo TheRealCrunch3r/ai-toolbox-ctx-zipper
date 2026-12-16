@@ -1,5 +1,6 @@
 import { promises as fs } from "fs";
 import * as path from "path";
+import { parseJsonObject, withFileLock, writeJsonAtomic } from "./fileStore";
 
 /**
  * One summary per fixed chunk of conversation history. The key is a content hash of the
@@ -39,18 +40,22 @@ export function createFileCache(vaultPath: string): SummaryCache {
     if (store !== undefined) {
       return store;
     }
+    // A corrupt or hand-edited file degrades to "empty" instead of poisoning every later write with a
+    // non-object (JSON.parse of `null` would otherwise make `entries[key] = value` throw downstream).
+    let parsed: Record<string, unknown> | undefined;
     try {
-      store = JSON.parse(await fs.readFile(target, "utf8")) as Record<string, string>;
+      parsed = parseJsonObject(await fs.readFile(target, "utf8"));
     } catch {
-      // Missing or unreadable file: start empty.
-      store = {};
+      parsed = undefined; // Missing or unreadable file: start empty.
     }
+    const entries: Record<string, string> = {};
+    if (parsed !== undefined) {
+      for (const [key, value] of Object.entries(parsed)) {
+        if (typeof value === "string") entries[key] = value;
+      }
+    }
+    store = entries;
     return store;
-  };
-
-  const persist = async (): Promise<void> => {
-    await fs.mkdir(vaultPath, { recursive: true });
-    await fs.writeFile(target, JSON.stringify(store, null, 2), "utf8");
   };
 
   return {
@@ -58,10 +63,15 @@ export function createFileCache(vaultPath: string): SummaryCache {
       return (await loadStore())[key];
     },
     async set(key, value) {
-      const entries = await loadStore();
-      entries[key] = value;
-      store = entries;
-      await persist().catch(() => undefined); // disk trouble must not kill a prediction round
+      // Serialized per file: two parallel summaries (two chats) would otherwise both load the same
+      // stale store and the second write would discard the first key. Atomic write so a crash mid-save
+      // leaves the previous complete cache standing instead of a file every loader reads as empty.
+      await withFileLock(target, async () => {
+        const entries = await loadStore();
+        entries[key] = value;
+        store = entries;
+        await writeJsonAtomic(target, entries).catch(() => undefined); // disk trouble must not kill a prediction round
+      });
     },
   };
 }

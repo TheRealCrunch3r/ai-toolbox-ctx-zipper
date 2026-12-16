@@ -2,6 +2,7 @@ import { type ChatMessage } from "@lmstudio/sdk";
 import * as fs from "fs/promises";
 import * as os from "os";
 import * as path from "path";
+import { parseJsonObject, withFileLock, writeJsonAtomic } from "./fileStore";
 import { renderTranscript } from "./compaction";
 
 /**
@@ -53,18 +54,32 @@ type StateFile = Record<string, CompactionRecord>;
 
 export async function loadState(dir: string): Promise<StateFile> {
   const file = stateFile(dir);
+  // Shape-guarded parse: a corrupt file (e.g. content `null`) degrades to {} instead of handing back
+  // a value whose `[key]` access throws outside any try/catch downstream.
+  let parsed: Record<string, unknown> | undefined;
   try {
-    return JSON.parse(await fs.readFile(file, "utf8")) as StateFile;
+    parsed = parseJsonObject(await fs.readFile(file, "utf8"));
   } catch {
-    return {};
+    parsed = undefined;
   }
+  const state: StateFile = {};
+  if (parsed !== undefined) {
+    for (const [key, value] of Object.entries(parsed)) {
+      if (value !== null && typeof value === "object") state[key] = value as CompactionRecord;
+    }
+  }
+  return state;
 }
 
 export async function saveState(dir: string, key: string, record: CompactionRecord): Promise<void> {
-  const state = await loadState(dir);
-  state[key] = record;
-  await fs.mkdir(dir, { recursive: true });
-  await fs.writeFile(stateFile(dir), JSON.stringify(state, null, 2), "utf8");
+  // Serialized per file + atomic: two concurrent saves (different keys) would otherwise both read the
+  // same old state and the second write would lose the first record; a crash mid-write would leave a
+  // truncated file that every load swallows as empty.
+  await withFileLock(stateFile(dir), async () => {
+    const state = await loadState(dir);
+    state[key] = record;
+    await writeJsonAtomic(stateFile(dir), state);
+  });
 }
 
 // Module-level fallback map for the same reason as the summary cache exists: without it a chat that has

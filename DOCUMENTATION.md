@@ -78,7 +78,7 @@ Refused tool session → loud status line + tool-less reply, not a crash. Transp
 output → exactly one retry, then user-facing phrasing — deterministic context overflows are exempt (the
 identical oversized prompt can only overflow again), and detection is case-insensitive so LM Studio's live
 `"Context size has been exceeded."` string is caught too. Overflow/malformed-tool-call errors after visible
-output → phrased for the user and swallowed, never surfaced as raw "Generation failed". `measure()` engine-500 → unmeasured pass with `[CtxZipper][diag] measure() failed`; compaction still governed by `chunkTokens`.
+output → phrased for the user and swallowed, never surfaced as raw "Generation failed". `measure()` engine-500 → unmeasured pass with `[CtxZipper][diag] measure() failed`; compaction is disabled until measurement recovers (tool budget falls back to the unmeasured default, never to zero).
 
 ## Phase 2 (only if live verification demands it)
 

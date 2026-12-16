@@ -52,9 +52,13 @@ pushed into the result (the empty-summary trap found in ai_toolbox's observer mo
 
 `measure()` runs `applyPromptTemplate + countTokens` against what will **actually be sent**. Engine-side
 template failures (e.g. a 500 `Conflicting thinking settings: enable_thinking=false with reasoning_effort=high`
-Jinja rejection) are caught and degrade to an unmeasured pass (`{ used: 0, limit: 0 }`): the trigger
-heuristic no-ops, `chunkTokens` still governs compaction, and `[CtxZipper][diag] measure() failed` makes
-the fallback observable. `toolBudget()` reuses the measurement `prepareChat` already took of the exact
+Jinja rejection) are caught and degrade to an unmeasured pass (`{ used: 0, limit: 0 }`): the trigger is
+unevaluable on a blind figure, so compaction is **disabled** until measurement recovers (orange warning
+every 3rd consecutive failure) and `toolBudget()` falls back to its unmeasured default (4000 tokens)
+instead of zeroing — `[CtxZipper][diag] measure() failed` makes the fallback observable. Cancellation
+(`AbortError`) propagates instead of degrading; the bare-render fallback for schema refusals runs only
+when the error shape names a refusal. Failure/schema-blind streak counters are per source (engine handle),
+not module-global. `toolBudget()` reuses the measurement `prepareChat` already took of the exact
 chat object it returns (`pre?: Measurement`) — one full template pass per turn is saved (v0.1.1).
 
 ## act() failure handling

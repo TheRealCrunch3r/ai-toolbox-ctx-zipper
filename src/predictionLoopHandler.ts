@@ -249,7 +249,13 @@ export async function handlePredictionLoop(ctl: LoopHandlerControllerPort) {
     // Anything else is unexpected: surface it rather than swallow it.
     throw error;
   } finally {
-    session?.[Symbol.dispose]();
+    // Disposal is cleanup only: if this experimental surface throws, the throw would REPLACE a
+    // successful reply with a crash. Log it and move on.
+    try {
+      session?.[Symbol.dispose]();
+    } catch (disposeError) {
+      console.log("[CtxZipper][diag] session dispose failed:", disposeError instanceof Error ? disposeError.message : String(disposeError));
+    }
   }
 }
 
@@ -266,6 +272,9 @@ export async function handlePredictionLoop(ctl: LoopHandlerControllerPort) {
 // (many rounds of thinking plus tool calls), so the percentage alone can never drop it below this.
 const RESERVE_FLOOR_TOKENS = 8000;
 
+/** Tool budget for sources whose window cannot be measured (non-LLM handles, degraded measurement). */
+const UNMEASURED_TOOL_BUDGET_TOKENS = 4000;
+
 /**
  * The model-aware part is deliberate and modest: the reserve scales with the model's OWN window (limit)
  * and its share is user-configurable via `toolReservePercent`, because models differ measurably in how
@@ -277,7 +286,7 @@ const RESERVE_FLOOR_TOKENS = 8000;
  */
 async function toolBudget(source: TokenSource, chat: Chat, pre?: Measurement, reservePercent = 25): Promise<number> {
   if (!isLLM(source)) {
-    return 4000;
+    return UNMEASURED_TOOL_BUDGET_TOKENS;
   }
   // The reserve has to cover the model's whole reply, and an agentic reply is many rounds of thinking
   // plus tool calls, not one paragraph. Too thin and the model runs out of room mid-tool-call, truncating
@@ -287,6 +296,12 @@ async function toolBudget(source: TokenSource, chat: Chat, pre?: Measurement, re
   // full applyPromptTemplate + countTokens pass for identical numbers. Only the degraded path
   // (compaction threw, no ctx travels) pays for a fresh measurement.
   const { used, limit } = pre ?? (await measure(source, chat));
+  // A degraded measurement {0,0} is not "an empty window": limit-used-reserve would be 0 and capTools
+  // would then replace EVERY tool result with its truncation notice over one transient engine wobble.
+  // Unmeasurable means "unknown", so fall back to the same default a non-LLM source gets.
+  if (limit === 0 && used === 0) {
+    return UNMEASURED_TOOL_BUDGET_TOKENS;
+  }
   const share = Math.min(Math.max(reservePercent, 5), 50) / 100;
   const reserve = Math.max(RESERVE_FLOOR_TOKENS, Math.floor(limit * share));
   return Math.max(0, limit - used - reserve);
@@ -412,19 +427,23 @@ async function prepareChat(
   const before = await measure(source, candidate, toolDefinitions);
   // Item 6: a persisted engine-side template failure disables the trigger silently — surface it every
   // third consecutive failure so "compacting blind" is never invisible (noisy over silent).
-  if (shouldWarnMeasureDegraded()) {
+  // The degraded {0,0} measurement makes the trigger unevaluable (0 <= 0 is always true), so compaction
+  // is SKIPPED, not "running on the chunk budget only" — the warning has to say what actually happens,
+  // otherwise it promises a safety net that is not there. Compact-on-blind was deliberately rejected:
+  // with no fill figure every post would look like a full window and re-summarize endlessly.
+  if (shouldWarnMeasureDegraded(source)) {
     const warn = showStatus
       ? ctl.createContentBlock({ includeInContext: false, style: { type: "customLabel", label: "Context", color: "orange" } })
       : undefined;
     warn?.appendText(
-      "Measurement degraded — compaction is running on the chunk budget only (context fill unknown)."
+      "Measurement degraded — compaction is DISABLED until measurement recovers (context fill unknown; an overflow would still be reported)."
     );
     console.log("[CtxZipper][diag] measure() has failed consecutively; trigger heuristic disabled until it recovers.");
   }
   // Accurate-count part 2: schema-blind streak — the template refused the tool definitions and the
   // figure under-reports what is really sent. Same cadence doctrine as the failure warning above:
   // refusals are per-template facts that persist across turns, so warn every third one, never silent.
-  if (shouldWarnSchemaBlind()) {
+  if (shouldWarnSchemaBlind(source)) {
     const warn = showStatus
       ? ctl.createContentBlock({ includeInContext: false, style: { type: "customLabel", label: "Context", color: "orange" } })
       : undefined;
@@ -432,7 +451,7 @@ async function prepareChat(
       "Context measured WITHOUT tool schemas — the chat template refused them, so these figures under-report what is really sent."
     );
     console.log(
-      "[CtxZipper][diag] schema-blind measurement x" + getConsecutiveSchemaBlindFailures() +
+      "[CtxZipper][diag] schema-blind measurement x" + getConsecutiveSchemaBlindFailures(source) +
         ": template refuses tool definitions; figures exclude the schema payload until rendering recovers.",
     );
   }
@@ -799,6 +818,9 @@ async function runPrediction(
           return;
         case "reasoning":
           reasoning ??= ctl.createContentBlock({ style: { type: "thinking" } });
+          // Reasoning text is visible output too: without marking it, a drop before the first text
+          // fragment would look "nothing shown" and the retry would duplicate the thinking block.
+          if (fragment.content.length > 0) emitted = true;
           reasoning.appendText(fragment.content);
           return;
         default:
@@ -826,6 +848,8 @@ async function runPrediction(
           name: request.name,
           parameters: request.arguments ?? {},
         });
+        // A rendered tool request is visible output: a later drop must not retry into a duplicate card.
+        emitted = true;
         // Defensive by design: the prediction-loop surface is still experimental in LM Studio, and
         // a throw inside this callback would kill the whole reply over a missing status step. The
         // card-less behaviour of before is the fallback; an error here must not become a crash.
@@ -849,6 +873,8 @@ async function runPrediction(
             toolCallRequestId: result.toolCallId,
             content: String(result.content),
           });
+          // A rendered tool result is visible output too — same retry-duplication rule as above.
+          emitted = true;
           // Close the status opened when this request was seen. A result proves the call ran; the
           // SDK's ToolCallResult carries no error flag on this surface, so "succeeded" marks
           // completion — a failed tool still reports its own error text in the content above.
@@ -898,6 +924,17 @@ async function runPrediction(
     // Brief pause: a host wobble that drops the socket usually needs a moment to settle, and acting
     // immediately would just hit it again while it is still down.
     await new Promise(resolve => setTimeout(resolve, 750));
+    // The first attempt may have opened tool-status cards before the drop. Close them out and forget
+    // them so the retry starts from clean card state instead of leaving orphaned "callingTool" cards
+    // that never receive a result.
+    for (const pending of toolStatuses.values()) {
+      try {
+        pending.status.addWarning("Connection dropped before the tool result arrived — retrying the reply.");
+      } catch {
+        // Card surface is experimental; a failing annotation must never block the retry.
+      }
+    }
+    toolStatuses.clear();
     try {
       // Same audited boundary cast as the first attempt above (see ToolPort note).
       await source.act(chat, tools as unknown as Parameters<typeof source.act>[1], actOptions);
