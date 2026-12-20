@@ -387,6 +387,41 @@ describe("act() failure handling", () => {
     expect(errorStatuses).toHaveLength(1);
     expect(errorStatuses[0]?.initial.text).toMatch(/malformed tool call/i);
   });
+
+  // Live regression (20.12 09:30): engine CUDA fault -> predict fetch "terminated"
+  // (name=Error, no "Generation failed:" prefix) after 3856 fragments were emitted.
+  // runPrediction correctly rethrows (retry would duplicate visible output); before the
+  // isTerminatedError branch this fell through to `throw error` and the host showed a
+  // raw stack trace. Now it must be phrased and swallowed, with no retry.
+  it("a bare 'terminated' transport error after visible output is phrased and swallowed", async () => {
+    const world = makeWorld({
+      tools: [fakeTool("alpha")],
+      act: async opts => {
+        opts.onPredictionFragment?.(fragment("partial answer"));
+        throw errorNamed("TypeError", "terminated");
+      },
+    });
+    await expect(handlePredictionLoop(world.ctl)).resolves.toBeUndefined();
+    expect(world.actCalls).toBe(1);
+    const errorStatuses = world.statuses.filter(s => s.initial.status === "error");
+    expect(errorStatuses).toHaveLength(1);
+    expect(errorStatuses[0]?.initial.text).toMatch(/terminated mid-reply/i);
+  });
+
+  it("a 'terminated' error before anything was shown retries once and recovers", async () => {
+    const world = makeWorld({
+      tools: [fakeTool("alpha")],
+      act: async (_opts, callIndex) => {
+        if (callIndex === 1) {
+          throw new Error("terminated");
+        }
+        return { content: "done" };
+      },
+    });
+    await expect(handlePredictionLoop(world.ctl)).resolves.toBeUndefined();
+    expect(world.actCalls).toBe(2);
+    expect(world.statuses.filter(s => s.initial.status === "error")).toHaveLength(0);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -464,21 +499,25 @@ describe("stats footer (showStats)", () => {
   it("emits a done footer status when showStats is true", async () => {
     const world = makeWorld({ config: { showStats: true } });
     await expect(handlePredictionLoop(world.ctl)).resolves.toBeUndefined();
-    const footers = world.statuses.filter(
-      s => s.final !== undefined && s.final.status === "done"
-    );
+    // Single-state footer: created directly as "done" — no waiting -> done transition,
+    // so the footer never renders twice per reply.
+    const footers = world.statuses.filter(s => s.initial.status === "done");
     expect(footers).toHaveLength(1);
-    const text = footers[0]?.final?.text;
+    const text = footers[0]?.initial?.text;
     expect(typeof text).toBe("string");
-    expect((text as string).length).toBeGreaterThan(0);
+    expect(text.length).toBeGreaterThan(0);
     expect(text).not.toContain("gathering stats");
+    expect(footers[0]?.final).toBeUndefined();
+    expect(
+      world.statuses.some(s => s.initial.status === "waiting" || s.initial.text.includes("gathering stats")),
+    ).toBe(false);
   });
 
   it("emits no footer status when showStats is false", async () => {
     const world = makeWorld();
     await expect(handlePredictionLoop(world.ctl)).resolves.toBeUndefined();
     const footers = world.statuses.filter(
-      s => s.final !== undefined && s.final.status === "done"
+      s => s.initial.status === "done" || s.final?.status === "done",
     );
     expect(footers).toHaveLength(0);
   });

@@ -217,6 +217,26 @@ export async function handlePredictionLoop(ctl: LoopHandlerControllerPort) {
       return;
     }
 
+    // A terminated predict fetch has no "Generation failed:" prefix to catch it on: the SDK
+    // surfaces undici's Fetch.terminate as a bare Error("terminated") (observed live 20.12
+    // 09:30, name=Error, emitted=true — the engine had already died with a CUDA fault, so
+    // runPrediction correctly refused to retry over visible output). Without this branch it
+    // fell through to `throw error` and the host showed the raw stack trace as
+    // "Failed to send message". The abort guard above already owns user stops, so reaching
+    // here means the transport died underneath us, not that the user cancelled.
+    if (isTerminatedError(error)) {
+      ctl.debug("Predict fetch terminated mid-reply:", message);
+      console.log("[CtxZipper][diag] Terminated: " + String(message).slice(0, 300));
+      ctl.createStatus({
+        status: "error",
+        text:
+          "The model connection terminated mid-reply — the engine stopped the generation " +
+          "(for example a GPU/engine fault on LM Studio's side, not a context overflow). " +
+          "The partial reply above is kept; send the message again to continue.",
+      });
+      return;
+    }
+
     if (name === "ToolCallRequestError" || /ToolCallRequest/.test(message)) {
       ctl.debug("Malformed tool call from the model:", message);
       console.log("[CtxZipper][diag] MalformedToolCall: " + String(message).slice(0, 300));
@@ -524,8 +544,16 @@ async function prepareChat(
   // showStatus like everything else here — with the toggle off, announce is undefined and this is inert.
   let spinnerFrame = 0;
   let progressText = "Compacting context…";
-  const renderAnnounce = () =>
-    announce?.replaceText(`${SPINNER_FRAMES[spinnerFrame % SPINNER_FRAMES.length]} ${progressText}`);
+  // Dedupe: every replaceText is a host re-render of the block, so an unchanged string
+  // (onProgress repeating the same progress text) must not re-fire it. The timer still
+  // advances the glyph, which changes the string and re-renders as intended.
+  let lastRendered: string | undefined;
+  const renderAnnounce = () => {
+    const next = `${SPINNER_FRAMES[spinnerFrame % SPINNER_FRAMES.length]} ${progressText}`;
+    if (next === lastRendered) return;
+    lastRendered = next;
+    announce?.replaceText(next);
+  };
   const spinnerTimer = announce ? setInterval(() => { spinnerFrame += 1; renderAnnounce(); }, 150) : undefined;
   const stopSpinner = () => { if (spinnerTimer !== undefined) clearInterval(spinnerTimer); };
 
@@ -993,6 +1021,19 @@ function isOverflowError(error: unknown): boolean {
 }
 
 /**
+ * The undici Fetch.terminate surface: a predict request killed underneath the loop
+ * (engine fault, channel error) comes back as a bare "terminated" — name Error or
+ * TypeError depending on where the SDK re-wraps it, and sometimes inside a boxed,
+ * multi-line message — with no "Generation failed:" prefix. Matching the word anywhere
+ * in the message is deliberate: the observed live message was not a clean one-liner.
+ * Only consulted after the abort guard, so a user stop never reaches here.
+ */
+function isTerminatedError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /terminated/i.test(message);
+}
+
+/**
  * Normalizes a cancellation into an error the SDK's wrapper recognizes as a clean abort. It logs
  * "Generation failed" for any rejection whose name is not exactly "AbortError", and parts of the SDK
  * raise plain Error("Operation aborted") — so without this, a stop clicked mid-compaction would land
@@ -1055,7 +1096,10 @@ function emitStatsFooter(
     // One thin separator for everything — " | " mixed with the inner "·" looked busy; a single
     // style reads as one strip, not a list. (No space-padding: proportional font makes alignment unreliable.)
     const line = `${statsMark(pct)} ${parts.join(" · ")}`.trim();
-    ctl.createStatus({ status: "waiting", text: "gathering stats…" }).setState({ status: "done", text: line });
+    // Single-state on purpose: a waiting -> done transition renders this step twice per reply, and
+    // every extra host render of the footer is a chance for the chat pane to reflow. The line is
+    // fully computed above, so there is no intermediate state worth showing.
+    ctl.createStatus({ status: "done", text: line });
   } catch (error) {
     // The footer is strictly cosmetic. A content-block API surprise (this surface is experimental)
     // must degrade to no footer, never kill a reply that has already been delivered.
