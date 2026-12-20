@@ -149,11 +149,25 @@ export async function handlePredictionLoop(ctl: LoopHandlerControllerPort) {
   // counts the bare conversation exactly as before, with no schema figure claimed.
   const toolDefinitions = buildToolDefinitions(tools);
 
-  // Slash commands (/compact /compress /usage): answered LOCALLY — the report block is the answer,
+  // Commands (#compact #compress #usage): answered LOCALLY — the report block is the answer,
   // no model call, no measurement relay, no stats footer. Detection runs here, after the session is
   // open, so command-mode prep still measures schema-aware (the session already exists — no extra
   // cost); only the most recent USER message can carry a command, so prose never fires it.
   const command = detectCommand(history.getMessagesArray());
+  if (command === undefined) {
+    // Diagnostic: leave evidence in the log for command-like first words that did NOT match —
+    // a typo, an unknown prefix, or a surface mangling the message all show up here instead of silence.
+    const probe = history.getMessagesArray();
+    for (let i = probe.length - 1; i >= 0; i -= 1) {
+      const probeMessage = probe[i];
+      if (probeMessage.getRole() !== "user") continue;
+      const firstWord = probeMessage.getText().trim().split(/\s+/)[0] ?? "";
+      if (firstWord.startsWith("#")) {
+        console.error("[CtxZipper][diag] command-like first word not recognized: " + firstWord);
+      }
+      break;
+    }
+  }
 
   // What actually goes to the window this round, decided and measured HERE (after the session is open)
   // so every measurement below can include the real schema payload where definitions exist.
@@ -361,13 +375,13 @@ function formatKiB(bytes: number): string {
 interface PreparedChat {
   chat: Chat;
   ctx?: Measurement;
-  /** Forced-pass result, present ONLY when prepareChat ran in "force" mode — the /compact report is
+  /** Forced-pass result, present ONLY when prepareChat ran in "force" mode — the #compact report is
    *  built from it, never guessed. Reply and usage passes leave it undefined. */
   outcome?: CompactionOutcome;
 }
 
-/** How prepareChat treats this round: a normal reply, a read-only /usage report, or a forced
- *  /compact pass that runs the pipeline even below the trigger. */
+/** How prepareChat treats this round: a normal reply, a read-only #usage report, or a forced
+ *  #compact pass that runs the pipeline even below the trigger. */
 type PreparedMode = "reply" | "usage" | "force";
 
 /** `toolDefinitions` carries the session's schema payload (accurate-count part 2) into every
@@ -386,7 +400,7 @@ async function prepareChat(
   const showStatus = config.get<boolean>("showStatus");
   const maxPinChars = config.get<number>("maxPinChars");
   const archiving = vaultPath !== "";
-  // The outcome object exists ONLY for forced passes (/compact /compress): the command report is built
+  // The outcome object exists ONLY for forced passes (#compact #compress): the command report is built
   // from it, never guessed. Reply and usage passes leave it undefined, so no normal round pays for it.
   const forced = (outcome: CompactionOutcome): CompactionOutcome | undefined =>
     mode === "force" ? outcome : undefined;
@@ -507,12 +521,12 @@ async function prepareChat(
     );
   }
 
-  // /usage reports the window exactly as prep leaves it — this command never compacts, so the trigger
+  // #usage reports the window exactly as prep leaves it — this command never compacts, so the trigger
   // gate below is never reached; a real reply would compact first when over the trigger.
   if (mode === "usage") {
     return { chat: candidate, ctx: before };
   }
-  // A forced pass (/compact /compress) runs the pipeline even below the trigger: the user's typed
+  // A forced pass (#compact #compress) runs the pipeline even below the trigger: the user's typed
   // command IS the decision to compact now, so the economy gate yields to explicit intent. The
   // empty-delta guard below still holds (that one is a correctness invariant — re-summarizing nothing
   // is the self-merge bug); the delta floor does not, since the user explicitly asked for this pass.
@@ -827,15 +841,15 @@ async function emitCommandReply(
       await buildUsageReport(
         vaultPath,
         prepared.ctx,
-        "/usage — context usage, measured this round (no model call was made)",
+        "#usage — context usage, measured this round (no model call was made)",
         "measured now — this command applies no compaction; a real reply compacts first when over the trigger",
-        "/usage Usage query failed — no fill figure was measured this round; nothing here can be trusted.",
+        "#usage Usage query failed — no fill figure was measured this round; nothing here can be trusted.",
       ),
     );
   } else {
     block.appendText(buildCompactReport(prepared.outcome));
   }
-  console.log(`[CtxZipper][diag] reply (${replyTag}): /${command} answered locally — no model call, no stats footer`);
+  console.log(`[CtxZipper][diag] reply (${replyTag}): #${command} answered locally — no model call, no stats footer`);
 }
 
 async function runPrediction(

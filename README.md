@@ -19,7 +19,7 @@
 - **Attachment fact-sheets + `get_context_usage`** — every attachment is distilled into verbatim facts (numbers, paths, identifiers) at first encounter and cached by content hash; after compaction the model still gets those facts, and can ask the plugin how full its window actually is.
 - **Structured state + never-refetched telemetry** — consolidated notes keep decisions/paths/open questions, and the plugin measures which offloaded content actually came back.
 - **Empirical tuning out of the box** — configurable tool-budget reserve (`toolReservePercent`) plus a rolling compaction-outcome log (JSONL) so thresholds are calibrated per model from real numbers; ambient braille dial shows summarize progress live on the banner.
-- **Slash commands (`/compact` `/compress` `/usage`)** — forced compaction on demand and a measured window report, both answered locally with no model call: every figure is measured this round or an honest refusal, never a guess.
+- **Hashtag commands (`#compact` `#compress` `#usage`)** — forced compaction on demand and a measured window report, both answered locally with no model call: every figure is measured this round or an honest refusal, never a guess.
 
 ## Role in the setup
 
@@ -111,4 +111,4 @@ Gate discipline lives in this repo: typecheck · lint · build · vitest (22 fil
 
 ## Release notes
 
-Version history → [RELEASE_NOTES.md](RELEASE_NOTES.md) · detailed log in Keep-a-Changelog format → [CHANGELOG.md](CHANGELOG.md). Latest: **v0.1.5** (20.12) — terminated predict errors phrased as engine-stop status + transient footer renders cut (`ed4ec20`), tool-less replies route reasoning like the act() path, perf wave 3 (memos, batched writes, bounded caches, watermark sidecar, cache telemetry), and slash commands `/compact` `/compress` `/usage` — answered locally, no model call. The v0.1.4 line carried the external-audit defect wave plus the perf waves. Full detail → CHANGELOG.md.
+Version history → [RELEASE_NOTES.md](RELEASE_NOTES.md) · detailed log in Keep-a-Changelog format → [CHANGELOG.md](CHANGELOG.md). Latest: **v0.1.5** (20.12) — terminated predict errors phrased as engine-stop status + transient footer renders cut (`ed4ec20`), tool-less replies route reasoning like the act() path, perf wave 3 (memos, batched writes, bounded caches, watermark sidecar, cache telemetry), and hashtag commands `#compact` `#compress` `#usage` — answered locally, no model call. The v0.1.4 line carried the external-audit defect wave plus the perf waves. Full detail → CHANGELOG.md.

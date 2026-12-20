@@ -1,6 +1,6 @@
 /**
  * Item P1b — `get_context_usage`: the model's own query into how full its window is right now, plus
- * the /usage slash command's human-facing report — both ride one builder, so the two can never drift.
+ * the #usage command's human-facing report — both ride one builder, so the two can never drift.
  *
  * Parity with rootmonster/context-compressor's `/compress` + `/usage` surface, adapted to our design:
  * their README explains the ring-vs-prompt discrepancy to humans; ours answers a concrete question —
@@ -59,7 +59,7 @@ async function archiveStats(vaultPath: string): Promise<{ count: number; bytes: 
 }
 
 /**
- * Builds the usage report shared by the get_context_usage tool and the /usage slash command.
+ * Builds the usage report shared by the get_context_usage tool and the #usage command.
  * `header` names the source; `fillNote` states what the prompt figure means FOR THAT CALLER — the
  * tool's figure is the post-compaction one that shaped the reply, the command's is measured now with
  * no compaction applied; `failNote` is the honest string a broken query degrades to. The archive and

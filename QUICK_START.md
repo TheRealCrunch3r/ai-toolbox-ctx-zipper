@@ -42,14 +42,14 @@ Since 11.12 every field is **global/app-wide**: one value across all chats and r
 
 Full pre-GO checklist → [DOCUMENTATION.md](DOCUMENTATION.md#verification-checklist-before-go-for-two-plugin-operation).
 
-## Slash commands (local, no model call)
+## Hashtag commands (local, no model call)
 
 Type one as the first word of your most recent message:
 
 | Command | What it does |
 |---|---|
-| `/compact` (alias `/compress`) | Forced compaction — the full pipeline runs even below `triggerPercent`; the report shows measured tokens before → after, or the honest reason nothing could be cut. |
-| `/usage` | Reports the measured window fill (used / limit, %), archive and recall availability, and compaction history — no compaction is applied. |
+| `#compact` (alias `#compress`) | Forced compaction — the full pipeline runs even below `triggerPercent`; the report shows measured tokens before → after, or the honest reason nothing could be cut. |
+| `#usage` | Reports the measured window fill (used / limit, %), archive and recall availability, and compaction history — no compaction is applied. |
 
 Both answers are local: one Context-labelled block, no prediction, no stats footer; unmeasured figures are stated, never invented. No new settings fields.
 

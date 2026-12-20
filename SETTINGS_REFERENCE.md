@@ -35,9 +35,9 @@ help texts may be reworded.
 | `showStats` | boolean | **true** | **true** | One small footer line under every model reply: context usage (used/window, percent) + generation speed; reply length in tokens and time-to-first-token ride along. Label turns amber near 85% of the window, red past ~95%. |
 | `maxPinChars` | int (chars) | **4000** (~1000 tokens) | optional | Budget for the verbatim pin channel: any line starting with `📌 PIN:` is harvested into a per-conversation store and injected between the memory note and the compressed state, byte-exact — no summary call ever touches it. Oldest pins evict first when the budget is exceeded (with a diag line). Raise for more standing rules; lower to keep compaction output leaner. |
 
-## Slash commands (no new config fields)
+## Hashtag commands (no new config fields)
 
-`/compact` `/compress` `/usage` ride entirely on the fields above — the forced pass uses `keepRecentTokens` and keeps the empty-delta guard, the usage report reuses this round's measurement — and they add **no settings surface**: config keys are a persisted contract (ARCH rule 2). Behavior detail → [QUICK_START.md](QUICK_START.md) and [DOCUMENTATION.md](DOCUMENTATION.md).
+`#compact` `#compress` `#usage` ride entirely on the fields above — the forced pass uses `keepRecentTokens` and keeps the empty-delta guard, the usage report reuses this round's measurement — and they add **no settings surface**: config keys are a persisted contract (ARCH rule 2). Behavior detail → [QUICK_START.md](QUICK_START.md) and [DOCUMENTATION.md](DOCUMENTATION.md).
 
 ## Recommended preset (verified reference setup)
 

@@ -19,7 +19,7 @@ Terms used across the ctx-zipper docs and server logs. Behavior details → [DOC
 | **Reserve** | Trigger head-room above the measured prompt: `max(8k tokens, 25 % of window)`. Since part 2 (13.12) the measurement includes the offered tool schemas exactly, so the reserve guards the reply size — raise it only while a schema-blind warning is active. |
 | **Schema-blind measurement** | State where the chat template refuses the offered tool definitions (`Measurement.schema.included=false`): the bare conversation is counted as fallback (trigger heuristic stays alive) and every figure under-reports what is really sent — orange status warning every third consecutive refusal, diag line, `get_context_usage` honesty marker; first counted render clears the streak. |
 | **Observer mode vs in-place** | ai_toolbox's ContextGuard only observes and warns; ctx-zipper rewrites what actually reaches the model ("continue after the gun"). UI always shows every message either way. |
-| **Slash commands** (`/compact` `/compress` `/usage`) | Typed as the first word of the most recent user message; answered locally — no model call, no stats footer. `/compact` forces the full pipeline even below `triggerPercent` and reports measured tokens before → after or the honest skip reason; `/usage` reports the measured window fill, archive/recall availability and compaction history without compacting. No new config fields. |
+| **Hashtag commands** (`#compact` `#compress` `#usage`) | Typed as the first word of the most recent user message; answered locally — no model call, no stats footer. `#compact` forces the full pipeline even below `triggerPercent` and reports measured tokens before → after or the honest skip reason; `#usage` reports the measured window fill, archive/recall availability and compaction history without compacting. No new config fields. |
 
 ## Store & retention terms
 
@@ -39,7 +39,7 @@ Terms used across the ctx-zipper docs and server logs. Behavior details → [DOC
 
 | Stamp | Meaning |
 |---|---|
-| **v0.1.5** (2026-12-20) | Terminated predict errors phrased + transient footer renders cut (`ed4ec20`); tool-less replies route reasoning like the act() path (deliberation tags, delimiter leak dropped, port honesty); perf wave 3 (memos, batched writes, bounded caches, watermark sidecar, cache telemetry); slash commands `/compact` `/compress` `/usage` — answered locally, no model call. Current release (`package.json` at 0.1.5; `.VERSION` updated; manifest rev 2). |
+| **v0.1.5** (2026-12-20) | Terminated predict errors phrased + transient footer renders cut (`ed4ec20`); tool-less replies route reasoning like the act() path (deliberation tags, delimiter leak dropped, port honesty); perf wave 3 (memos, batched writes, bounded caches, watermark sidecar, cache telemetry); hashtag commands `#compact` `#compress` `#usage` — answered locally, no model call. Current release (`package.json` at 0.1.5; `.VERSION` updated; manifest rev 2). |
 | **v0.1.4** (2026-12-16) | External-audit defect wave (13 fixes incl. atomic shared file stores, retry idempotency, cache-key collision fixes) + perf wave (parallel tokenizer walks, score-before-read rehydration, watermark fast path). Superseded by v0.1.5 — `package.json` was 0.1.4, manifest rev 1. |
 | **v0.1.3** (2026-12-12) | Configurable tool-budget reserve, rolling compaction-outcome log, braille progress dial, `zipper_recall` retrieval tool. |
 | **v0.1.2** (2026-12-05) | Tighter state-document prompts, pinned SDK/loop constraints as comments, prompt-structure contract tests. |

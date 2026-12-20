@@ -1,11 +1,12 @@
 /**
- * Slash commands — the manual surface rootmonster/context-compressor ships (/compress /compact /usage)
- * that the SDK 1.5 act() blocker rules out for AUTO compaction mid-task. A typed command is different:
- * the USER decides, not the engine, so it is always available regardless of rounds or templates.
+ * Commands — the manual surface (#compress #compact #usage) that the SDK 1.5 act() blocker rules out
+ * for AUTO compaction mid-task. A typed command is different: the USER decides, not the engine, so it
+ * is always available regardless of rounds or templates. Only the "#" prefix is a command; a leading
+ * "/" is ordinary prose and never fires anything.
  *
  * Detection is deliberately strict — only the FIRST WORD of the most recent USER message counts,
- * case-insensitive, exact-match against the table below. "let's /compact later" is prose, not a
- * command; "/compaction plan" is a different word; a command buried in an older message was already
+ * case-insensitive, exact-match against the table below. "let's #compact later" is prose, not a
+ * command; "#compaction plan" is a different word; a command buried in an older message was already
  * answered (or never reached the model) and must never re-fire behind a newer message.
  *
  * A command never reaches the model: the handler answers locally with a Context-labelled block
@@ -16,11 +17,15 @@
 /** What the handler can answer locally: a forced compaction, or a usage report. */
 export type SlashCommand = "compact" | "usage";
 
-/** Recognized first words (lowercased). "/compress" is the alias rootmonster made canonical. */
+/**
+ * Recognized first words (lowercased). "#compress" is the canonical compaction alias and "#compact"
+ * the same action under its shorter name; "#usage" reports the window. Only "#" is a command prefix —
+ * a leading "/" is prose and is never recognized.
+ */
 const COMMANDS: ReadonlyMap<string, SlashCommand> = new Map([
-  ["/compact", "compact"],
-  ["/compress", "compact"],
-  ["/usage", "usage"],
+  ["#compact", "compact"],
+  ["#compress", "compact"],
+  ["#usage", "usage"],
 ]);
 
 /** The message surface detection needs — the SDK's ChatMessage answers both, and the test fakes do too. */
@@ -48,7 +53,7 @@ export function detectCommand(messages: Array<CommandMessage>): SlashCommand | u
 }
 
 /**
- * What a forced prep pass achieved. The /compact report is built from this, never from guesses:
+ * What a forced prep pass achieved. The #compact report is built from this, never from guesses:
  * `compacted` says whether the summarize pipeline actually ran; `skipped` names why it did not;
  * the token figures are the measurements this pass already paid for.
  */
@@ -64,34 +69,34 @@ export interface CompactionOutcome {
   stillTooBig?: boolean;
 }
 
-/** The /compact answer. Every line is a measured figure or an explicit refusal — never a guess. */
+/** The #compact answer. Every line is a measured figure or an explicit refusal — never a guess. */
 export function buildCompactReport(outcome: CompactionOutcome | undefined): string {
   if (outcome === undefined || outcome.skipped === "no-tokenizer") {
     return (
-      "/compact — this model handle cannot measure context (generator plugin), so compaction is " +
+      "#compact — this model handle cannot measure context (generator plugin), so compaction is " +
       "unavailable for this chat: compaction needs a tokenizer the engine exposes."
     );
   }
   if (!outcome.compacted) {
     if (outcome.skipped === "empty-delta") {
       return (
-        "/compact — nothing new to compress: no messages arrived since the last compaction, so the " +
+        "#compact — nothing new to compress: no messages arrived since the last compaction, so the " +
         "window already carries the consolidated state. Forcing would re-summarize what is already summarized."
       );
     }
     if (outcome.skipped === "no-split") {
       return (
-        "/compact — no safe cut point found: every candidate cut would orphan a tool result from its " +
+        "#compact — no safe cut point found: every candidate cut would orphan a tool result from its " +
         "request, so nothing could be compacted without breaking tool pairing."
       );
     }
     if (outcome.skipped === "failed") {
       return (
-        "/compact — compaction failed this round; the next real reply will send the full history instead " +
+        "#compact — compaction failed this round; the next real reply will send the full history instead " +
         "(the error is in the dev console; the red status line above carries it when status is on)."
       );
     }
-    return "/compact — nothing could be compacted this round.";
+    return "#compact — nothing could be compacted this round.";
   }
   const figures =
     outcome.tokensBefore !== undefined && outcome.tokensAfter !== undefined
@@ -99,12 +104,12 @@ export function buildCompactReport(outcome: CompactionOutcome | undefined): stri
       : "";
   if (outcome.stillTooBig) {
     return (
-      `/compact — forced compaction ran, but the window still exceeds its limit.${figures} The recent ` +
+      `#compact — forced compaction ran, but the window still exceeds its limit.${figures} The recent ` +
       'messages kept verbatim are too large on their own — lower "Recent context kept verbatim", or ask the tools for less output.'
     );
   }
   return (
-    `/compact — forced compaction ran.${figures} The next reply carries the consolidated state instead ` +
+    `#compact — forced compaction ran.${figures} The next reply carries the consolidated state instead ` +
     "of the summarized history."
   );
 }

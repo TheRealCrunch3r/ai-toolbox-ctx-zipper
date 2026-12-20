@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+- **Command prefix switched from `/` to `#`** (`src/commands.ts`): the command table now recognises `#compact`, `#compress` and `#usage` only. LM Studio treats a leading `/` specially in some chat surfaces, so the hashtag prefix fires unambiguously everywhere. Detection rules are unchanged (first word of the most recent user message, case-insensitive); `predictionLoopHandler.ts` logs a near-miss diagnostic for any command-like first word that did not match.
+
 ## [0.1.5] - 2026-12-20 (arc: Added: slash commands /compact /compress /usage (20.12.2026)
 
 ### Added

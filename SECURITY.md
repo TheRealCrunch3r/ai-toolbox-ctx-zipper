@@ -28,7 +28,7 @@ Everything else stays in memory. No network calls: measurement runs through the 
 - The verbatim archive contains **everything you ever said** in compacted chats — including secrets pasted into prompts. If that bothers you: leave `vaultPath` empty and treat the plugin data area as sensitive; there is currently no automatic redaction.
 - `startToolUseSession` passes foreign tools through at runtime (experimental SDK API). The trust boundary is the tool provider (e.g. ai_toolbox), not ctx-zipper — audit whatever supplies your tools.
 - The one audited cast to the SDK's non-exported `Tool[]` union (`sdkPort.ts`, two `source.act` boundaries) is commented and pinned by boundary tests; it widens no privileges, it types a known SDK gap.
-- Slash commands (`/compact` `/compress` `/usage`) add no disk or network surface: both reports are answered locally in a user-facing block (`includeInContext: false` — the text never reaches the model), and a forced compaction spends exactly the same summarization model calls the automatic path already makes.
+- Hashtag commands (`#compact` `#compress` `#usage`) add no disk or network surface: both reports are answered locally in a user-facing block (`includeInContext: false` — the text never reaches the model), and a forced compaction spends exactly the same summarization model calls the automatic path already makes.
 
 ## Reporting
 

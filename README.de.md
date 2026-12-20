@@ -19,7 +19,7 @@
 - **Anlagen-Faktenblätter + `get_context_usage`** — jede Anlage wird bei erster Begegnung in wörtliche Fakten (Zahlen, Pfade, Bezeichner) zerlegt und per Content-Hash gecacht; nach der Kompaktierung behält das Modell diese Fakten, und das Plugin beantwortet, wie voll sein Fenster tatsächlich ist.
 - **Strukturierter State + never-refetched Telemetrie** — konsolidierte Notizen bewahren Entscheidungen/Pfade/offene Fragen, und das Plugin misst, welcher ausgelagerte Inhalt tatsächlich zurückkam.
 - **Empirisches Tuning ab Werk** — konfigurierbarer Tool-Budget-Reserve (`toolReservePercent`) plus ein rollierendes Kompaktierungs-Ergebnis-Log (JSONL), damit Schwellen pro Modell aus echten Zahlen kalibriert werden; das Ambient-Braille-Rad zeigt Summarize-Fortschritt live im Banner.
-- **Slash-Befehle (`/compact` `/compress` `/usage`)** — erzwungene Kompaktierung auf Abruf und ein gemessener Fenster-Report, beide lokal beantwortet ohne Modellaufruf: jede Zahl wurde diese Runde gemessen oder ist eine ehrliche Ablehnung — nie eine Schätzung.
+- **Hashtag-Befehle (`#compact` `#compress` `#usage`)** — erzwungene Kompaktierung auf Abruf und ein gemessener Fenster-Report, beide lokal beantwortet ohne Modellaufruf: jede Zahl wurde diese Runde gemessen oder ist eine ehrliche Ablehnung — nie eine Schätzung.
 
 ## Rolle im Setup
 
@@ -90,4 +90,4 @@ Gate-Disziplin liegt in diesem Repo: typecheck · lint · build · vitest (22 Da
 
 ## Versionshinweise
 
-Versionshistorie → [RELEASE_NOTES.md](RELEASE_NOTES.md) · detailliertes Protokoll im Keep-a-Changelog-Format → [CHANGELOG.md](CHANGELOG.md). Neuestes: **v0.1.5** (20.12) — beendete Predict-Abrufe werden als Engine-Stop-Status formuliert (statt roher Stack-Traces) + transiente Footer-Renders gekürzt (`ed4ec20`), toollose Antworten routen Reasoning wie der act()-Pfad, Perf-Welle 3 (Memos, gebatchte Schreibvorgänge, begrenzte Caches, Watermark-Sidecar, Cache-Telemetrie) und Slash-Befehle `/compact` `/compress` `/usage` — lokal beantwortet, ohne Modellaufruf. Die v0.1.4-Linie brachte die Defekt-Welle aus dem externen Audit plus die Perf-Wellen. Vollständige Details → CHANGELOG.md.
+Versionshistorie → [RELEASE_NOTES.md](RELEASE_NOTES.md) · detailliertes Protokoll im Keep-a-Changelog-Format → [CHANGELOG.md](CHANGELOG.md). Neuestes: **v0.1.5** (20.12) — beendete Predict-Abrufe werden als Engine-Stop-Status formuliert (statt roher Stack-Traces) + transiente Footer-Renders gekürzt (`ed4ec20`), toollose Antworten routen Reasoning wie der act()-Pfad, Perf-Welle 3 (Memos, gebatchte Schreibvorgänge, begrenzte Caches, Watermark-Sidecar, Cache-Telemetrie) und Hashtag-Befehle `#compact` `#compress` `#usage` — lokal beantwortet, ohne Modellaufruf. Die v0.1.4-Linie brachte die Defekt-Welle aus dem externen Audit plus die Perf-Wellen. Vollständige Details → CHANGELOG.md.
