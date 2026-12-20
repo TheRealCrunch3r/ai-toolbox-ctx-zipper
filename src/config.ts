@@ -18,8 +18,8 @@ export const configSchematics = createConfigSchematics()
       subtitle:
         "Compaction starts once the conversation has filled this share of the model's context window. " +
         "A lower value keeps prompts lean and answers snappy, at the price of spending more summarization " +
-        "calls; a higher one compacts rarely until it is almost too late. Tool definitions do not count " +
-        "toward the measurement — keep some margin.",
+        "calls; a higher one compacts rarely until it is almost too late. Tool definitions ride into this " +
+        "measurement too — keep some margin when a heavy toolbelt is loaded.",
     },
     0.6,
   )

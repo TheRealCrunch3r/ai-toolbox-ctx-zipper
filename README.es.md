@@ -2,14 +2,14 @@
 <a href="README.md">English</a> · <a href="README.de.md">Deutsch</a> · <b>Español</b> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.zh-TW.md">繁體中文</a><br/>
 <h1>Ctx-Zipper — Compactación de contexto in situ para LLMs locales en LM Studio</h1><hr/>
 <b>La mitad de compactación del setup de dos plugins.</b> `ai_toolbox` provee las herramientas (117); este plugin posee el bucle de predicción y compacta el contexto <b>in situ</b>, para que un chat siga funcionando más allá del muro del límite de contexto.<br/>Compactación reversible · cortes seguros que nunca separan pares de herramientas · resúmenes amigables con la KV-cache — todo local, sin nube.
-<br/><a href="#"><img src="https://img.shields.io/badge/version-v0.1.4-2f80ed?style=plastic" alt="version v0.1.4"/></a> <a href="#operación-solo-este-plugin-solo"><img src="https://img.shields.io/badge/tools-2%20offered-7c3aed?style=plastic" alt="tools 2 ofrecidos — recall y uso en sesiones reales"/></a> <a href="#"><img src="https://img.shields.io/badge/tests-160%20green%20%C2%B7%2017%20suites-3fb950?style=plastic" alt="tests 160 verdes · 17 suites"/></a> <a href="#"><img src="https://img.shields.io/badge/LM%20Studio-plugin-e84393?style=plastic" alt="plugin de LM Studio"/></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/TheRealCrunch3r/ai-toolbox-ctx-zipper?style=plastic" alt="licencia MIT (verificada en vivo desde LICENSE)"/></a> <a href="#"><img src="https://img.shields.io/badge/runtime-Node%20%E2%89%A5%2020-83cd29?style=plastic&logo=node.js" alt="runtime Node ≥ 20"/></a><br/>
+<br/><a href="#"><img src="https://img.shields.io/badge/version-v0.1.5-2f80ed?style=plastic" alt="version v0.1.5"/></a> <a href="#operación-solo-este-plugin-solo"><img src="https://img.shields.io/badge/tools-2%20offered-7c3aed?style=plastic" alt="tools 2 ofrecidos — recall y uso en sesiones reales"/></a> <a href="#"><img src="https://img.shields.io/badge/tests-215%20green%20%C2%B7%2022%20suites-3fb950?style=plastic" alt="tests 215 verdes · 22 suites"/></a> <a href="#"><img src="https://img.shields.io/badge/LM%20Studio-plugin-e84393?style=plastic" alt="plugin de LM Studio"/></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/TheRealCrunch3r/ai-toolbox-ctx-zipper?style=plastic" alt="licencia MIT (verificada en vivo desde LICENSE)"/></a> <a href="#"><img src="https://img.shields.io/badge/runtime-Node%20%E2%89%A5%2020-83cd29?style=plastic&logo=node.js" alt="runtime Node ≥ 20"/></a><br/>
 <b>Documentación:</b> <a href="DOCUMENTATION.md">Documentation</a> · <a href="QUICK_START.md">Quick Start</a> · <a href="ARCHITECTURE.md">Architecture</a> · <a href="SETTINGS_REFERENCE.md">Settings Reference</a> · <a href="CHANGELOG.md">Changelog</a><br/>
 <a href="CONTRIBUTING.md">Contributing</a> · <a href="SECURITY.md">Security</a> · <a href="GLOSSARY.md">Glossary</a><br/>
 <br>
 <b>🚀 Instalación fácil:</b> <code>npm run install-plugin  (lms dev --install -y)</code> O copia la carpeta <b>dist/</b> al directorio de plugins de LM Studio<br/>
 </div>
 
-`v0.1.4` · `160 tests verdes (17 archivos)` · `5 idiomas` · `MIT` · `Node 20+` · companion de [`ai_toolbox` v1.9.27](https://github.com/TheRealCrunch3r/ai-toolbox)
+`v0.1.5` · `215 tests verdes (22 archivos)` · `5 idiomas` · `MIT` · `Node 20+` · companion de [`ai_toolbox` v1.9.27](https://github.com/TheRealCrunch3r/ai-toolbox)
 
 ## Highlights
 
@@ -19,6 +19,7 @@
 - **Hojas de hechos de adjuntos + `get_context_usage`** — cada adjunto se destila en hechos literales (números, rutas, identificadores) al primer encuentro y se cachea por hash de contenido; tras la compactación el modelo conserva esos hechos, y puede preguntarle al plugin qué tan llena está realmente su ventana.
 - **Estado estructurado + telemetría never-refetched** — las notas consolidadas conservan decisiones/rutas/preguntas abiertas, y el plugin mide qué contenido descargado volvió realmente.
 - **Ajuste empírico de fábrica** — reserva configurable del presupuesto de herramientas (`toolReservePercent`) más un log rodante de resultados de compactación (JSONL), para calibrar umbrales por modelo con cifras reales; la rueda braille ambiental muestra el progreso del resumen en vivo en el banner.
+- **Comandos slash (`/compact` `/compress` `/usage`)** — compactación forzada a demanda y un informe medido de la ventana, ambos respondidos localmente sin llamada al modelo: cada cifra está medida esta ronda o es una negativa honesta — nunca una estimación.
 
 ## Rol en el setup
 
@@ -70,9 +71,11 @@ La pipeline mantiene un único orden: **archivar primero, descargar segundo, res
 npm install
 npx lms dev            :: modo dev / instalación
 npm run typecheck      :: tsc --noEmit
+npm run lint           :: eslint src
+npm test               :: vitest — 22 archivos / 215 tests verdes
 ```
 
-Sin canon de pruebas propio: la disciplina de puertas se queda con ai_toolbox.
+La disciplina de puertas vive en este repo: typecheck · lint · build · vitest (22 archivos / 215 tests). El canon de regresión grande entre plugins se queda con ai_toolbox.
 
 ## Checklist de verificación (antes del "GO para operación de dos plugins")
 
@@ -87,4 +90,4 @@ Sin canon de pruebas propio: la disciplina de puertas se queda con ai_toolbox.
 
 ## Notas de versión
 
-Historial de versiones → [RELEASE_NOTES.md](RELEASE_NOTES.md) · registro detallado en formato Keep-a-Changelog → [CHANGELOG.md](CHANGELOG.md). Lo más nuevo: **v0.1.4** — ola de defectos de la auditoría externa de código (13 correcciones/endurecimientos incl. almacenes de archivos atómicos, idempotencia de reintentos y correcciones de colisión de claves de caché) más la ola de rendimiento (recorridos de tokenizador en paralelo, rehidratación con puntaje antes de lectura, ruta rápida de marca de agua en el almacén de archivo). Detalle completo → CHANGELOG.md.
+Historial de versiones → [RELEASE_NOTES.md](RELEASE_NOTES.md) · registro detallado en formato Keep-a-Changelog → [CHANGELOG.md](CHANGELOG.md). Lo más nuevo: **v0.1.5** (20.12) — las predicciones terminadas se formulan como estado de parada del motor (en lugar de trazas de pila crudas) + se reducen los renders transitorios del pie de página (`ed4ec20`), las respuestas sin herramientas rutean el razonamiento como la ruta act(), ola de rendimiento 3 (memos, escrituras por lotes, caches limitados, sidecar de marca de agua, telemetría de caché) y comandos slash `/compact` `/compress` `/usage` — respondidos localmente, sin llamada al modelo. La línea v0.1.4 trajo la ola de defectos de la auditoría externa más las olas de rendimiento. Detalle completo → CHANGELOG.md.

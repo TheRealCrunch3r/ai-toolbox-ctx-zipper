@@ -2,7 +2,7 @@ import { type ChatMessage } from "@lmstudio/sdk";
 import * as fs from "fs/promises";
 import * as os from "os";
 import * as path from "path";
-import { parseJsonObject, withFileLock, writeJsonAtomic } from "./fileStore";
+import { readJsonMemo, withFileLock, writeJsonAtomic } from "./fileStore";
 import { renderTranscript } from "./compaction";
 
 /**
@@ -54,14 +54,12 @@ type StateFile = Record<string, CompactionRecord>;
 
 export async function loadState(dir: string): Promise<StateFile> {
   const file = stateFile(dir);
-  // Shape-guarded parse: a corrupt file (e.g. content `null`) degrades to {} instead of handing back
-  // a value whose `[key]` access throws outside any try/catch downstream.
-  let parsed: Record<string, unknown> | undefined;
-  try {
-    parsed = parseJsonObject(await fs.readFile(file, "utf8"));
-  } catch {
-    parsed = undefined;
-  }
+  // Stat-validated memo (fileStore.readJsonMemo): an unchanged state file skips read+parse entirely —
+  // every post consults this file, and it only changes when a compaction saves. The per-record shape
+  // guard still runs below, and the fresh map keeps saveState's `state[key] = record` away from the
+  // cached parse. A corrupt file (e.g. content `null`) still degrades to {} instead of handing back a
+  // value whose `[key]` access throws outside any try/catch downstream.
+  const parsed = await readJsonMemo(file);
   const state: StateFile = {};
   if (parsed !== undefined) {
     for (const [key, value] of Object.entries(parsed)) {

@@ -1,6 +1,6 @@
 {
   "name": "ai-toolbox-ctx-zipper",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "The compaction half of the two-plugin setup: ai_toolbox provides tools, this plugin owns the prediction loop and compacts context in place.",
   "main": "index.js",
   "scripts": {

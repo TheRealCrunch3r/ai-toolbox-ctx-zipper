@@ -15,7 +15,8 @@ Deep dive into how ctx-zipper compacts a chat in place. User-facing behavior liv
 | `toolCap.ts` | Per-tool reply ceiling (`maxToolResultTokens`) applied **before** the model sees a result — compaction runs ahead of the reply, not inside it |
 | `cache.ts` | Chunk-summary cache keyed by content hash; sealed-chunk keys stay prefix-stable across append-only growth; cache hits suppress repeat model calls (verified: `b2.calls === 0`); keys namespaced by SUMMARIZER_TRANSCRIPT_VERSION (v4, 12.12) so format changes force one clean refill instead of mixed-format merges |
 | `attachmentSheets.ts` | First-encounter fact-sheets for file attachments: verbatim facts (numbers/paths/identifiers) from readable text, hash-addressed cache under `.context-zipper-factsheets`, explicit unextractable markers with reasons; injected between pins and compressed state only for attachments below the compaction cut (P5, 13.12) |
-| `usage.ts` | `get_context_usage` tool — window %, archive/recall figures, last-compaction stats from the outcome log; rides the same recallAttached gate as `zipper_recall`, rebuilt every reply (P1b, 13.12) |
+| `usage.ts` | `get_context_usage` tool + the `/usage` command report — one builder (`buildUsageReport`) serves both callers so the two can never drift; window %, archive/recall figures, last-compaction stats from the outcome log; rides the same recallAttached gate as `zipper_recall`, rebuilt every reply (P1b, 13.12) |
+| `commands.ts` | Slash-command surface: `detectCommand` (first word of the most recent user message only, case-insensitive exact-match table) + `buildCompactReport` — every line a measured figure or an explicit refusal; the /compact report is built from the forced pass's `CompactionOutcome`, never guessed |
 | `sdkPort.ts` | Structural port layer over the SDK — see below |
 
 ## The prediction-loop takeover
@@ -30,6 +31,23 @@ at 128,247 / 130,205 / 131,855 tokens on a 128k-window run.
 Foreign tools are passed through at runtime via `startToolUseSession` (experimental SDK API). A refused
 session degrades to a tool-less reply with a loud status line; a session that opens but offers zero tools
 is flagged, never passed off as success.
+
+## Slash commands (`/compact` `/compress` `/usage`)
+
+Detection runs in the handler right after the session opens (`commands.ts` `detectCommand`): only the
+first word of the most recent **user** message can fire a command — prose never does, and an older
+command never re-fires behind a newer one. `prepareChat` takes a mode (`reply` | `usage` | `force`):
+
+- **usage** measures and returns the window as-is — no trigger gate, no compaction, no prediction.
+- **force** runs the full pipeline even below `triggerPercent` and below the delta floor (the user's
+  typed command is the decision), but the empty-delta guard still holds — a forced pass can never
+  re-summarize nothing. Every outcome rides back as a `CompactionOutcome` object; the report is built
+  from it, never guessed.
+- **reply** is the normal path, untouched.
+
+Command answers go through `emitCommandReply`: one Context-labelled block (`includeInContext: false` —
+user-facing only), no prediction, no measurement-relay write, no stats footer. Both report builders
+degrade to honest strings instead of throwing into the loop.
 
 ## Safe-cut rules (`isSafeCut`)
 
@@ -89,7 +107,7 @@ string; no blind retry on deterministic overflow).
 
 ## Gates & test canon
 
-`npm run typecheck` · `npm run lint` · `npm run build` · `vitest run` — last verified green 16.12.2026:
-**17 files / 160 tests** (per-suite counts via `npm test`; incl. the measurement-relay bridge suite and the two archiveStore watermark pins). The cross-plugin channel since 13.12 is `src/measurementRelay.ts`: every round publishes `{v, measuredUsed, limit, stampMs, schemaIncluded?}` to the plugin data area; ai_toolbox reads it when fresh and falls back to its estimation routine otherwise. Live-verified in LMS on the installed build — incl. the overflow-match fix (server-log evidence, single widened-pattern occurrence in production.js proving the dedupe, clean registration, zero post-install errors). ctx-zipper's own gates are the four commands above.
+`npm run typecheck` · `npm run lint` · `npm run build` · `vitest run` — last verified green 20.12.2026:
+**22 files / 215 tests** (per-suite counts via `npm test`; incl. the measurement-relay bridge suite, the archiveStore watermark pins and the 16 slash-command pins). The cross-plugin channel since 13.12 is `src/measurementRelay.ts`: every round publishes `{v, measuredUsed, limit, stampMs, schemaIncluded?}` to the plugin data area; ai_toolbox reads it when fresh and falls back to its estimation routine otherwise. Live-verified in LMS on the installed build — incl. the overflow-match fix (server-log evidence, single widened-pattern occurrence in production.js proving the dedupe, clean registration, zero post-install errors). ctx-zipper's own gates are the four commands above.
 
 Terms used here are defined in [GLOSSARY.md](GLOSSARY.md).

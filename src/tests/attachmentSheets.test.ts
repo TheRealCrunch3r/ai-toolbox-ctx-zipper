@@ -88,8 +88,9 @@ describe("first-encounter extraction", () => {
     const first = await collectAttachmentSheets(vaultPath, [b64Message("notes.txt", "text/plain", DOC_TEXT)]);
     expect(first.stats.extracted).toBe(1);
 
-    // Simulated restart: a fresh message object, same bytes — the module holds no in-memory state, so the
-    // file-backed cache alone decides. Nothing re-extracts; nothing is rewritten.
+    // Re-encounter in the same process: the process-local memo resolves it without decode, hash or disk
+    // read, while across a real restart the file-backed cache decides again (the memo never survives one).
+    // Nothing re-extracts; nothing is rewritten.
     const second = await collectAttachmentSheets(vaultPath, [b64Message("notes.txt", "text/plain", DOC_TEXT)]);
     expect(second.stats.cached).toBe(1);
     expect(second.stats.extracted).toBe(0);
@@ -157,6 +158,22 @@ describe("cut-scoped injection", () => {
     // No cut known → extraction warms silently, nothing injected.
     const noCut = await collectAttachmentSheets(vaultPath, messages);
     expect(noCut.section).toBeUndefined();
+  });
+
+  it("serves a repeat encounter below the cut from the process memo — identical text, nothing re-read", async () => {
+    const vaultPath = await makeVault();
+    const messages = [b64Message("old.txt", "text/plain", DOC_TEXT)];
+
+    const first = await collectAttachmentSheets(vaultPath, messages, 1);
+    expect(first.stats.extracted).toBe(1);
+
+    // Second pass in the same process: the memo resolves address and text without touching the bytes, and
+    // the injected section is identical — the memo is a shortcut to the same resolved sheet, not a second
+    // source of truth.
+    const second = await collectAttachmentSheets(vaultPath, messages, 1);
+    expect(second.stats.cached).toBe(1);
+    expect(second.stats.extracted).toBe(0);
+    expect(second.section).toBe(first.section);
   });
 });
 

@@ -63,6 +63,15 @@ and compacts in place — and since 13.12 PUBLISHES its measured token figures t
 - `showStats` (default on): one footer line under every reply — context usage % + generation speed; label
   amber near 85% of the window, red past ~95%.
 
+## Slash commands (local, no model call)
+
+Type one as the first word of your most recent message:
+
+- **`/compact`** (alias **`/compress`**) — forced compaction: the full pipeline runs even below `triggerPercent`, because your typed command is the decision. The report shows measured tokens before → after — or the honest reason nothing ran: nothing new to compress (empty delta), no safe cut point, a failed measurement, or a handle that cannot measure at all. The verbatim tail (`keepRecentTokens`) is never touched, and the empty-delta guard still holds, so a forced pass can never re-summarize nothing.
+- **`/usage`** — the measured window fill for this round (used / limit, %), archive and recall availability, and compaction history from the outcome log. This command applies no compaction; a real reply compacts first when over the trigger.
+
+Both answers arrive as one Context-labelled block that never reaches the model (`includeInContext: false`), with no prediction, no relay write and no stats footer. No new settings fields — the commands ride the existing configuration.
+
 ## Verification checklist (before "GO for two-plugin operation")
 
 1. Server log shows `Tool use session: opened=true tools=N` with **N > 0** and N ≈ number of active
@@ -87,4 +96,4 @@ output → phrased for the user and swallowed, never surfaced as raw "Generation
 - Governor semantics alignment: ai_toolbox `contextGuardToolResultCap` ↔ here `maxToolResultTokens`.
 
 ---
-*Gates at last verification (16.12.2026): typecheck ✅ · lint ✅ · build ✅ · vitest 17 files / 160 tests green — incl. live-verified measurement-relay publication in LMS (relay file on disk with a schema-included exact figure).*
+*Gates at last verification (20.12.2026): typecheck ✅ · lint ✅ · build ✅ · vitest 22 files / 215 tests green — incl. live-verified measurement-relay publication in LMS (relay file on disk with a schema-included exact figure).*

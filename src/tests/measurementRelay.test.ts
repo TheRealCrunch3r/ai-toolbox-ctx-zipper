@@ -68,6 +68,17 @@ describe("measurement relay bridge", () => {
     expect(payload.limit).toBe(65536);
   });
 
+  it("recovers on the round after a deleted relay directory — the mkdir memo never strands a write", async () => {
+    const dir = await makeTempDir();
+    setMeasurementRelayDirForTests(dir);
+    await writeMeasurementRelay(measurement({ used: 1000 }));
+    await fs.rm(dir, { recursive: true, force: true }); // the memo still lists this dir as ready
+    await writeMeasurementRelay(measurement({ used: 2000 })); // dir gone: this round is lost, memo cleared
+    await writeMeasurementRelay(measurement({ used: 3000 })); // mkdir runs again, the write lands
+    const payload = await readPayload(measurementRelayPath());
+    expect(payload.measuredUsed).toBe(3000);
+  });
+
   it("never throws on a failing write — the bridge is best-effort by contract", async () => {
     // A file where the directory must be: mkdir fails, write fails, and the promise still resolves.
     const dir = await makeTempDir();

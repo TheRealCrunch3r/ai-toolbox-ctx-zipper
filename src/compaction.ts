@@ -551,7 +551,19 @@ async function chunkBoundaries(
   return groups;
 }
 
-export interface SummarizeOpts { signal: AbortSignal; cache: SummaryCache; chunkTokens?: number; onProgress?: (text: string) => void; }
+export interface SummarizeOpts {
+  signal: AbortSignal;
+  cache: SummaryCache;
+  chunkTokens?: number;
+  /**
+   * The standing consolidated summary to fold in at the end (P2, perf arc 20.12). When present it rides
+   * into ONE mergeStates call together with this pass's partials, replacing the historic two-generation
+   * fold (partials first, then the standing state on top). Additive and optional: omitting it keeps the
+   * original behavior exactly.
+   */
+  priorSummary?: string;
+  onProgress?: (text: string) => void;
+}
 
 // SummarizeOpts/SummarizeResult above are the plugin's public contract; their field names mirror the
 // API consumers already compile against.
@@ -561,7 +573,10 @@ export interface SummarizeResult { summary: string; chunksTotal: number; chunksS
 /**
  * Summarizes from the original messages, never from a previous summary (invariant 4). The per-chunk
  * content-hash cache keeps that affordable: only chunks whose rendered content is new reach the
- * model, so cost tracks new material rather than conversation age.
+ * model, so cost tracks new material rather than conversation age. When the caller carries a standing
+ * summary (`priorSummary`), it folds in with this pass's partials in ONE merge call — invariant 4 still
+ * holds: partials are summarized from the original messages only; the standing state is folded, never
+ * re-summarized.
  */
 export async function summarize(
   engine: TokenSource,
@@ -572,12 +587,17 @@ export async function summarize(
   // path falls through with zero partials into mergePrompt([]) — the handler guards this today, but
   // the exported function must not rely on its caller.
   if (transcript.length === 0) {
-    return { summary: "", chunksTotal: 0, chunksSummarized: 0 };
+    // An empty pass folds to the standing summary untouched — there is no new material to merge with.
+    return { summary: (options.priorSummary ?? "").trim(), chunksTotal: 0, chunksSummarized: 0 };
   }
 
   if (!isLLM(engine)) {
     const summary = await runPrompt(engine, summarizePrompt(renderTranscript(transcript)), options.signal);
-    return { summary, chunksTotal: 1, chunksSummarized: 1 };
+    // Same single-call fold as the chunked path (P2): the standing summary, when present, rides along
+    // in one mergeStates call instead of a second generation at the call site.
+    const prior = options.priorSummary ?? "";
+    const states = prior.trim() !== "" ? [prior, summary] : [summary];
+    return { summary: await mergeStates(engine, states, options.signal), chunksTotal: 1, chunksSummarized: 1 };
   }
 
   // Namespaced cache key: the budget is part of what shaped each rendered chunk, so changing
@@ -585,8 +605,19 @@ export async function summarize(
   // boundary-reshuffled misses. The transcript version rides along for format changes.
   const effectiveChunk = options.chunkTokens ?? CHUNK_TOKENS;
   const keyPrefix = `${SUMMARIZER_TRANSCRIPT_VERSION}:${effectiveChunk}:`;
+
+  // P5 (perf arc 20.12): drop entries from an older transcript version or chunk budget before the
+  // round reads — this round's keys can never HIT them, and keeping them let the cache file grow
+  // across every bump. Best-effort: a failed prune never blocks the round; it retries next time.
+  if (options.cache.pruneStale !== undefined) {
+    await options.cache.pruneStale(keyPrefix).catch(() => undefined);
+  }
+
   const chunks = await chunkBoundaries(engine, transcript, effectiveChunk);
   const partials: Array<string> = [];
+  // P5 (perf arc 20.12): MISS pairs are collected and written as ONE batch instead of one full-file
+  // rewrite per chunk. Caches without setMany keep the exact per-key behavior inside the loop.
+  const pending: Array<[string, string]> = [];
   let summarized = 0;
 
   // Sequential by design (not an oversight): compaction targets a single local model. There is no
@@ -595,29 +626,52 @@ export async function summarize(
   // engine, and every in-flight generation holds its own activation plus KV memory on top of what
   // the live chat already occupies. One call at a time keeps this pass's footprint at exactly one
   // generation; the content-hash cache above removes most repeat calls without any concurrency.
-  for (let position = 0; position < chunks.length; position += 1) {
-    const rendered = renderTranscript(chunks[position]);
-    const key = keyPrefix + hashOf(rendered);
-    const hit = await options.cache.get(key);
-    console.log(`[CtxZipper][diag] chunk-cache ${hit !== undefined ? "HIT" : "MISS"} part ${position + 1}/${chunks.length} key=${key.slice(0, 32)}…`);
-    if (hit !== undefined) {
-      partials.push(hit);
-      continue;
+  try {
+    for (let position = 0; position < chunks.length; position += 1) {
+      const rendered = renderTranscript(chunks[position]);
+      const key = keyPrefix + hashOf(rendered);
+      const hit = await options.cache.get(key);
+      console.log(`[CtxZipper][diag] chunk-cache ${hit !== undefined ? "HIT" : "MISS"} part ${position + 1}/${chunks.length} key=${key.slice(0, 32)}…`);
+      if (hit !== undefined) {
+        partials.push(hit);
+        continue;
+      }
+      options.onProgress?.(`Compacting context… (part ${position + 1}/${chunks.length})`);
+      const partial = await runPrompt(engine, summarizePrompt(rendered), options.signal);
+      if (options.cache.setMany !== undefined) {
+        pending.push([key, partial]);
+      } else {
+        await options.cache.set(key, partial);
+      }
+      partials.push(partial);
+      summarized += 1;
     }
-    options.onProgress?.(`Compacting context… (part ${position + 1}/${chunks.length})`);
-    const partial = await runPrompt(engine, summarizePrompt(rendered), options.signal);
-    await options.cache.set(key, partial);
-    partials.push(partial);
-    summarized += 1;
+  } catch (error) {
+    // Interruption resilience (P5): an abort at chunk k used to leave the first k-1 partials cached.
+    // Persist what completed before the failure so the next round reuses them — best-effort, never
+    // masking the original error.
+    if (pending.length > 0 && options.cache.setMany !== undefined) {
+      await options.cache.setMany(pending).catch(() => undefined);
+    }
+    throw error;
+  }
+  if (pending.length > 0 && options.cache.setMany !== undefined) {
+    await options.cache.setMany(pending);
   }
 
-  if (partials.length === 1) {
-    const [sole] = partials;
-    return { summary: sole, chunksTotal: 1, chunksSummarized: summarized };
+  // P2 (perf arc 20.12): ONE merge call folds this pass's partials — and, when the caller carries one,
+  // the standing consolidated summary. The historic two-generation fold (partials first, then the
+  // standing state on top) spent a whole generation re-densifying a document that was already dense,
+  // and lossy-compressed it twice. mergeStates keeps degenerate cases free: zero present entries yield
+  // "", one passes through untouched, two or more fold through mergePrompt exactly as before. Every
+  // chunk yields exactly one partial, so partials.length === chunks.length and the single-chunk and
+  // multi-chunk returns unify.
+  const prior = options.priorSummary ?? "";
+  const states = prior.trim() !== "" ? [prior, ...partials] : partials;
+  if (states.filter(state => state.trim() !== "").length >= 2) {
+    options.onProgress?.("Merging partial states…");
   }
-
-  options.onProgress?.("Merging partial states…");
-  const summary = await runPrompt(engine, mergePrompt(partials), options.signal);
+  const summary = await mergeStates(engine, states, options.signal);
   return { summary, chunksTotal: chunks.length, chunksSummarized: summarized };
 }
 

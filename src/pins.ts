@@ -1,5 +1,4 @@
-import * as fs from "fs/promises";
-import { parseJsonObject, withFileLock, writeJsonAtomic } from "./fileStore";
+import { readJsonMemo, withFileLock, writeJsonAtomic } from "./fileStore";
 import { hashOf } from "./compaction";
 
 /**
@@ -46,14 +45,11 @@ function pinsFile(dir: string): string {
 const memoryPins = new Map<string, PinRecord>();
 
 async function loadPinFile(dir: string): Promise<PinFile> {
-  // Shape-guarded parse: a corrupt file degrades to {} instead of a value whose `file[key]` access
-  // throws outside any try/catch downstream (JSON.parse of `null` would do exactly that).
-  let parsed: Record<string, unknown> | undefined;
-  try {
-    parsed = parseJsonObject(await fs.readFile(pinsFile(dir), "utf8"));
-  } catch {
-    parsed = undefined;
-  }
+  // Stat-validated memo (fileStore.readJsonMemo): an unchanged pins file skips read+parse entirely —
+  // every post ingests, and the file only changes when pins are harvested or evicted. The fresh map
+  // below keeps ingestPins' top-level `file[key] = record` away from the cached parse; a corrupt file
+  // still degrades to {} instead of a value whose `file[key]` access throws downstream.
+  const parsed = await readJsonMemo(pinsFile(dir));
   const file: PinFile = {};
   if (parsed !== undefined) {
     for (const [key, value] of Object.entries(parsed)) {
@@ -115,7 +111,11 @@ export async function ingestPins(
   // (two chats) would otherwise both load the same old file and the second write would lose the first.
   return withFileLock(pinsFile(dir), async () => {
     const file = await loadPinFile(dir);
-    const record = memoryPins.get(key) ?? file[key] ?? { entries: [] };
+    const fromMemory = memoryPins.get(key);
+    // The disk record is copied before anything below pushes/splices into it: loadPinFile's parse may
+    // be the stat-validated memo entry, and that cached object must stay exactly what the file said
+    // when it was cached — mutating it in place would corrupt the memo for every later hit.
+    const record = fromMemory ?? (file[key] !== undefined ? { ...file[key], entries: [...file[key].entries] } : { entries: [] });
 
     // Entries that reached disk outside this process's memory (another instance, a hand edit) must
     // survive the write-back below — merging by hash keeps the write idempotent.

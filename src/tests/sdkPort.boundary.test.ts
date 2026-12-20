@@ -252,7 +252,6 @@ function makeWorld(opts: WorldOpts = {}): FakeWorld {
         setStyle: (style: unknown) => {
           block.styles.push(style);
         },
-        pipeFrom: async () => undefined,
       };
     },
     // Scope switch (11.12): the handler reads ALL keys through the GLOBAL getter now; both members
@@ -539,9 +538,11 @@ describe("stats footer (showStats)", () => {
       tools: [fakeTool("echo")],
       act: async opts => {
         opts.onRoundStart?.(0); // roundIndex is a required port argument; the handler ignores it
-        opts.onPredictionFragment?.(typed("reasoningStartTag", "", true));
+        // Realistic delimiter content: the host's internal separator text, exactly what must never
+        // reach a visible block. Empty-content fakes would let a leak pass unnoticed.
+        opts.onPredictionFragment?.(typed("reasoningStartTag", "LM_STUDIO_INTERNAL_LSEP_START", true));
         opts.onPredictionFragment?.(typed("reasoning", "inner thought"));
-        opts.onPredictionFragment?.(typed("reasoningEndTag", "", true));
+        opts.onPredictionFragment?.(typed("reasoningEndTag", "LM_STUDIO_INTERNAL_LSEP_END", true));
         opts.onPredictionFragment?.(fragment("visible answer"));
         return { content: "done" };
       },
@@ -563,6 +564,33 @@ describe("stats footer (showStats)", () => {
     expect(world.blocks.flatMap(b => b.texts).join("")).not.toContain("LM_STUDIO_INTERNAL");
   });
 
+  it("the tool-less path routes identically: thinking block for reasoning, delimiters never leak", async () => {
+    // Degraded mode (tool session refused): the reply streams through respond()'s iterator with no
+    // act() involved. It must apply the same fragment routing as the act() path — this is the path
+    // pipeFrom() used to own, which ignored reasoningType and appended everything as plain text.
+    const world = makeWorld({
+      session: "refused",
+      fragments: [
+        typed("reasoningStartTag", "LM_STUDIO_INTERNAL_LSEP_START", true),
+        typed("reasoning", "inner thought"),
+        typed("reasoningEndTag", "LM_STUDIO_INTERNAL_LSEP_END", true),
+        fragment("visible answer"),
+      ],
+    });
+    await expect(handlePredictionLoop(world.ctl)).resolves.toBeUndefined();
+
+    const thinking = world.blocks.find(
+      b => JSON.stringify(b.initial) === JSON.stringify({ type: "thinking" }),
+    );
+    expect(thinking).toBeDefined();
+    expect(thinking?.texts).toEqual(["inner thought"]);
+    expect(thinking?.styles).toEqual([{ type: "thinking", ended: true }]);
+
+    const contentBlock = world.blocks.find(b => b.initial === undefined);
+    expect(contentBlock?.texts).toEqual(["visible answer"]);
+    expect(world.blocks.flatMap(b => b.texts).join("")).not.toContain("LM_STUDIO_INTERNAL");
+  });
+
   it("counts every reasoningType key — structural ones included — into the per-reply histogram", () => {
     const gen = createGenStats();
     gen.track(typed("reasoningStartTag", "", true));
@@ -575,7 +603,7 @@ describe("stats footer (showStats)", () => {
     expect(stats.tokens).toBe(3);
   });
 
-  it("emits one fragment-type histogram diag line per completed reply", async () => {
+  it("emits one histogram diag line per completed reply, tagged to the reply's start line", async () => {
     const world = makeWorld(); // tool-less path; default respond() yields one rt:"none" fragment
     const logs: Array<string> = [];
     const realLog = console.log;
@@ -587,10 +615,18 @@ describe("stats footer (showStats)", () => {
     } finally {
       console.log = realLog;
     }
-    const hist = logs.find(l => l.startsWith("[CtxZipper][diag] fragment types this reply:"));
+    const hist = logs.find(l => l.startsWith("[CtxZipper][diag] fragment types this reply"));
     expect(hist).toBeDefined();
     const line = String(hist);
     expect(JSON.parse(line.slice(line.indexOf("{")))).toEqual({ none: 1 });
+    // The histogram carries the reply's correlation tag, minted at handler start — the host's task
+    // id is unreachable from the handler controller, so this is the plugin-side equivalent that
+    // keeps one reply's lines tieable when replies interleave in the log.
+    const start = logs.find(l => l.startsWith("[CtxZipper][diag] reply ("));
+    expect(start).toBeDefined();
+    const tag = String(start).match(/\[diag\] reply \((\w+)\):/)?.[1];
+    expect(tag).toBeDefined();
+    expect(line).toContain(`(${tag})`);
   });
 });// ---------------------------------------------------------------------------
 // 10. P4 mitigation (owner decision b) — marathon-round observability. True mid-turn compaction is

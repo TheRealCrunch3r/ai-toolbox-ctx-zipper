@@ -17,7 +17,7 @@ import * as fs from "fs/promises";
 import * as os from "os";
 import * as path from "path";
 import { type ChatMessage } from "@lmstudio/sdk";
-import { appendMessages, readStore, MAX_STORE_BYTES } from "../archiveStore";
+import { appendMessages, readStore, resetWatermarksForTest, MAX_STORE_BYTES } from "../archiveStore";
 
 /** Mutable switch read by the mocked stat: while cappedFile is set, stat(cappedFile) reports cappedSize. */
 const capControl = vi.hoisted(() => ({ cappedFile: null as string | null, cappedSize: 0 }));
@@ -163,5 +163,203 @@ describe("archiveStore paused-archive branch", () => {
     expect(back.records).toHaveLength(5);
     expect(back.records.map(record => record.index)).toEqual([0, 1, 2, 3, 4]);
     expect(back.records.map(record => record.seq)).toEqual([1, 2, 3, 4, 5]);
+  });
+});
+
+describe("archiveStore watermark seq regression", () => {
+  let dir: string;
+  let file: string;
+
+  beforeAll(async () => {
+    dir = await fs.mkdtemp(path.join(os.tmpdir(), "ctx-zipper-archive-regress-"));
+    file = path.join(dir, "fp-regress.jsonl");
+  });
+
+  afterAll(async () => {
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+
+  it("a fully dedup-skipped re-append does not regress the watermark: the next fast-path append keeps seq unique and monotonic", async () => {
+    // The saveRecord-retry shape the dedup exists for: the same range is appended twice.
+    const range = [msg("user", "a"), msg("assistant", "b"), msg("user", "c")];
+
+    const first = await appendMessages(file, "fp-regress", range, 0);
+    expect(first.ok).toBe(true);
+    expect(first.appended).toBe(3);
+    expect(first.skipped).toBe(0);
+
+    // Replay of the identical range: baseIndex sits at the watermark → full path → every message skips.
+    // The watermark write below this pass must keep lastSeq at the file's actual max (3), not regress it.
+    const replay = await appendMessages(file, "fp-regress", range, 0);
+    expect(replay.ok).toBe(true);
+    expect(replay.appended).toBe(0);
+    expect(replay.skipped).toBe(3);
+
+    // A strictly higher range now takes the fast path off the watermark. With a regressed lastSeq (0) this
+    // append would compute seq 1 again — duplicating the seqs already stored — instead of seq 4.
+    const next = await appendMessages(file, "fp-regress", [msg("assistant", "d")], 3);
+    expect(next.ok).toBe(true);
+    expect(next.appended).toBe(1);
+    expect(next.skipped).toBe(0);
+
+    const back = await readStore(file);
+    const seqs = back.records.map(record => record.seq);
+    expect(seqs).toEqual([1, 2, 3, 4]);
+    expect(new Set(seqs).size).toBe(seqs.length); // unique — no duplicated seq anywhere
+    expect(back.records.map(record => record.index)).toEqual([0, 1, 2, 3]);
+  });
+});
+
+describe("watermark sidecar (P7)", () => {
+  let dir: string;
+
+  beforeAll(async () => {
+    dir = await fs.mkdtemp(path.join(os.tmpdir(), "ctx-zipper-wm-sidecar-"));
+  });
+
+  afterAll(async () => {
+    resetWatermarksForTest(); // don't leak memo entries into later files in this worker
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+
+  it("writes a sidecar after a completed append, recording the store's exact stat", async () => {
+    const file = path.join(dir, "fp-wm-fields.jsonl");
+    const result = await appendMessages(file, "fp-wm-fields", [msg("user", "q1"), msg("assistant", "a1"), msg("user", "q2")], 0);
+    expect(result.ok).toBe(true);
+
+    // The sidecar path is part of the observable contract: it sits beside the store file and is never
+    // read back as a store (storePath only ever produces `.jsonl`).
+    const sidecar = JSON.parse(await fs.readFile(`${file}.watermark.json`, "utf8")) as {
+      fingerprint: string;
+      version: number;
+      lastAppendedIndex: number;
+      lastSeq: number;
+      storeSize: number;
+      storeMtimeMs: number;
+    };
+    expect(sidecar.fingerprint).toBe("fp-wm-fields");
+    expect(sidecar.version).toBe(1); // STORE_VERSION — a bump must invalidate old sidecars
+    expect(sidecar.lastAppendedIndex).toBe(2);
+    expect(sidecar.lastSeq).toBe(3);
+    const stat = await fs.stat(file);
+    expect(sidecar.storeSize).toBe(stat.size);
+    expect(sidecar.storeMtimeMs).toBe(stat.mtimeMs);
+  });
+
+  it("adoption runs the fast path: the sidecar's watermark — not the file's contents — drives the append", async () => {
+    const file = path.join(dir, "fp-wm-mech.jsonl");
+    await appendMessages(file, "fp-wm-mech", [msg("user", "q1"), msg("assistant", "a1")], 0);
+    // Craft a sidecar whose stat matches the file exactly (so every adoption gate passes) but whose
+    // watermark diverges from the file's real seqs. If adoption happens, the fast path stamps seq 101
+    // off the sidecar; a non-adopted full read would compute seq 3 from the file instead. The divergent
+    // seq is the mechanism probe — production sidecars never diverge.
+    const stat = await fs.stat(file);
+    await fs.writeFile(
+      `${file}.watermark.json`,
+      JSON.stringify({
+        fingerprint: "fp-wm-mech",
+        version: 1,
+        lastAppendedIndex: 1,
+        lastSeq: 100,
+        storeSize: stat.size,
+        storeMtimeMs: stat.mtimeMs,
+      }),
+      "utf8",
+    );
+    resetWatermarksForTest(); // simulate the restart: the memo is gone, the sidecar is all that remains
+
+    const result = await appendMessages(file, "fp-wm-mech", [msg("user", "q2")], 2);
+    expect(result.ok).toBe(true);
+    expect(result.appended).toBe(1);
+
+    const back = await readStore(file);
+    expect(back.records.map(record => record.seq)).toEqual([1, 2, 101]);
+    expect(back.records.map(record => record.index)).toEqual([0, 1, 2]);
+  });
+
+  it("a fresh process adopts the sidecar and continues seq/index correctly across the restart", async () => {
+    const file = path.join(dir, "fp-wm-restart.jsonl");
+    await appendMessages(file, "fp-wm-restart", [msg("user", "q1"), msg("assistant", "a1")], 0);
+    resetWatermarksForTest(); // the memo dies with the "old process"
+
+    const result = await appendMessages(file, "fp-wm-restart", [msg("user", "q2"), msg("assistant", "a2")], 2);
+    expect(result.ok).toBe(true);
+    expect(result.appended).toBe(2);
+
+    const back = await readStore(file);
+    expect(back.truncatedTail).toBe(false);
+    expect(back.records.map(record => record.seq)).toEqual([1, 2, 3, 4]);
+    expect(back.records.map(record => record.index)).toEqual([0, 1, 2, 3]);
+
+    // The sidecar moved with the append — the next restart adopts the higher watermark.
+    const sidecar = JSON.parse(await fs.readFile(`${file}.watermark.json`, "utf8")) as { lastAppendedIndex: number; lastSeq: number };
+    expect(sidecar.lastAppendedIndex).toBe(3);
+    expect(sidecar.lastSeq).toBe(4);
+  });
+
+  it("never adopts a sidecar whose stat no longer matches the store file", async () => {
+    const file = path.join(dir, "fp-wm-tamper.jsonl");
+    await appendMessages(file, "fp-wm-tamper", [msg("user", "q1"), msg("assistant", "a1")], 0);
+    // Something touched the store behind the sidecar's back: a corrupt tail, new size + mtime.
+    await fs.appendFile(file, "half-written remnant\n", "utf8");
+    resetWatermarksForTest();
+
+    const result = await appendMessages(file, "fp-wm-tamper", [msg("user", "q2")], 2);
+    expect(result.ok).toBe(true);
+    expect(result.appended).toBe(1);
+
+    // Adoption was skipped (stat mismatch) → the full read repaired the tail instead of appending
+    // blindly behind the remnant, which would have hidden q2 from every line-at-a-time reader forever.
+    const back = await readStore(file);
+    expect(back.truncatedTail).toBe(false);
+    expect(back.records.map(record => record.text)).toEqual(["q1", "a1", "q2"]);
+    expect(back.records.map(record => record.seq)).toEqual([1, 2, 3]);
+  });
+
+  it("ignores a sidecar from another fingerprint or a foreign format version", async () => {
+    // Foreign fingerprint: the sidecar describes a different conversation's store. Its divergent
+    // lastSeq (100) makes adoption observable — a wrongly-adopted fast path would stamp seq 101.
+    const fileA = path.join(dir, "fp-wm-foreignfp.jsonl");
+    await appendMessages(fileA, "fp-wm-foreignfp", [msg("user", "q1")], 0);
+    const statA = await fs.stat(fileA);
+    await fs.writeFile(
+      `${fileA}.watermark.json`,
+      JSON.stringify({
+        fingerprint: "someone-else",
+        version: 1,
+        lastAppendedIndex: 0,
+        lastSeq: 100,
+        storeSize: statA.size,
+        storeMtimeMs: statA.mtimeMs,
+      }),
+      "utf8",
+    );
+    resetWatermarksForTest();
+    await appendMessages(fileA, "fp-wm-foreignfp", [msg("assistant", "a1")], 1);
+    const backA = await readStore(fileA);
+    expect(backA.records.map(record => record.seq)).toEqual([1, 2]); // full path: seq continues from the file
+    expect(backA.records.map(record => record.index)).toEqual([0, 1]);
+
+    // Foreign version: a sidecar from a future format must not vouch for this store.
+    const fileB = path.join(dir, "fp-wm-foreignver.jsonl");
+    await appendMessages(fileB, "fp-wm-foreignver", [msg("user", "q1")], 0);
+    const statB = await fs.stat(fileB);
+    await fs.writeFile(
+      `${fileB}.watermark.json`,
+      JSON.stringify({
+        fingerprint: "fp-wm-foreignver",
+        version: 999,
+        lastAppendedIndex: 0,
+        lastSeq: 100,
+        storeSize: statB.size,
+        storeMtimeMs: statB.mtimeMs,
+      }),
+      "utf8",
+    );
+    resetWatermarksForTest();
+    await appendMessages(fileB, "fp-wm-foreignver", [msg("assistant", "a1")], 1);
+    const backB = await readStore(fileB);
+    expect(backB.records.map(record => record.seq)).toEqual([1, 2]);
+    expect(backB.records.map(record => record.index)).toEqual([0, 1]);
   });
 });

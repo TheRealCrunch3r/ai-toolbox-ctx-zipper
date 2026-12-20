@@ -19,6 +19,16 @@ export const COUNT_CACHE_LIMIT = 5000;
 
 const cache = new Map<string, Promise<number>>();
 
+/** P8 observability counters — measurement BEFORE any eviction-policy change. The FIFO cap is a guess;
+ *  these numbers say whether real sessions outgrow it healthily (evictions climb, hit rate stays high)
+ *  or thrash it (evictions climb while the hit rate sags). Query via tokenCountCacheStats(); the
+ *  saturation diag line below reports them the first time a session actually hits the cap. */
+let hits = 0;
+let misses = 0;
+let evictions = 0;
+let failed = 0;
+let saturationReported = false;
+
 /** Short content identity: first 16 hex chars of sha256 — same width doctrine as hashOf() in compaction.ts. */
 function shortIdentity(content: string): string {
   return createHash("sha256").update(content, "utf8").digest("hex").substring(0, 16);
@@ -50,19 +60,48 @@ function sourceIdentity(source: TokenCountPort): string {
 export async function cachedCount(source: TokenCountPort, renderedText: string): Promise<number> {
   const key = `${sourceIdentity(source)}:${shortIdentity(renderedText)}`;
   const hit = cache.get(key);
-  if (hit !== undefined) return await hit;
+  if (hit !== undefined) {
+    hits += 1;
+    return await hit;
+  }
+  misses += 1;
 
   const pending = (async () => source.countTokens(renderedText))();
-  pending.catch(() => { cache.delete(key); }); // noisy by design: a failed count retries, it does not stick
+  pending.catch(() => { failed += 1; cache.delete(key); }); // noisy by design: a failed count retries, it does not stick
   cache.set(key, pending);
   if (cache.size > COUNT_CACHE_LIMIT) {
     const oldest = cache.keys().next().value;
-    if (oldest !== undefined) cache.delete(oldest);
+    if (oldest !== undefined) {
+      cache.delete(oldest);
+      evictions += 1;
+      // Event-driven diag, once per process: the unsaturated → saturated transition is the moment the
+      // counters start mattering. Later evictions stay silent — saturation is a state, not a repeat.
+      if (!saturationReported) {
+        saturationReported = true;
+        const lookups = hits + misses;
+        const rate = lookups > 0 ? Math.round((hits / lookups) * 100) : 100;
+        console.log(
+          `[CtxZipper][diag] token-count cache: FIFO cap (${COUNT_CACHE_LIMIT}) reached — ` +
+            `${hits} hit(s), ${misses} miss(es), ${evictions} eviction(s), ${failed} failed count(s), hit rate ${rate}%`,
+        );
+      }
+    }
   }
   return await pending;
 }
 
-/** Test/observability hook — empties the memo table. Not for production paths. */
+/** Observability snapshot (P8): what the memo table has done this process. `size` is live, the rest are
+ *  cumulative counters. Consumers: tests, debug sessions, and the saturation diag line above. */
+export function tokenCountCacheStats(): { hits: number; misses: number; evictions: number; failed: number; size: number } {
+  return { hits, misses, evictions, failed, size: cache.size };
+}
+
+/** Test/observability hook — empties the memo table and zeroes the counters. Not for production paths. */
 export function resetTokenCountCache(): void {
   cache.clear();
+  hits = 0;
+  misses = 0;
+  evictions = 0;
+  failed = 0;
+  saturationReported = false;
 }

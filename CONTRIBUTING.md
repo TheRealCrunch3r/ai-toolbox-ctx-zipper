@@ -16,7 +16,7 @@ npm install
 npm run typecheck    # tsc --noEmit
 npm run lint         # eslint src
 npm run build        # tsc -p tsconfig.json
-npm test             # vitest — currently 17 files / 160 tests green (16.12.2026)
+npm test             # vitest — currently 22 files / 215 tests green (20.12.2026)
 ```
 
 Gate discipline stays with this repo for ctx-zipper code; the large regression **canon lives in ai_toolbox** (ai_toolbox v1.9.27: 96 suites / 1403 green). Changes that alter two-plugin contracts must be verified against a live ai_toolbox pairing before claiming "GO".
@@ -31,6 +31,7 @@ Gate discipline stays with this repo for ctx-zipper code; the large regression *
 | `toolOffload.rehydrate.test.ts` (5) | Selective page-in with real temp-dir fixtures: match → header stripped + toolCallId intact; no-match → identity-preserving passthrough; evicted file → pointer survives; no user turn → no-op; marker contract |
 | `recallBenchmark.seeded.test.ts` (6) | Seeded facts through the REAL production path (offload → archive/compaction → zipper_recall → rehydration), zero fs mocks: BM25 deep-fact reach under budget, honest truncation beyond it, recall idempotency, object identity for untouched messages |
 | `usage.test.ts` (5) | get_context_usage tool shape + figures: exact measured prompt line (no rounding away from truth), unmeasured honesty, archive/recall counts, compaction-log history, graceful degradation on missing vault |
+| `slashCommands.test.ts` (16) | Slash-command contracts through the handler with boundary-style fakes: detection rules (first word of the most recent user message only, case-insensitive, prose never fires, older command never re-fires), `/usage` measured fill + no-compaction note, honest unmeasured degradation, forced `/compact` below the trigger + no-safe-cut honesty, alias/casing, `actCalls === 0` / `respondCalls === 0` for every command, normal replies untouched |
 | `provenance.test.ts` (+15) | Authority-demotion contract from both sides — role markers and P6 imperative-override phrasings ("ignore/disregard/forget previous…", "you must/shall/will now…") quoted losslessly at every injection edge, idempotent, mid-sentence mentions untouched; legacy summaries sanitized at buildChat's edge with pins never touched |
 | `consolidation.test.ts` (6) | Fold budget semantics: byte-identical pass-through below `foldSummaryTokens`, one densifying call over budget, hysteresis prevents re-fire from folded output, non-LLM sources skip silently |
 | `attachmentSheets.test.ts` (9) | Fact-sheet extraction verbatim + content-hash addressing; restart survival and no re-extraction on stable hashes; unextractable markers with exact reasons (local refs / images); cut-scoped injection; name-smuggle demotion at injection with byte-faithful cache; degradation without throwing |
@@ -55,6 +56,6 @@ When you change engine behavior, add the pin here first — boundary tests are t
 
 ## Documentation duties
 
-Doc changes carry no code gates, but must pass the consistency rules: cross-links resolve, version/tool counts match current canon (ai_toolbox v1.9.27 / 117 tools; ctx-zipper v0.1.4), gate stamps updated when tests change, locale READMEs stay in sync with `README.md` scope (header family localized; other docs English-only).
+Doc changes carry no code gates, but must pass the consistency rules: cross-links resolve, version/tool counts match current canon (ai_toolbox v1.9.27 / 117 tools; ctx-zipper v0.1.5), gate stamps updated when tests change, locale READMEs stay in sync with `README.md` scope (header family localized; other docs English-only).
 
 Questions about the two-plugin split → [ARCHITECTURE.md](ARCHITECTURE.md#the-prediction-loop-takeover); terminology → [GLOSSARY.md](GLOSSARY.md).

@@ -12,6 +12,7 @@ import {
   memoryNote,
   pruneForSummary,
   renderTranscript,
+  SUMMARIZER_TRANSCRIPT_VERSION,
   summarize,
 } from "../compaction";
 
@@ -384,6 +385,51 @@ describe("prompt structure contract", () => {
     expect(merged).toContain("--- PARTIAL STATE 1 ---");
     expect(merged).toContain("--- PARTIAL STATE 2 ---");
   });
+
+  // P2 (perf arc 20.12): the standing summary folds into the SAME merge call as this pass's partials.
+  // The historic flow spent two generations per fire (partials first, then the standing state on top);
+  // the fold below is one, and the merge prompt carries every state — standing summary included.
+  it("folds a standing summary into the same merge call — one generation, not two", async () => {
+    const history = [
+      msg({ role: "user", text: "u1" }),
+      msg({ role: "assistant", text: "a1" }),
+      msg({ role: "user", text: "u2" }),
+      msg({ role: "assistant", text: "a2" }),
+    ];
+    const { engine, prompts } = recordingEngine();
+    const result = await summarize(engine, history, {
+      signal,
+      cache: createMemoryCache(),
+      chunkTokens: 25,
+      priorSummary: "## Objective\nstanding state.",
+    });
+
+    // Two chunk summaries + ONE merge call carrying three states: the standing summary, then both partials.
+    expect(prompts).toHaveLength(3);
+    const merged = prompts[2] ?? "";
+    expect(merged).toContain("standing state.");
+    expect(merged).toContain("--- PARTIAL STATE 2 ---");
+    expect(merged).toContain("--- PARTIAL STATE 3 ---");
+    expect(result.summary).toBe("## Objective\nkept."); // the stand-in's response — the fold result rides through
+  });
+
+  it("folds the standing summary with a single partial in one merge call", async () => {
+    const history = [msg({ role: "user", text: "u1" })];
+    const { engine, prompts } = recordingEngine();
+    await summarize(engine, history, { signal, cache: createMemoryCache(), chunkTokens: 25, priorSummary: "standing." });
+
+    expect(prompts).toHaveLength(2); // one chunk summary + one merge carrying the standing summary
+    expect(prompts[1]).toContain("standing.");
+  });
+
+  it("returns the standing summary untouched for an empty transcript, with no model call", async () => {
+    const { engine, prompts } = recordingEngine();
+    const result = await summarize(engine, [], { signal, cache: createMemoryCache(), priorSummary: "  standing.  " });
+
+    expect(result.summary).toBe("standing."); // trimmed, exactly what the call-site fold produced for free
+    expect(result.chunksTotal).toBe(0);
+    expect(prompts).toHaveLength(0);
+  });
 });
 describe("renderTranscript honesty marker (item 7)", () => {
   it("marks truncated tool results with the true total length", () => {
@@ -413,5 +459,93 @@ describe("stripDeliberationPreamble", () => {
   it("keeps text verbatim when no known heading appears", () => {
     const odd = "Wir müssen die Teilzustände zusammenführen. Keine Überschrift vorhanden.";
     expect(stripDeliberationPreamble(odd)).toBe(odd);
+  });
+});
+
+describe("summarize cache batching (P5)", () => {
+  // Same fake-token harness as "summarize chunk stability": 10 tokens/message, budget 25.
+  function makeEngine(sizes: Map<string, number>, failOnCall?: number) {
+    let calls = 0;
+    const respondMock = vi.fn(async () => {
+      calls += 1;
+      if (failOnCall !== undefined && calls === failOnCall) throw new Error("aborted mid-round");
+      return { content: "partial" };
+    });
+    const engine = {
+      countTokens: vi.fn(async (text: string) => sizes.get(text) ?? 10),
+      getContextLength: vi.fn(async () => 1000),
+      applyPromptTemplate: vi.fn(async (chat: unknown) => chat),
+      respond: respondMock,
+    };
+    return { engine: engine as unknown as LLM };
+  }
+
+  function batchRecordingCache() {
+    const store = new Map<string, string>();
+    const batches: Array<Array<readonly [string, string]>> = [];
+    const setKeys: Array<string> = [];
+    const prunes: Array<string> = [];
+    return {
+      batches,
+      setKeys,
+      prunes,
+      cache: {
+        get: vi.fn(async (key: string) => store.get(key)),
+        set: vi.fn(async (key: string, value: string) => {
+          setKeys.push(key);
+          store.set(key, value);
+        }),
+        setMany: vi.fn(async (pairs: ReadonlyArray<readonly [string, string]>) => {
+          batches.push([...pairs]);
+          for (const [key, value] of pairs) store.set(key, value);
+        }),
+        pruneStale: vi.fn(async (keepPrefix: string) => {
+          prunes.push(keepPrefix);
+          return 0;
+        }),
+      },
+    };
+  }
+
+  function sizedHistory(count: number) {
+    const renderedOf = (messages: Array<ChatMessage>): string => renderTranscript(messages);
+    const sizes = new Map<string, number>();
+    const history: Array<ChatMessage> = [];
+    for (let i = 0; i < count; i++) {
+      const message = msg({ role: i % 2 === 0 ? "user" : "assistant", text: `m${i}` });
+      history.push(message);
+      sizes.set(renderedOf([message]), 10);
+    }
+    return { history, sizes };
+  }
+
+  it("writes every MISS pair as ONE batch and never falls back to per-key sets", async () => {
+    const { history, sizes } = sizedHistory(5); // [m0,m1], [m2,m3], [m4] at budget 25 → 3 MISS chunks
+    const { engine } = makeEngine(sizes);
+    const rec = batchRecordingCache();
+    const result = await summarize(engine, history, { signal, cache: rec.cache, chunkTokens: 25 });
+    expect(result.chunksSummarized).toBe(3);
+    expect(rec.batches).toHaveLength(1);
+    expect(rec.batches[0]).toHaveLength(3);
+    expect(rec.setKeys).toHaveLength(0); // the batch replaced the per-key rewrites
+  });
+
+  it("prunes the current namespace once per round before reading", async () => {
+    const { history, sizes } = sizedHistory(2);
+    const { engine } = makeEngine(sizes);
+    const rec = batchRecordingCache();
+    await summarize(engine, history, { signal, cache: rec.cache, chunkTokens: 25 });
+    expect(rec.prunes).toEqual([`${SUMMARIZER_TRANSCRIPT_VERSION}:25:`]);
+  });
+
+  it("persists completed partials when the round is interrupted", async () => {
+    const { history, sizes } = sizedHistory(5); // 3 chunks; the 2nd model call (chunk 2) fails
+    const { engine } = makeEngine(sizes, 2);
+    const rec = batchRecordingCache();
+    await expect(summarize(engine, history, { signal, cache: rec.cache, chunkTokens: 25 })).rejects.toThrow("aborted mid-round");
+    // Chunk 1's partial was flushed best-effort before the error propagated — the interruption no
+    // longer loses the chunks that already completed.
+    expect(rec.batches).toHaveLength(1);
+    expect(rec.batches[0]).toHaveLength(1);
   });
 });

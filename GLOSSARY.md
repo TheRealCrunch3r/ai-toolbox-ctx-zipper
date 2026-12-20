@@ -19,6 +19,7 @@ Terms used across the ctx-zipper docs and server logs. Behavior details → [DOC
 | **Reserve** | Trigger head-room above the measured prompt: `max(8k tokens, 25 % of window)`. Since part 2 (13.12) the measurement includes the offered tool schemas exactly, so the reserve guards the reply size — raise it only while a schema-blind warning is active. |
 | **Schema-blind measurement** | State where the chat template refuses the offered tool definitions (`Measurement.schema.included=false`): the bare conversation is counted as fallback (trigger heuristic stays alive) and every figure under-reports what is really sent — orange status warning every third consecutive refusal, diag line, `get_context_usage` honesty marker; first counted render clears the streak. |
 | **Observer mode vs in-place** | ai_toolbox's ContextGuard only observes and warns; ctx-zipper rewrites what actually reaches the model ("continue after the gun"). UI always shows every message either way. |
+| **Slash commands** (`/compact` `/compress` `/usage`) | Typed as the first word of the most recent user message; answered locally — no model call, no stats footer. `/compact` forces the full pipeline even below `triggerPercent` and reports measured tokens before → after or the honest skip reason; `/usage` reports the measured window fill, archive/recall availability and compaction history without compacting. No new config fields. |
 
 ## Store & retention terms
 
@@ -30,15 +31,16 @@ Terms used across the ctx-zipper docs and server logs. Behavior details → [DOC
 
 ## Gates & canon stamps
 
-- **Gates (this repo):** `npm run typecheck` · `npm run lint` · `npm run build` · `npm test` (vitest). Last verified green 16.12.2026 — 17 files / 160 tests (per-suite counts via `npm test`; archiveStore carries 6 pins incl. the 16.12 watermark fast path).
-- **Canon:** the large regression suite lives with [ai_toolbox](https://github.com/TheRealCrunch3r/ai-toolbox) (ai_toolbox v1.9.27: 96 suites / 1403 green); ctx-zipper has no canon of its own — gate discipline stays there.
+- **Gates (this repo):** `npm run typecheck` · `npm run lint` · `npm run build` · `npm test` (vitest). Last verified green 20.12.2026 — 22 files / 215 tests (per-suite counts via `npm test`; archiveStore carries 6 pins incl. the 16.12 watermark fast path; slashCommands carries 16).
+- **Canon:** the large regression suite lives with [ai_toolbox](https://github.com/TheRealCrunch3r/ai-toolbox) (ai_toolbox v1.9.27: 96 suites / 1403 green); ctx-zipper's own contracts are pinned by its vitest suite (22 files / 215 tests) — gate discipline stays in this repo.
 - **SDK contract:** `@lmstudio/sdk` ^1.5.0 on both sides; verified v1.5.0 facts pinned in code comments (`respond()` accepts callbacks + abort signal only, no per-call generation parameters).
 
 ## Version stamps
 
 | Stamp | Meaning |
 |---|---|
-| **v0.1.4** (2026-12-16) | External-audit defect wave (13 fixes incl. atomic shared file stores, retry idempotency, cache-key collision fixes) + perf wave (parallel tokenizer walks, score-before-read rehydration, watermark fast path). Current release (`package.json` at 0.1.4; `.VERSION` file present; manifest rev 1). |
+| **v0.1.5** (2026-12-20) | Terminated predict errors phrased + transient footer renders cut (`ed4ec20`); tool-less replies route reasoning like the act() path (deliberation tags, delimiter leak dropped, port honesty); perf wave 3 (memos, batched writes, bounded caches, watermark sidecar, cache telemetry); slash commands `/compact` `/compress` `/usage` — answered locally, no model call. Current release (`package.json` at 0.1.5; `.VERSION` updated; manifest rev 2). |
+| **v0.1.4** (2026-12-16) | External-audit defect wave (13 fixes incl. atomic shared file stores, retry idempotency, cache-key collision fixes) + perf wave (parallel tokenizer walks, score-before-read rehydration, watermark fast path). Superseded by v0.1.5 — `package.json` was 0.1.4, manifest rev 1. |
 | **v0.1.3** (2026-12-12) | Configurable tool-budget reserve, rolling compaction-outcome log, braille progress dial, `zipper_recall` retrieval tool. |
 | **v0.1.2** (2026-12-05) | Tighter state-document prompts, pinned SDK/loop constraints as comments, prompt-structure contract tests. |
 | **Global scope (11.12)** | Settings registered app-wide via `withGlobalConfigSchematics`, read through `getGlobalPluginConfig`; no per-chat migration — shipped with v0.1.3. |

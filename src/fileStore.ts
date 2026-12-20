@@ -64,3 +64,63 @@ export function parseJsonObject(text: string): Record<string, unknown> | undefin
     return undefined;
   }
 }
+
+/**
+ * Read side of the same discipline (perf arc 20.12, P3): a stat-validated memo for standing JSON
+ * stores. Every post re-reads the state, pins, and telemetry files, yet those files only change when
+ * this plugin writes them (or someone hand-edits). The memo turns the steady-state read into one
+ * stat() call: the cached copy is served only when size AND mtimeMs match exactly — the validation
+ * every bundler cache uses, and a false hit would need the file to return to precisely that size and
+ * timestamp, which cannot happen in practice.
+ *
+ * The ordering is load-bearing: the stat is taken BEFORE the read. If the file changes mid-read, the
+ * cached stat is older than the cached content, so a later hit would need the file to come back to
+ * that older stat — impossible. The inverse order would pair a newer stat with older content and stay
+ * wrong until the next change.
+ *
+ * Contract: the returned object is the cached one. Callers must treat it as read-only; any mutation —
+ * including nested pushes — must go through a copy, or the memo will cache content that diverges from
+ * what the file said when it was cached. Missing, unreadable, or corrupt files are never memoized and
+ * drop any prior entry, so the next read retries the disk.
+ */
+interface JsonMemo {
+  size: number;
+  mtimeMs: number;
+  value: Record<string, unknown>;
+}
+
+/** One entry per standing store file — bounded by the store count, so it needs no eviction. */
+const jsonMemo = new Map<string, JsonMemo>();
+
+/**
+ * Reads and parses one standing JSON store through parseJsonObject, skipping read+parse entirely when
+ * the file is unchanged since the last cached read. Returns undefined for missing, unreadable, or
+ * corrupt content — every loader keeps its own shape guard and its own degradation on top of this.
+ */
+export async function readJsonMemo(file: string): Promise<Record<string, unknown> | undefined> {
+  const normalized = path.resolve(file);
+  let stat: { size: number; mtimeMs: number } | undefined;
+  try {
+    stat = await fs.stat(file);
+  } catch {
+    stat = undefined;
+  }
+  if (stat === undefined) {
+    jsonMemo.delete(normalized);
+    return undefined;
+  }
+  const memo = jsonMemo.get(normalized);
+  if (memo !== undefined && memo.size === stat.size && memo.mtimeMs === stat.mtimeMs) {
+    return memo.value;
+  }
+  let parsed: Record<string, unknown> | undefined;
+  try {
+    parsed = parseJsonObject(await fs.readFile(file, "utf8"));
+  } catch {
+    parsed = undefined;
+  }
+  if (parsed !== undefined) {
+    jsonMemo.set(normalized, { size: stat.size, mtimeMs: stat.mtimeMs, value: parsed });
+  }
+  return parsed;
+}

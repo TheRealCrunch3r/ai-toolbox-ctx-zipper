@@ -65,7 +65,7 @@ export interface PredictionFragmentPort {
   containsDrafted: boolean;
   /** True for SDK-internal separator fragments; the stats tracker excludes them. */
   isStructural?: boolean;
-  reasoningType: "none" | "reasoning" | "reasoningStartTag" | "reasoningEndTag" | "ended";
+  reasoningType: "none" | "reasoning" | "reasoningStartTag" | "reasoningEndTag";
 }
 
 /** Where a tool call's result went, for the status card the UI renders. */
@@ -148,7 +148,9 @@ export interface ContentBlockControllerPort {
   }): void;
   replaceText(text: string): void;
   setStyle(style: ContentBlockStylePort): void;
-  pipeFrom(prediction: AsyncIterable<PredictionFragmentPort>): Promise<unknown>;
+  // Deliberately no pipeFrom(): the handler routes fragments itself in runPrediction. Piping
+  // appends every fragment's content as plain text and ignores reasoningType, which is exactly
+  // the leak the routing exists to prevent.
 }
 
 /**

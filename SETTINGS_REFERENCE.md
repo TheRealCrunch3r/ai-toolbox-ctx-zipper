@@ -23,7 +23,7 @@ help texts may be reworded.
 
 | Field | Type / Range | Default | Recommendation | What it does |
 |---|---|---|---|---|
-| `triggerPercent` | numeric, 0.05–0.95 (step 0.05) | **0.6** | **0.6** — qwen3.8-27b@q4_k_m, 128k window | Compaction starts once the conversation fills this share of the context window. Tool definitions do NOT count toward the measurement — keep margin: the tool-budget reserve (`toolReservePercent`, default 25 % → `max(8000 tokens, limit × share)` ≈ 32k here) covers reply + schema (~17–18k est. tokens for ai_toolbox's 64.7k-char schema block). Lower → leaner prompts, more summarization calls; higher → rarer compaction until almost too late. |
+| `triggerPercent` | numeric, 0.05–0.95 (step 0.05) | **0.6** | **0.6** — qwen3.8-27b@q4_k_m, 128k window | Compaction starts once the conversation fills this share of the context window. Tool definitions DO count toward the measurement — schemas ride into every measured figure — so keep margin: the tool-budget reserve (`toolReservePercent`, default 25 % → `max(8000 tokens, limit × share)` ≈ 32k here) covers reply + schema (~17–18k est. tokens for ai_toolbox's 64.7k-char schema block). Lower → leaner prompts, more summarization calls; higher → rarer compaction until almost too late. |
 | `toolReservePercent` | int (%), 5–50 (step 5) | **25** | **25**, raise on small windows / heavy tool schemas | Share of the context window kept free for reply + tool schemas — replaces the old hard-coded quarter (`max(8k, 25%)`). Never below `RESERVE_FLOOR_TOKENS = 8000` tokens regardless of percentage; clamped to 5–50 % whatever is stored. Calibrate from the compaction log (`ai-toolbox-ctx-zipper-compactions.jsonl`): if replies truncate mid-sentence while tools are offered, raise it. |
 | `keepRecentTokens` | int, 500–32000 (step 500) | **6000** | **6000** | Tokens at the end of the conversation never summarized. Budgeted in **tokens, not messages** — one tool result can outweigh forty ordinary replies, and a message-count window could overflow by itself. Raise only if details are lost from the tail. |
 | `chunkTokens` | int, 2000–32000 (step 1000) | **16000** | **16000** | Tokens of older history each summary chunk covers; every chunk costs exactly one model call. Reading is ~75× cheaper than writing → don't shrink without a fidelity problem. Lower only if summaries lose detail. |
@@ -34,6 +34,10 @@ help texts may be reworded.
 | `showStatus` | boolean | **true** | **true** | Posts a short before/after line into the chat whenever compaction runs (tokens in / tokens out, archive-retention suffixes such as `archive paused at the 50-MiB cap`). |
 | `showStats` | boolean | **true** | **true** | One small footer line under every model reply: context usage (used/window, percent) + generation speed; reply length in tokens and time-to-first-token ride along. Label turns amber near 85% of the window, red past ~95%. |
 | `maxPinChars` | int (chars) | **4000** (~1000 tokens) | optional | Budget for the verbatim pin channel: any line starting with `📌 PIN:` is harvested into a per-conversation store and injected between the memory note and the compressed state, byte-exact — no summary call ever touches it. Oldest pins evict first when the budget is exceeded (with a diag line). Raise for more standing rules; lower to keep compaction output leaner. |
+
+## Slash commands (no new config fields)
+
+`/compact` `/compress` `/usage` ride entirely on the fields above — the forced pass uses `keepRecentTokens` and keeps the empty-delta guard, the usage report reuses this round's measurement — and they add **no settings surface**: config keys are a persisted contract (ARCH rule 2). Behavior detail → [QUICK_START.md](QUICK_START.md) and [DOCUMENTATION.md](DOCUMENTATION.md).
 
 ## Recommended preset (verified reference setup)
 
@@ -65,4 +69,4 @@ below your configured `triggerPercent` when the unmeasured margin is spent. Guid
 - Align governor semantics: ai_toolbox `contextGuardToolResultCap` ↔ here `maxToolResultTokens`.
 
 ---
-*Gates at last verification (16.12.2026): typecheck ✅ · lint ✅ · build ✅ · vitest 17 files / 160 tests green.*
+*Gates at last verification (20.12.2026): typecheck ✅ · lint ✅ · build ✅ · vitest 22 files / 215 tests green.*

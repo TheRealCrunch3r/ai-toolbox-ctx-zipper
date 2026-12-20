@@ -14,10 +14,11 @@ import { archive, loadRecord, saveRecord, stateDir } from "./archive";
 import { appendMessages, MAX_STORE_BYTES, storePath } from "./archiveStore";
 import { collectAttachmentSheets } from "./attachmentSheets";
 import { createCache } from "./cache";
+import { buildCompactReport, detectCommand, type CompactionOutcome, type SlashCommand } from "./commands";
 import { ingestPins, renderPinnedSection } from "./pins";
 import { buildZipperRecallTool } from "./recall";
 import { writeMeasurementRelay } from "./measurementRelay";
-import { buildContextUsageTool } from "./usage";
+import { buildContextUsageTool, buildUsageReport } from "./usage";
 import { logCompactionOutcome, modelLabel } from "./compactionLog";
 import { extractOffloadHashes, recordTelemetry } from "./telemetry";
 import { injectRelevantOffloads, offloadLargeToolResults } from "./toolOffload";
@@ -33,7 +34,6 @@ import {
   isLLM,
   measure,
   memoryNote,
-  mergeStates,
   pruneForSummary,
   renderTranscript,
   shouldWarnMeasureDegraded,
@@ -76,6 +76,13 @@ let lastSessionSignature = "";
 
 export async function handlePredictionLoop(ctl: LoopHandlerControllerPort) {
   const signal = ctl.abortSignal;
+  // Per-reply correlation tag (20.12 review): the host's task id — the "Request (fT1Y1t)" the SDK's
+  // own log line carries — lives on the control-plane message and never reaches the handler
+  // controller, so the plugin mints its own short tag instead: one line at start (right under the
+  // SDK's request line) and the same tag on the fragment histogram at the end. Interleaved replies
+  // then stay tieable from the log without proximity guessing.
+  const replyTag = makeReplyTag();
+  console.log(`[CtxZipper][diag] reply (${replyTag}): prediction loop started`);
   const history = await ctl.pullHistory();
   if (signal.aborted) throw toAbortError(signal);
 
@@ -142,9 +149,19 @@ export async function handlePredictionLoop(ctl: LoopHandlerControllerPort) {
   // counts the bare conversation exactly as before, with no schema figure claimed.
   const toolDefinitions = buildToolDefinitions(tools);
 
+  // Slash commands (/compact /compress /usage): answered LOCALLY — the report block is the answer,
+  // no model call, no measurement relay, no stats footer. Detection runs here, after the session is
+  // open, so command-mode prep still measures schema-aware (the session already exists — no extra
+  // cost); only the most recent USER message can carry a command, so prose never fires it.
+  const command = detectCommand(history.getMessagesArray());
+
   // What actually goes to the window this round, decided and measured HERE (after the session is open)
   // so every measurement below can include the real schema payload where definitions exist.
-  const prepared = await prepareChat(ctl, source, history, toolDefinitions);
+  const prepared = await prepareChat(ctl, source, history, toolDefinitions, modeForCommand(command));
+  if (command !== undefined) {
+    await emitCommandReply(ctl, command, prepared, replyTag);
+    return;
+  }
 
   // Measurement-relay bridge (13.12 owner GO): publish this round's measured figures so companion plugin
   // ai_toolbox can consume EXACT counts instead of char-density estimates. Fire-and-forget best-effort — a
@@ -184,6 +201,7 @@ export async function handlePredictionLoop(ctl: LoopHandlerControllerPort) {
       source,
       prepared.chat,
       capTools(offeredTools, { maxPerResult: maxToolResultTokens, budget }),
+      replyTag,
       prepared.ctx,
       loopTracker,
     );
@@ -343,7 +361,14 @@ function formatKiB(bytes: number): string {
 interface PreparedChat {
   chat: Chat;
   ctx?: Measurement;
+  /** Forced-pass result, present ONLY when prepareChat ran in "force" mode — the /compact report is
+   *  built from it, never guessed. Reply and usage passes leave it undefined. */
+  outcome?: CompactionOutcome;
 }
+
+/** How prepareChat treats this round: a normal reply, a read-only /usage report, or a forced
+ *  /compact pass that runs the pipeline even below the trigger. */
+type PreparedMode = "reply" | "usage" | "force";
 
 /** `toolDefinitions` carries the session's schema payload (accurate-count part 2) into every
  *  measurement in this pass; undefined/[] counts the bare conversation as before. */
@@ -352,6 +377,7 @@ async function prepareChat(
   source: TokenSource,
   history: Chat,
   toolDefinitions?: readonly FunctionSchemaPort[],
+  mode: PreparedMode = "reply",
 ): Promise<PreparedChat> {
   const config = ctl.getGlobalPluginConfig(configSchematics);
   const triggerPercent = config.get<number>("triggerPercent");
@@ -360,11 +386,16 @@ async function prepareChat(
   const showStatus = config.get<boolean>("showStatus");
   const maxPinChars = config.get<number>("maxPinChars");
   const archiving = vaultPath !== "";
+  // The outcome object exists ONLY for forced passes (/compact /compress): the command report is built
+  // from it, never guessed. Reply and usage passes leave it undefined, so no normal round pays for it.
+  const forced = (outcome: CompactionOutcome): CompactionOutcome | undefined =>
+    mode === "force" ? outcome : undefined;
 
   if (!isLLM(source)) {
     // A generator plugin carries no tokenizer or context length, so there is nothing to measure —
-    // the footer will show its generation numbers only.
-    return { chat: history };
+    // the footer will show its generation numbers only. A forced pass says so plainly instead of
+    // pretending compaction happened.
+    return { chat: history, outcome: forced({ compacted: false, skipped: "no-tokenizer" }) };
   }
 
   const messages = history.getMessagesArray();
@@ -476,7 +507,16 @@ async function prepareChat(
     );
   }
 
-  if (before.used <= before.limit * triggerPercent) {
+  // /usage reports the window exactly as prep leaves it — this command never compacts, so the trigger
+  // gate below is never reached; a real reply would compact first when over the trigger.
+  if (mode === "usage") {
+    return { chat: candidate, ctx: before };
+  }
+  // A forced pass (/compact /compress) runs the pipeline even below the trigger: the user's typed
+  // command IS the decision to compact now, so the economy gate yields to explicit intent. The
+  // empty-delta guard below still holds (that one is a correctness invariant — re-summarizing nothing
+  // is the self-merge bug); the delta floor does not, since the user explicitly asked for this pass.
+  if (mode !== "force" && before.used <= before.limit * triggerPercent) {
     return { chat: candidate, ctx: before };
   }
 
@@ -487,7 +527,7 @@ async function prepareChat(
     // Nothing can be cut without orphaning a tool exchange; let the backend deal with it.
     ctl.debug("Compaction skipped: no safe split point found.");
     console.log("[CtxZipper][diag] Compaction SKIPPED: no safe split point (tool-exchange boundary).");
-    return { chat: candidate, ctx: before };
+    return { chat: candidate, ctx: before, outcome: forced({ compacted: false, skipped: "no-split", tokensBefore: before.used }) };
   }
 
   // How much is actually NEW since the last compaction. Zero means everything in this window already
@@ -503,7 +543,7 @@ async function prepareChat(
         `used=${before.used}/${before.limit}).`,
     );
     console.log("[CtxZipper][diag] Compaction SKIPPED (empty delta): base=" + baseIndex + " cut=" + splitIndex + " used=" + before.used + "/" + before.limit);
-    return { chat: candidate, ctx: before };
+    return { chat: candidate, ctx: before, outcome: forced({ compacted: false, skipped: "empty-delta", tokensBefore: before.used }) };
   }
 
   // Item 4: hysteresis floor — skip rounds whose new material is too small to justify a model call.
@@ -519,7 +559,10 @@ async function prepareChat(
       deltaTokens += size;
     }
   }
-  if (deltaTokens < DELTA_TOKEN_FLOOR) {
+  // A forced pass skips this economy floor: the floor exists to avoid spending a model call on trivial
+  // deltas during AUTOMATIC rounds, not to refuse an explicit command. The empty-delta guard above
+  // still holds — that one protects correctness, not budget.
+  if (mode !== "force" && deltaTokens < DELTA_TOKEN_FLOOR) {
     ctl.debug(
       `Compaction skipped: delta too small (${deltaTokens} < ${DELTA_TOKEN_FLOOR} tokens, base=${baseIndex}, cut=${splitIndex}).`,
     );
@@ -589,7 +632,12 @@ async function prepareChat(
         (summaryInput.length === 0 ? " (nothing left to summarize after S1)" : ""),
     );
 
-    let result: SummarizeResult = { summary: "", chunksTotal: 0, chunksSummarized: 0 };
+    // P2 (perf arc 20.12): the standing summary is handed to summarize and folded with this pass's
+    // partials in ONE merge call — the old call-site fold spent a second generation re-densifying a
+    // document that was already dense. When S1 leaves nothing to summarize, the standing summary
+    // passes through trimmed: the exact result the old mergeStates call produced for free.
+    const priorSummary = saved !== undefined ? saved.summary.trim() : "";
+    let result: SummarizeResult = { summary: priorSummary, chunksTotal: 0, chunksSummarized: 0 };
     if (summaryInput.length > 0) {
       progressText = "Compacting context…";
       renderAnnounce();
@@ -597,14 +645,12 @@ async function prepareChat(
         signal: ctl.abortSignal,
         cache: createCache(vaultPath),
         chunkTokens: config.get<number>("chunkTokens"),
+        priorSummary,
         onProgress: text => { progressText = text; renderAnnounce(); },
       });
     }
 
-    const mergedSummary =
-      saved !== undefined && saved.summary.trim() !== ""
-        ? await mergeStates(source, [saved.summary, result.summary], ctl.abortSignal)
-        : result.summary;
+    const mergedSummary = result.summary;
     // P3 consolidation (fold budget): the standing summary rides into every later prompt and only ever grows —
     // past the configured budget one densifying call folds it back down. Below budget this is a free, byte-identical
     // pass-through costing one token count; unmeasurable sources skip it. The verbatim archive below still receives
@@ -706,7 +752,7 @@ async function prepareChat(
           'holds. The recent messages kept verbatim are too large on their own — lower "Recent ' +
           'context kept verbatim", or ask the tools for less output.',
       );
-      return { chat: candidate, ctx: after };
+      return { chat: candidate, ctx: after, outcome: forced({ compacted: true, stillTooBig: true, tokensBefore: before.used, tokensAfter: after.used }) };
     }
 
     // P3c announce: when S1 actually removed something, the line says so — "24 messages summarized"
@@ -734,7 +780,7 @@ async function prepareChat(
     );
     // The post-compaction measurement is what the model actually receives — that is the number the
     // footer should show, not the pre-compaction prompt.
-    return { chat: candidate, ctx: after };
+    return { chat: candidate, ctx: after, outcome: forced({ compacted: true, tokensBefore: before.used, tokensAfter: after.used }) };
   } catch (error) {
     // A failed compaction must not cost the user their message. Sending the full history may
     // overflow, but that is the behaviour they had before this plugin existed.
@@ -744,7 +790,7 @@ async function prepareChat(
     announce?.replaceText("Could not compact the context — sending the full history instead.");
     // Degraded path: no measurement travels along. Measuring the un-compacted history here would be
     // exactly the expensive call compaction failed to make, so the footer skips its ctx part.
-    return { chat: history };
+    return { chat: history, outcome: forced({ compacted: false, skipped: "failed" }) };
   } finally {
     // Every exit path (success, still-too-big, failure) lands here: the dial stops for good so no
     // stray tick can overwrite the final line the block already rendered above.
@@ -752,35 +798,84 @@ async function prepareChat(
   }
 }
 
+/** Maps a detected command to the prep mode prepareChat runs in: forced compaction, read-only
+ *  usage report, or the normal reply path. */
+function modeForCommand(command: SlashCommand | undefined): PreparedMode {
+  return command === "compact" ? "force" : command === "usage" ? "usage" : "reply";
+}
+
+/**
+ * Answers a slash command locally: one Context-labelled block, includeInContext false (a note to the
+ * user, never to the model), and nothing else — no prediction, no measurement relay, no stats footer.
+ * Both reports are built from figures this pass already measured or from explicit refusals; neither
+ * can invent a number, and neither reaches the model.
+ */
+async function emitCommandReply(
+  ctl: LoopHandlerControllerPort,
+  command: SlashCommand,
+  prepared: PreparedChat,
+  replyTag: string,
+): Promise<void> {
+  const config = ctl.getGlobalPluginConfig(configSchematics);
+  const vaultPath = config.get<string>("vaultPath").trim();
+  const block = ctl.createContentBlock({
+    includeInContext: false,
+    style: { type: "customLabel", label: "Context", color: "blue" },
+  });
+  if (command === "usage") {
+    block.appendText(
+      await buildUsageReport(
+        vaultPath,
+        prepared.ctx,
+        "/usage — context usage, measured this round (no model call was made)",
+        "measured now — this command applies no compaction; a real reply compacts first when over the trigger",
+        "/usage Usage query failed — no fill figure was measured this round; nothing here can be trusted.",
+      ),
+    );
+  } else {
+    block.appendText(buildCompactReport(prepared.outcome));
+  }
+  console.log(`[CtxZipper][diag] reply (${replyTag}): /${command} answered locally — no model call, no stats footer`);
+}
+
 async function runPrediction(
   ctl: LoopHandlerControllerPort,
   source: TokenSource,
   chat: Chat,
   tools: Array<SessionTool>,
+  replyTag: string,
   ctx?: Measurement,
   loopTracker?: { rounds: number },
 ): Promise<void> {
   if (tools.length === 0) {
-    const block = ctl.createContentBlock();
-    // Fragments flow through the same stats tracker as the act() path below, so a tool-less reply
-    // reports exactly the same numbers with the same meaning. pipeFrom only renders; it cannot be
-    // timed, which is why the callbacks do the measuring.
     const gen = createGenStats();
-    if (isLLM(source)) {
-      await block.pipeFrom(
-        source.respond(chat, { signal: ctl.abortSignal, onPredictionFragment: fragment => gen.track(fragment) }),
-      );
-    } else {
-      // A generator plugin as token source cannot be piped; fall back to appending the result.
-      const prediction = source.respond(chat, { signal: ctl.abortSignal });
-      for await (const fragment of prediction) {
-        gen.track(fragment);
-        block.appendText(fragment.content);
+    // Fragment routing mirroring the act() path below: reasoning text goes into a thinking-styled
+    // block, delimiter fragments are dropped, everything else into the content block. This used to
+    // be block.pipeFrom(), which appends every fragment's content as plain text and ignores
+    // reasoningType — tagged deliberation rendered inline, and delimiter separators could leak
+    // into the chat. pipeFrom also attached genInfo to the block; the act() path never did, and
+    // the stats footer below carries the generation numbers, so dropping it keeps both paths
+    // consistent. One loop now serves both token sources — an LLM handle and a generator plugin
+    // both stream fragments through respond()'s iterator.
+    const prediction = source.respond(chat, { signal: ctl.abortSignal });
+    let contentBlock: ContentBlockControllerPort | undefined;
+    let reasoningBlock: ContentBlockControllerPort | undefined;
+    for await (const fragment of prediction) {
+      gen.track(fragment);
+      if (fragment.reasoningType === "reasoningStartTag") {
+        // Delimiters, not content: their text is LM Studio's internal separator — never visible.
+      } else if (fragment.reasoningType === "reasoningEndTag") {
+        reasoningBlock?.setStyle({ type: "thinking", ended: true });
+      } else if (fragment.reasoningType === "reasoning") {
+        reasoningBlock ??= ctl.createContentBlock({ style: { type: "thinking" } });
+        reasoningBlock.appendText(fragment.content);
+      } else {
+        (contentBlock ??= ctl.createContentBlock()).appendText(fragment.content);
       }
     }
     const stats = gen.finish();
-  logFragmentTypes(stats);
-  void emitStatsFooter(ctl, ctx, stats);
+    logFragmentTypes(stats, replyTag);
+    void emitStatsFooter(ctl, ctx, stats);
     return;
   }
 
@@ -861,7 +956,7 @@ async function runPrediction(
           return;
         default:
           const rtKey = String(fragment.reasoningType);
-          if (!nonTextFragSamples.includes(rtKey) && rtKey !== "text") {
+          if (!nonTextFragSamples.includes(rtKey)) {
             nonTextFragSamples.push(rtKey);
             console.log("[CtxZipper][diag] fragment type sample:", JSON.stringify({ rt: fragment.reasoningType, contentLen: (fragment.content || "").length }));
           }
@@ -992,7 +1087,7 @@ async function runPrediction(
   // every failure path above either returned, rethrew to handlePredictionLoop's phrasing, or turned
   // an abort into an AbortError. The footer is the last thing this loop owns.
   const stats = gen.finish();
-  logFragmentTypes(stats);
+  logFragmentTypes(stats, replyTag);
   void emitStatsFooter(ctl, ctx, stats);
 }
 
@@ -1003,8 +1098,18 @@ async function runPrediction(
  * a loop handler can route into a thinking block. Added 12.12 to settle exactly that question from
  * the log instead of by inference; one line per reply, same noise class as act.onRoundStart.
  */
-function logFragmentTypes(stats: GenStats): void {
-  console.log("[CtxZipper][diag] fragment types this reply:", JSON.stringify(stats.byType));
+function logFragmentTypes(stats: GenStats, replyTag: string): void {
+  console.log(`[CtxZipper][diag] fragment types this reply (${replyTag}): ${JSON.stringify(stats.byType)}`);
+}
+
+/**
+ * Short per-reply correlation tag (4 base36 chars). The host's task id is internal to the SDK's
+ * control plane (it only surfaces in the SDK's own log lines) and never reaches the handler
+ * controller, so replies carry a plugin-side tag on their start line and their fragment histogram
+ * instead — enough to tie one reply's lines together when replies interleave in the log.
+ */
+function makeReplyTag(): string {
+  return Math.random().toString(36).slice(2, 6).padEnd(4, "0");
 }
 
 /**
@@ -1130,7 +1235,7 @@ export interface GenStats {
    * drifts slightly at individual fragment boundaries but is exact in total. */
   tokens: number;
   /** Fragment counts per reasoningType key across this whole reply ("none", "reasoning",
-   * "reasoningStartTag", "reasoningEndTag", "ended") — structural fragments included, so a reply
+   * "reasoningStartTag", "reasoningEndTag") — structural fragments included, so a reply
    * can be told apart from one where the host never classified thinking at all (12.12 diag pass). */
   byType: Record<string, number>;
   /** Wall-clock span of the whole model output for this reply — first non-structural fragment to

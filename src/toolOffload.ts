@@ -94,11 +94,14 @@ async function enforceRetention(root: string): Promise<RetentionReport | undefin
   let freedBytes = 0;
   const deletedNames: string[] = [];
   for (const file of files) {
-    if (totalBytes - freedBytes <= RETENTION_CAP_BYTES) break;
+    // totalBytes is the honest running total — deletions subtract from it below, so the condition
+    // must not subtract freedBytes as well (double-counting stopped the pass one file early and
+    // could leave the store just over the cap; surfaced by the P4 retention tests).
+    if (totalBytes <= RETENTION_CAP_BYTES) break;
     try {
       await fs.unlink(file.path);
       freedBytes += file.bytes;
-      totalBytes -= file.bytes; // keep the running total honest for the log line only
+      totalBytes -= file.bytes;
       deletedNames.push(file.name);
     } catch (error) {
       console.log("[CtxZipper][diag] Retention: could not delete " + file.path + " — " + String(error));
@@ -220,14 +223,17 @@ export async function offloadLargeToolResults(
     return { messages, stats };
   }
 
-  // Retention runs last: a round that wrote nothing new still finds the store unchanged and returns
-  // undefined; a round that overfills it evicts oldest-first and says so on the log. Never fatal —
-  // if this throws (it should not), the catch above has long since handled the write path, so a
-  // retention failure is logged, never propagated into the user's turn.
-  try {
-    stats.pruned = await enforceRetention(offloadRoot(vaultPath));
-  } catch (error) {
-    console.log("[CtxZipper][diag] Retention pass failed:", error instanceof Error ? (error.stack || String(error)) : String(error));
+  // Retention runs last, and only when this round actually offloaded something: the store can only
+  // cross the cap while files are being added, and the last round that added any already ran the
+  // pass — a round with nothing to offload finds the store in exactly the state retention left it,
+  // so its readdir+stats are pure overhead (perf arc 20.12, P4). Never fatal — if this throws (it
+  // should not), the failure is logged, never propagated into the user's turn.
+  if (stats.offloaded > 0) {
+    try {
+      stats.pruned = await enforceRetention(offloadRoot(vaultPath));
+    } catch (error) {
+      console.log("[CtxZipper][diag] Retention pass failed:", error instanceof Error ? (error.stack || String(error)) : String(error));
+    }
   }
 
   return { messages: out, stats };
@@ -345,6 +351,73 @@ interface Bm25Corpus {
 const bm25Cache = new Map<string, Bm25Corpus>();
 
 /**
+ * Indexed documents across ALL cached corpora — the budget axis. Maintained exactly: +1 per newly
+ * indexed file, -1 per dropped document (retention eviction), and the full corpus count when a root
+ * leaves the cache. Healthy runs never look at it beyond the budget check below.
+ */
+let bm25CacheDocs = 0;
+
+/**
+ * Production ceiling on the whole cache. Per-root memory is already bounded by the retention cap,
+ * so the unbounded axis is the number of roots accumulated over a process lifetime (vault switches,
+ * parallel sessions, tests). The ceiling sits far above any realistic single-vault archive —
+ * hundreds to low thousands of offload files — so healthy runs never evict; it only clips
+ * pathological accumulation. Eviction is always safe: a miss rebuilds from disk, and names ARE
+ * content hashes, so a rebuild can never diverge from what was evicted.
+ */
+const MAX_CACHED_DOCS = 12000;
+
+/** Test seam: the ceiling is a module-level let so eviction can be exercised without writing
+ * thousands of files. Production never touches the setter below. */
+let maxCachedDocs = MAX_CACHED_DOCS;
+
+/** Test support: current footprint of the corpus cache (roots and indexed documents). */
+export function bm25CacheStats(): { roots: number; docs: number } {
+  return { roots: bm25Cache.size, docs: bm25CacheDocs };
+}
+
+/** Test support: drop every cached corpus and reset the counter so each test starts clean. */
+export function resetBm25Cache(): void {
+  bm25Cache.clear();
+  bm25CacheDocs = 0;
+}
+
+/** Test support: tighten the doc budget to exercise eviction cheaply. */
+export function setBm25DocBudgetForTest(docs: number): void {
+  maxCachedDocs = docs;
+}
+
+/** Re-insert so Map order stays oldest-first: the head of the cache is the least-recently-used root. */
+function touchCorpus(root: string, corpus: Bm25Corpus): void {
+  bm25Cache.delete(root);
+  bm25Cache.set(root, corpus);
+}
+
+/**
+ * Evicts least-recently-used roots (Map order) until the doc budget fits again. The root being
+ * loaded is never a candidate — evicting it would just force an immediate rebuild. Deletion during
+ * iteration is safe for Map. One diag line per eviction event, event-driven like every other line.
+ */
+function evictOverBudget(keepRoot: string): void {
+  if (bm25CacheDocs <= maxCachedDocs) return;
+  let evictedRoots = 0;
+  let evictedDocs = 0;
+  for (const [root, corpus] of bm25Cache) {
+    if (bm25CacheDocs <= maxCachedDocs) break;
+    if (root === keepRoot) continue;
+    bm25Cache.delete(root);
+    bm25CacheDocs -= corpus.docs.size;
+    evictedRoots += 1;
+    evictedDocs += corpus.docs.size;
+  }
+  if (evictedRoots > 0) {
+    console.log(
+      `[CtxZipper][diag] BM25 corpus cache: evicted ${evictedRoots} root(s), ${evictedDocs} indexed doc(s) over the ${maxCachedDocs}-doc budget — they rebuild from disk on next use`,
+    );
+  }
+}
+
+/**
  * Loads (or reuses) the corpus for one offload root — INCREMENTALLY. The old build re-indexed EVERY file
  * whenever a single file appeared or vanished, so once offloading trickled in, each query paid O(archive).
  * Now the cache is maintained in place: only files not yet indexed are read and added; entries whose file
@@ -359,6 +432,8 @@ async function loadCorpus(root: string): Promise<Bm25Corpus> {
   try {
     names = (await fs.readdir(root)).filter(name => name.endsWith(".txt"));
   } catch {
+    // Even a failed readdir used the cached corpus, so it counts as a recency touch.
+    if (cached !== undefined) touchCorpus(root, cached);
     return cached ?? { docs: new Map() };
   }
 
@@ -371,6 +446,7 @@ async function loadCorpus(root: string): Promise<Bm25Corpus> {
       if (!cached.docs.has(key)) {
         try {
           cached.docs.set(key, bm25IndexDocument(stripOffloadHeader(await fs.readFile(path.join(root, name), "utf8"))));
+          bm25CacheDocs += 1;
         } catch {
           // Unreadable file: absent from the corpus — its pointer will fail the score gate anyway.
         }
@@ -379,8 +455,13 @@ async function loadCorpus(root: string): Promise<Bm25Corpus> {
     // Removals: retention (or anything else) evicting files drops their entries in place. Checking every
     // cached key covers simultaneous add+remove rounds too, where sizes alone would look unchanged.
     for (const key of [...cached.docs.keys()]) {
-      if (!present.has(key)) cached.docs.delete(key);
+      if (!present.has(key)) {
+        cached.docs.delete(key);
+        bm25CacheDocs -= 1;
+      }
     }
+    touchCorpus(root, cached);
+    evictOverBudget(root);
     return cached;
   }
 
@@ -388,12 +469,14 @@ async function loadCorpus(root: string): Promise<Bm25Corpus> {
   for (const name of names) {
     try {
       docs.set(name.slice(0, -4), bm25IndexDocument(stripOffloadHeader(await fs.readFile(path.join(root, name), "utf8"))));
+      bm25CacheDocs += 1;
     } catch {
       // Unreadable file: absent from the corpus — its pointer will fail the score gate below anyway.
     }
   }
   const corpus: Bm25Corpus = { docs };
   bm25Cache.set(root, corpus);
+  evictOverBudget(root);
   return corpus;
 }
 

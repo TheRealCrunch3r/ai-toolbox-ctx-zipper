@@ -24,7 +24,9 @@ import { demoteAuthorityLines, hashOf } from "./compaction";
  * Safety rules mirror toolOffload.ts: best-effort throughout (any failure degrades, never throws into the
  * prediction loop), messages are only ever READ (window object identity untouched), and the durable cache
  * is content-addressed so two identical attachments converge on one sheet and a stable hash is never
- * re-extracted.
+ * re-extracted. A process-local memo (perf arc 20.12, owner-approved) additionally lets a repeat encounter
+ * skip the byte decode, the content hash and the disk read; the memo never leaves the process, so disk
+ * remains the durable truth across restarts.
  */
 
 /** Where fact-sheets live: same rulebook as offload/pins — vault when configured, else plugin data area. */
@@ -316,6 +318,41 @@ export function renderSheetSection(entries: Array<SheetEntry>): string {
   return lines.join("\n");
 }
 
+// ---------------------------------------------------------------------------
+// Process-local memo (perf arc 20.12, owner-approved)
+// ---------------------------------------------------------------------------
+
+/**
+ * A sheet's address and text are stable once resolved — the content-addressed file is never rewritten —
+ * so a repeat encounter in a later message of the same process can skip the byte decode, the content hash
+ * and the disk read entirely. Keyed per vault: a fresh vault (a new chat, a test isolation boundary) gets
+ * a fresh memo, exactly like the disk cache it mirrors. The memo never leaves the process: disk remains
+ * the durable truth across restarts, and a sheet deleted under a memo entry self-heals on the next
+ * restart through the normal ENOENT path. Bounded FIFO per vault — evicting an entry only costs its next
+ * encounter a re-read, never correctness.
+ */
+interface MemoEntry {
+  address: string;
+  text: string;
+  unextractable: boolean;
+}
+
+const MAX_ATTACHMENT_MEMO = 256;
+const sheetMemo = new Map<string, Map<string, MemoEntry>>();
+
+function rememberSheet(vaultPath: string, dedupeKey: string, entry: MemoEntry): void {
+  let memo = sheetMemo.get(vaultPath);
+  if (memo === undefined) {
+    memo = new Map();
+    sheetMemo.set(vaultPath, memo);
+  }
+  if (memo.size >= MAX_ATTACHMENT_MEMO && !memo.has(dedupeKey)) {
+    const oldest = memo.keys().next().value;
+    if (oldest !== undefined) memo.delete(oldest);
+  }
+  memo.set(dedupeKey, entry);
+}
+
 /**
  * Walks the conversation's attachments: extract-and-cache every first encounter, and — when a compaction
  * cut is known — build the injection section from only those attachments BELOW the cut (messages still in
@@ -339,6 +376,19 @@ export async function collectAttachmentSheets(
       const dedupeKey = `${ref.identifier}|${ref.name}`;
       if (seenIdentifiers.has(dedupeKey)) continue;
       seenIdentifiers.add(dedupeKey);
+
+      // Memo hit (see the memo note above): the sheet's address and text are already resolved for this
+      // vault, so the byte decode, the content hash and the disk read are all skipped. A hit counts as
+      // cached — the sheet exists and nothing is re-extracted or rewritten, exactly what cached means.
+      const memo = sheetMemo.get(vaultPath)?.get(dedupeKey);
+      if (memo !== undefined) {
+        stats.cached += 1;
+        if (memo.unextractable) stats.unextractable += 1;
+        if (belowCutIndex !== undefined && index < belowCutIndex) {
+          entries.push({ ref, address: memo.address, text: memo.text, unextractable: memo.unextractable });
+        }
+        continue;
+      }
 
       try {
         const access = readAttachmentBytes(ref);
@@ -365,6 +415,8 @@ export async function collectAttachmentSheets(
 
         const unextractable = text.includes(UNEXTRACTABLE_MARKER);
         if (unextractable) stats.unextractable += 1;
+        // Memoize the resolved sheet for this vault's later encounters (see the memo note above).
+        rememberSheet(vaultPath, dedupeKey, { address, text, unextractable });
         // Injection covers only attachments that already left the window via compaction.
         if (belowCutIndex !== undefined && index < belowCutIndex) {
           entries.push({ ref, address, text, unextractable });

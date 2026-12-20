@@ -30,6 +30,14 @@ export const MEASUREMENT_RELAY_FILE = "ai-toolbox-measurement-relay.json";
 /** Test seam (house convention, cf. dataDir.ts setDataDirOverride): null = derive from stateDir(""). */
 let dirOverride: string | undefined;
 
+/**
+ * Relay directories confirmed created this process (perf arc 20.12, P3): the mkdir runs once per
+ * directory instead of once per post. Bounded like fileStore's lock chains — one entry per relay
+ * location. Entries are cleared on any failed write, so a folder deleted between rounds is recreated
+ * on the next one (see writeMeasurementRelay).
+ */
+const relayDirsReady = new Set<string>();
+
 /** The on-disk bridge payload. v guards format drift: an unknown version reads as absent, never as data. */
 export interface MeasurementRelayPayload {
   /** Wire-format version — readers must reject anything other than 1. */
@@ -64,6 +72,8 @@ export function setMeasurementRelayDirForTests(dir?: string): void {
  * ai_toolbox on its estimation routine (its staleness gate decides what "missing" means).
  */
 export async function writeMeasurementRelay(ctx: Measurement): Promise<void> {
+  const file = measurementRelayPath();
+  const dir = path.dirname(file);
   try {
     const payload: MeasurementRelayPayload = {
       v: 1,
@@ -76,10 +86,18 @@ export async function writeMeasurementRelay(ctx: Measurement): Promise<void> {
       payload.toolCount = ctx.schema.toolCount;
       payload.schemaIncluded = ctx.schema.included;
     }
-    const file = measurementRelayPath();
-    await fs.mkdir(path.dirname(file), { recursive: true });
+    const dirKnown = relayDirsReady.has(dir);
+    if (!dirKnown) {
+      await fs.mkdir(dir, { recursive: true });
+    }
     await fs.writeFile(file, JSON.stringify(payload), "utf8");
+    // Marked ready only after a full write landed; any failure below clears the marking, so a folder
+    // deleted between rounds is recreated on the next one — the mkdir self-healing is preserved.
+    if (!dirKnown) {
+      relayDirsReady.add(dir);
+    }
   } catch (error) {
+    relayDirsReady.delete(dir);
     console.log(
       "[CtxZipper][diag] Measurement-relay write failed (ai_toolbox will stay on its estimation routine):",
       error instanceof Error ? (error.stack || String(error)) : String(error),

@@ -124,6 +124,74 @@ function buildRecord(message: ChatMessage, seq: number, index: number): StoreRec
  */
 const watermarks = new Map<string, { lastAppendedIndex: number; lastSeq: number }>();
 
+/** On-disk twin of the in-memory watermark (P7): the memo dies with the process, so the first append
+ * after a restart would otherwise re-read the whole store just to re-derive what the last process
+ * already knew. The sidecar lets the next process pick up exactly where the last one stopped — but
+ * adoption is strict: it is trusted only while it names this fingerprint, this store version, and the
+ * store file's CURRENT stat matches what the sidecar recorded (size + mtime). Any external touch
+ * (another writer, a restore, a manual edit) breaks the match and drops the append to the full read,
+ * so the sidecar can never vouch for a file that changed since it was written. */
+const WATERMARK_SIDECAR_SUFFIX = ".watermark.json";
+
+interface WatermarkSidecar {
+  fingerprint: string;
+  version: number;
+  lastAppendedIndex: number;
+  lastSeq: number;
+  storeSize: number;
+  storeMtimeMs: number;
+}
+
+function sidecarPath(file: string): string {
+  return `${file}${WATERMARK_SIDECAR_SUFFIX}`;
+}
+
+/** Best-effort sidecar read: a missing, corrupt, or foreign-format file reads as "nothing to adopt". */
+async function readSidecar(file: string): Promise<WatermarkSidecar | undefined> {
+  try {
+    const parsed = JSON.parse(await fs.readFile(sidecarPath(file), "utf8")) as WatermarkSidecar;
+    if (
+      parsed.version === STORE_VERSION &&
+      typeof parsed.fingerprint === "string" &&
+      Number.isInteger(parsed.lastAppendedIndex) &&
+      Number.isInteger(parsed.lastSeq) &&
+      typeof parsed.storeSize === "number" &&
+      typeof parsed.storeMtimeMs === "number"
+    ) {
+      return parsed;
+    }
+  } catch {
+    // Missing or unreadable — the full read path is the fallback anyway.
+  }
+  return undefined;
+}
+
+/** Best-effort sidecar write after a completed append: records the file's stat at that moment, so a
+ * later process adopts only while nothing touched the store since. A failing write never costs the
+ * user their message — the in-memory watermark keeps working in this process regardless. */
+async function writeSidecar(file: string, fingerprintKey: string, lastAppendedIndex: number, lastSeq: number): Promise<void> {
+  try {
+    const stat = await fs.stat(file);
+    const sidecar: WatermarkSidecar = {
+      fingerprint: fingerprintKey,
+      version: STORE_VERSION,
+      lastAppendedIndex,
+      lastSeq,
+      storeSize: stat.size,
+      storeMtimeMs: stat.mtimeMs,
+    };
+    await fs.writeFile(sidecarPath(file), JSON.stringify(sidecar), "utf8");
+  } catch {
+    // Best-effort by design — same rule as everything else in this module.
+  }
+}
+
+/** Test support: drop the process-level watermark memo so a test can simulate a fresh process picking
+ * the watermark back up from the sidecar. Production never calls this. */
+export function resetWatermarksForTest(): void {
+  watermarks.clear();
+}
+
 /**
  * Appends the messages about to leave the context to their conversation's store. The handler calls this
  * BEFORE saveRecord advances splitIndex — that order is an invariant, not a preference: if state said
@@ -150,9 +218,12 @@ export async function appendMessages(
     // the only verbatim copy "what was actually said" exists in. The caller turns `paused` into a
     // visible in-chat note; nothing about that promise is left to whether the file shrinks again.
     let storeSize = 0;
+    let storeMtimeMs = 0;
     let fileExists = false;
     try {
-      storeSize = (await fs.stat(file)).size;
+      const stat = await fs.stat(file);
+      storeSize = stat.size;
+      storeMtimeMs = stat.mtimeMs;
       fileExists = true;
     } catch (statError) {
       if ((statError as NodeJS.ErrnoException).code !== "ENOENT") throw statError;
@@ -160,6 +231,22 @@ export async function appendMessages(
     if (storeSize >= MAX_STORE_BYTES && messages.length > 0) {
       result.paused = true;
       return { ...result, ok: true };
+    }
+
+    // Restart adoption (P7): with no in-memory memo yet, the sidecar can hand this process the last
+    // process's watermark — but only while the file's stat still matches exactly what the sidecar
+    // recorded. Any drift (another writer, a restore, an edit) leaves the memo unset and the append
+    // falls to the full read below, which is always correct.
+    if (fileExists && messages.length > 0 && watermarks.get(file) === undefined) {
+      const sidecar = await readSidecar(file);
+      if (
+        sidecar !== undefined &&
+        sidecar.fingerprint === fingerprintKey &&
+        sidecar.storeSize === storeSize &&
+        sidecar.storeMtimeMs === storeMtimeMs
+      ) {
+        watermarks.set(file, { lastAppendedIndex: sidecar.lastAppendedIndex, lastSeq: sidecar.lastSeq });
+      }
     }
 
     // Watermark fast path: no overlap possible and the file's header already proven compatible —
@@ -173,7 +260,10 @@ export async function appendMessages(
       }
       result.appended = messages.length;
       await fs.appendFile(file, `${fastLines.join("\n")}\n`, "utf8");
-      watermarks.set(file, { lastAppendedIndex: baseIndex + messages.length - 1, lastSeq: mark.lastSeq + messages.length });
+      const nextIndex = baseIndex + messages.length - 1;
+      const nextSeq = mark.lastSeq + messages.length;
+      watermarks.set(file, { lastAppendedIndex: nextIndex, lastSeq: nextSeq });
+      await writeSidecar(file, fingerprintKey, nextIndex, nextSeq);
       result.ok = true;
       return result;
     }
@@ -209,9 +299,22 @@ export async function appendMessages(
           createdAt: new Date().toISOString(),
         } satisfies StoreHeader),
       );
+      // The rewrite replaces the file, so every record that survived the parse must be re-serialized
+      // here — dropping them would turn "recoverable up to the corrupt tail" into "everything before
+      // the tail is gone", the silent data loss this store exists to prevent. An incompatible store
+      // keeps nothing (keptRecords is empty), so a foreign file is still discarded wholesale.
+      for (const record of keptRecords) {
+        lines.push(JSON.stringify(record));
+      }
     }
 
-    let highestSeq = 0;
+    // Watermark correctness: when EVERY message dedup-skips (a repeated append of an already-stored range —
+    // e.g. after a failed saveRecord retry), no record is built and a 0 seed would leave highestSeq at 0.
+    // The watermark write below would then claim lastSeq 0 while the file holds seq 1..N, and the next
+    // fast-path append (baseIndex above everything stored) computes `lastSeq + 1 + offset` = 1..N again —
+    // duplicating existing seq numbers. Seed with the highest seq the file actually holds: nextSeq - 1 is
+    // the max kept seq (0 when nothing was kept, e.g. a rewrite-from-scratch).
+    let highestSeq = nextSeq - 1;
     messages.forEach((message, offset) => {
       const index = baseIndex + offset;
       if (seenIndexes.has(index)) {
@@ -233,9 +336,12 @@ export async function appendMessages(
       else await fs.appendFile(file, content, "utf8");
     }
     // Watermark update: every index in the range is now stored (appended or dedup-skipped because it
-    // already was), so the fast-path claim stays true for any higher baseIndex.
+    // already was), so the fast-path claim stays true for any higher baseIndex. The sidecar persists
+    // the same claim for the next process — written only after the file write succeeded above.
     if (messages.length > 0) {
-      watermarks.set(file, { lastAppendedIndex: baseIndex + messages.length - 1, lastSeq: highestSeq });
+      const nextIndex = baseIndex + messages.length - 1;
+      watermarks.set(file, { lastAppendedIndex: nextIndex, lastSeq: highestSeq });
+      await writeSidecar(file, fingerprintKey, nextIndex, highestSeq);
     }
     result.ok = true;
   } catch (error) {

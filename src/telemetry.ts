@@ -1,5 +1,4 @@
-import * as fs from "fs/promises";
-import { parseJsonObject, withFileLock, writeJsonAtomic } from "./fileStore";
+import { readJsonMemo, withFileLock, writeJsonAtomic } from "./fileStore";
 
 /**
  * Never-refetched telemetry: the observability bridge from "compression happened" to "memory loss
@@ -37,14 +36,12 @@ export function emptyRecord(): TelemetryRecord {
 const memoryTelemetry = new Map<string, TelemetryRecord>();
 
 async function loadFile(dir: string): Promise<Record<string, TelemetryRecord>> {
-  // Shape-guarded parse: a corrupt file (or one record whose leftWindow is not an array) degrades to
-  // "no record" instead of throwing later at `record.leftWindow.push(...)` inside the best-effort chain.
-  let parsed: Record<string, unknown> | undefined;
-  try {
-    parsed = parseJsonObject(await fs.readFile(`${dir}/${TELEMETRY_FILE_NAME}`, "utf8"));
-  } catch {
-    parsed = undefined;
-  }
+  // Stat-validated memo (fileStore.readJsonMemo): an unchanged telemetry file skips read+parse
+  // entirely — every post records, and the file only changes when a merge writes. The fresh map below
+  // keeps recordTelemetry's top-level `file[key] = record` away from the cached parse; a corrupt file
+  // (or one record whose leftWindow is not an array) still degrades to "no record" instead of throwing
+  // later at `record.leftWindow.push(...)` inside the best-effort chain.
+  const parsed = await readJsonMemo(`${dir}/${TELEMETRY_FILE_NAME}`);
   const file: Record<string, TelemetryRecord> = {};
   if (parsed !== undefined) {
     for (const [key, value] of Object.entries(parsed)) {
@@ -86,7 +83,11 @@ export async function recordTelemetry(
   // the first chat's entry (lost update). Atomic write keeps a crash from leaving a corrupt file.
   return withFileLock(`${dir}/${TELEMETRY_FILE_NAME}`, async () => {
     const file = await loadFile(dir);
-    const record = memoryTelemetry.get(key) ?? file[key] ?? emptyRecord();
+    const fromMemory = memoryTelemetry.get(key);
+    // The disk record is copied before anything below pushes into it: loadFile's parse may be the
+    // stat-validated memo entry, and that cached object must stay exactly what the file said when it
+    // was cached — mutating it in place would corrupt the memo for every later hit.
+    const record = fromMemory ?? (file[key] !== undefined ? { ...file[key], leftWindow: [...file[key].leftWindow], refetched: [...file[key].refetched] } : emptyRecord());
 
     // Entries that reached disk outside this process's memory must survive the write-back below.
     const onDisk = file[key];

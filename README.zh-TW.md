@@ -2,14 +2,14 @@
 <a href="README.md">English</a> · <a href="README.de.md">Deutsch</a> · <a href="README.es.md">Español</a> · <a href="README.zh-CN.md">简体中文</a> · <b>繁體中文</b><br/>
 <h1>Ctx-Zipper — 面向 LM Studio 本地 LLM 的就地上下文壓縮外掛</h1><hr/>
 <b>雙外掛方案中的壓縮半邊。</b>`ai_toolbox` 提供工具（117 個）；本外掛接管預測循環，<b>就地</b>壓縮上下文，讓對話在觸及上下文上限之後仍能繼續。<br/>可逆壓縮 · 安全切點絕不拆散工具對 · KV 快取友好的分塊摘要 —— 完全本地，無需雲端。
-<br/><a href="#"><img src="https://img.shields.io/badge/version-v0.1.4-2f80ed?style=plastic" alt="version v0.1.4"/></a> <a href="#獨立運行僅本外掛"><img src="https://img.shields.io/badge/tools-2%20offered-7c3aed?style=plastic" alt="提供 2 個工具 —— recall 與 usage 隨真實會話提供"/></a> <a href="#"><img src="https://img.shields.io/badge/tests-160%20green%20%C2%B7%2017%20suites-3fb950?style=plastic" alt="tests 160 green · 17 suites"/></a> <a href="#"><img src="https://img.shields.io/badge/LM%20Studio-plugin-e84393?style=plastic" alt="LM Studio 外掛"/></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/TheRealCrunch3r/ai-toolbox-ctx-zipper?style=plastic" alt="license MIT (live-verified from LICENSE)"/></a> <a href="#"><img src="https://img.shields.io/badge/runtime-Node%20%E2%89%A5%2020-83cd29?style=plastic&logo=node.js" alt="runtime Node ≥ 20"/></a><br/>
+<br/><a href="#"><img src="https://img.shields.io/badge/version-v0.1.5-2f80ed?style=plastic" alt="version v0.1.5"/></a> <a href="#獨立運行僅本外掛"><img src="https://img.shields.io/badge/tools-2%20offered-7c3aed?style=plastic" alt="提供 2 個工具 —— recall 與 usage 隨真實會話提供"/></a> <a href="#"><img src="https://img.shields.io/badge/tests-215%20green%20%C2%B7%2022%20suites-3fb950?style=plastic" alt="tests 215 green · 22 suites"/></a> <a href="#"><img src="https://img.shields.io/badge/LM%20Studio-plugin-e84393?style=plastic" alt="LM Studio 外掛"/></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/TheRealCrunch3r/ai-toolbox-ctx-zipper?style=plastic" alt="license MIT (live-verified from LICENSE)"/></a> <a href="#"><img src="https://img.shields.io/badge/runtime-Node%20%E2%89%A5%2020-83cd29?style=plastic&logo=node.js" alt="runtime Node ≥ 20"/></a><br/>
 <b>文件：</b><a href="DOCUMENTATION.md">Documentation</a> · <a href="QUICK_START.md">Quick Start</a> · <a href="ARCHITECTURE.md">Architecture</a> · <a href="SETTINGS_REFERENCE.md">Settings Reference</a> · <a href="CHANGELOG.md">Changelog</a><br/>
 <a href="CONTRIBUTING.md">Contributing</a> · <a href="SECURITY.md">Security</a> · <a href="GLOSSARY.md">Glossary</a><br/>
 <br>
 <b>🚀 輕鬆安裝：</b><code>npm run install-plugin  (lms dev --install -y)</code> 或將 <b>dist/</b> 資料夾複製到 LM Studio 外掛目錄<br/>
 </div>
 
-`v0.1.4` · `160 項測試全綠（17 個檔案）` · `5 種語言` · `MIT` · `Node 20+` · [`ai_toolbox` v1.9.27](https://github.com/TheRealCrunch3r/ai-toolbox) 的伴侶外掛
+`v0.1.5` · `215 項測試全綠（22 個檔案）` · `5 種語言` · `MIT` · `Node 20+` · [`ai_toolbox` v1.9.27](https://github.com/TheRealCrunch3r/ai-toolbox) 的伴侶外掛
 
 ## 亮點
 
@@ -19,6 +19,7 @@
 - **附件事實表 + `get_context_usage`** —— 每個附件在首次出現時提煉為逐字事實（數字、路徑、識別符）並依內容雜湊快取；壓縮之後模型仍保有這些事實，并可詢問外掛其上下文視窗實際已用多少。
 - **結構化狀態 + never-refetched 遙測** —— 整合筆記保留決策/路徑/未決問題；外掛並測量哪些卸載內容真正回到了上下文。
 - **開箱即用的實證調優** —— 可設定的工具預算預留（`toolReservePercent`）加滾動式壓縮結果日誌（JSONL），讓閾值按模型以真實數字校準；環境盲文表盤在橫幅上即時顯示摘要進度。
+- **Slash 命令（`/compact` `/compress` `/usage`）** —— 按需強制壓縮與實測視窗報告，均在本地完成、不呼叫模型：每個數字都是本輪實測值，或是誠實的拒絕——絕非估算。
 
 ## 在方案中的角色
 
@@ -70,9 +71,11 @@ LM Studio 核心禁止在同一外掛內同時存在 tools-provider 與 `predict
 npm install
 npx lms dev            :: 開發模式 / 安裝
 npm run typecheck      :: tsc --noEmit
+npm run lint           :: eslint src
+npm test               :: vitest — 22 個檔案 / 215 項測試全綠
 ```
 
-沒有自己的完整測試正典：閘門紀律仍由 ai_toolbox 承擔。
+閘門紀律在本倉庫：typecheck · lint · build · vitest（22 個檔案 / 215 項測試）。大型跨外掛回歸正典仍由 ai_toolbox 承擔。
 
 ## 驗證清單（雙外掛運行「GO」之前）
 
@@ -87,4 +90,4 @@ npm run typecheck      :: tsc --noEmit
 
 ## 發布說明
 
-版本歷史 → [RELEASE_NOTES.md](RELEASE_NOTES.md) · Keep-a-Changelog 格式的原詳細日誌 → [CHANGELOG.md](CHANGELOG.md)。最新：**v0.1.4** — 外部程式碼稽核缺陷波（13 項修正/加固，含原子檔案儲存、重試冪等與快取鍵衝突修正）以及效能波（平行 Tokenizer 遍歷、先評分後讀取的回填、歸檔儲存水位線快速路徑）。完整細節見 CHANGELOG.md。
+版本歷史 → [RELEASE_NOTES.md](RELEASE_NOTES.md) · Keep-a-Changelog 格式的原詳細日誌 → [CHANGELOG.md](CHANGELOG.md)。最新：**v0.1.5**（20.12）— 終止的預測請求表述為引擎停止狀態（而非原始堆疊追蹤）+ 削減瞬態頁腳轉譯（`ed4ec20`），無工具回覆像 act() 路徑一樣路由推理，效能波 3（備忘、批次寫入、有界快取、水位線附屬、快取遙測）以及斜線命令 `/compact` `/compress` `/usage` —— 本地回應、無模型呼叫。v0.1.4 一線帶來外部稽核缺陷波 + 效能波。完整細節見 CHANGELOG.md。

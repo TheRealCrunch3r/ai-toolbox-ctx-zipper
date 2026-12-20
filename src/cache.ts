@@ -11,6 +11,21 @@ import { parseJsonObject, withFileLock, writeJsonAtomic } from "./fileStore";
 export type SummaryCache = {
   get: (key: string) => Promise<string | undefined>;
   set: (key: string, value: string) => Promise<void>;
+  /**
+   * Optional batch write (perf arc 20.12, P5). Applies every pair under ONE lock and ONE atomic file
+   * write instead of one full rewrite per pair — a summarize round with K cache misses used to pay K
+   * rewrites of the whole file. Implementations without it keep the exact per-key behavior: callers
+   * fall back to `set` per pair whenever this is undefined.
+   */
+  setMany?: (pairs: ReadonlyArray<readonly [string, string]>) => Promise<void>;
+  /**
+   * Optional namespace prune (perf arc 20.12, P5). Drops every entry whose key does not start with
+   * `keepPrefix` — entries from an older transcript version or chunk budget can never be HIT by the
+   * current keys, and keeping them let the cache file grow across every bump. Persists the prune only
+   * when something was actually dropped; returns the dropped count. Implementations without it simply
+   * keep every entry.
+   */
+  pruneStale?: (keepPrefix: string) => Promise<number>;
 };
 
 const CHUNK_FILE = ".ctx-zipper-chunks.json";
@@ -23,6 +38,10 @@ export function createMemoryCache(): SummaryCache {
     },
     async set(key, value) {
       store.set(key, value);
+    },
+    // Trivial for a Map — no persistence, so no prune counterpart (version bumps restart the process).
+    async setMany(pairs) {
+      for (const [key, value] of pairs) store.set(key, value);
     },
   };
 }
@@ -72,6 +91,33 @@ export function createFileCache(vaultPath: string): SummaryCache {
         store = entries;
         await writeJsonAtomic(target, entries).catch(() => undefined); // disk trouble must not kill a prediction round
       });
+    },
+    async setMany(pairs) {
+      if (pairs.length === 0) return;
+      // Same serialization and atomicity as `set` — once for the whole batch instead of once per pair.
+      await withFileLock(target, async () => {
+        const entries = await loadStore();
+        for (const [key, value] of pairs) entries[key] = value;
+        store = entries;
+        await writeJsonAtomic(target, entries).catch(() => undefined); // disk trouble must not kill a prediction round
+      });
+    },
+    async pruneStale(keepPrefix) {
+      let dropped = 0;
+      await withFileLock(target, async () => {
+        const entries = await loadStore();
+        const kept: Record<string, string> = {};
+        for (const [key, value] of Object.entries(entries)) {
+          if (key.startsWith(keepPrefix)) kept[key] = value;
+          else dropped += 1;
+        }
+        if (dropped > 0) {
+          store = kept;
+          // Persist only when the prune actually removed something — a no-op prune costs no write.
+          await writeJsonAtomic(target, kept).catch(() => undefined);
+        }
+      });
+      return dropped;
     },
   };
 }
