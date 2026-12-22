@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { type SummaryCache } from "./cache";
 import { cachedCount } from "./tokenAccounting";
 import { type FunctionSchemaPort } from "./schemaAccounting";
+import { safeSlice } from "./textSafety";
 
 /**
  * The compaction core: decides where the live history gets cut, what the model still sees verbatim,
@@ -219,13 +220,14 @@ export function fingerprint(messages: Array<EngineMessage>): string {
 
 /** Human-shape slug of the first user turn, hash-suffixed: a vault of bare hex folders is one nobody opens. */
 function slugify(text: string): string {
-  return text
-    .toLowerCase()
-    .split(/[^\p{L}\p{N}]+/u)
-    .filter(part => part !== "")
-    .join("-")
-    .slice(0, 48)
-    .replace(/-+$/, "");
+  return safeSlice(
+    text
+      .toLowerCase()
+      .split(/[^\p{L}\p{N}]+/u)
+      .filter(part => part !== "")
+      .join("-"),
+    48,
+  ).replace(/-+$/, "");
 }
 
 /** Names a conversation's archive folder after what the user first asked. */
@@ -338,10 +340,12 @@ function renderOne(message: EngineMessage): string {
   if (outcomes.length > 0) {
     blocks.push(outcomes.map(outcome => {
       const full = String(outcome.content);
-      const shown = full.slice(0, TRANSCRIPT_RESULT_CHARS);
+      // Surrogate-safe cut: a raw slice(0, 2000) split the 🤖 of a zh-CN locale line mid-pair on 22.12 and the
+      // dangling high surrogate killed countTokens with a 400 (parse_error.101) — see textSafety.
+      const shown = safeSlice(full, TRANSCRIPT_RESULT_CHARS);
       // Honesty marker: a truncated head must never read as the whole result.
       const suffix = full.length > TRANSCRIPT_RESULT_CHARS
-        ? ` [truncated: ${full.length} chars total, first ${TRANSCRIPT_RESULT_CHARS} shown — full text archived or offloaded]`
+        ? ` [truncated: ${full.length} chars total, first ${shown.length} shown — full text archived or offloaded]`
         : "";
       return `[tool result: ${shown}${suffix}]`;
     }).join("\n"));

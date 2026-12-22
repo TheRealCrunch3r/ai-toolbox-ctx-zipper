@@ -8,7 +8,7 @@
 <b>🚀 Easy install:</b> <code>npm run install-plugin  (lms dev --install -y)</code> OR copy the <b>dist/</b> folder into your LM Studio plugins directory<br/>
 </div>
 
-`v0.1.5` · `215 tests green (22 files)` · `5 locales` · `MIT` · `Node 20+` · companion of [`ai_toolbox` v1.9.27](https://github.com/TheRealCrunch3r/ai-toolbox)
+`v0.1.5` · `224 tests green (23 files)` · `5 locales` · `MIT` · `Node 20+` · companion of [`ai_toolbox` v1.9.27](https://github.com/TheRealCrunch3r/ai-toolbox)
 
 ## Highlights
 
@@ -90,10 +90,10 @@ npm install
 npx lms dev            :: Dev mode / installation
 npm run typecheck      :: tsc --noEmit
 npm run lint           :: eslint src
-npm test               :: vitest — 22 files / 215 tests green
+npm test               :: vitest — 23 files / 224 tests green
 ```
 
-Gate discipline lives in this repo: typecheck · lint · build · vitest (22 files / 215 tests). The large cross-plugin regression canon stays with ai_toolbox.
+Gate discipline lives in this repo: typecheck · lint · build · vitest (23 files / 224 tests). The large cross-plugin regression canon stays with ai_toolbox.
 
 ## Verification checklist (before "GO for two-plugin operation")
 

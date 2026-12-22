@@ -3,6 +3,7 @@ import * as fs from "fs/promises";
 import * as path from "path";
 import { stateDir } from "./archive";
 import { hashOf } from "./compaction";
+import { safeSlice } from "./textSafety";
 
 /**
  * Tool-output offloading (Redis context-compaction reference, phase 2): a tool result that dwarfs the
@@ -138,13 +139,14 @@ export interface OffloadResult {
 
 /** One pointer body: what left, where it lives, and enough of its head to recognise it. */
 function pointerText(relativeFile: string, bytes: number, hash: string, fullText: string): string {
-  const preview = fullText.slice(0, PREVIEW_CHARS);
+  // Surrogate-safe head cut — the pointer rides in the live window, so a dangling half would poison the prompt.
+  const preview = safeSlice(fullText, PREVIEW_CHARS);
   return [
     // hashOf yields a 16-hex-char slice of SHA-256 — labelled plainly so nobody mistakes it for the full digest.
     `[tool output offloaded — ${bytes} bytes, content-hash ${hash}]`,
     `Full text saved to: ${relativeFile}`,
     "Read that file if this result is needed; do not guess its contents.",
-    "--- first " + PREVIEW_CHARS + " characters ---",
+    "--- first " + preview.length + " characters ---",
     preview,
   ].join("\n");
 }
@@ -548,7 +550,7 @@ export async function injectRelevantOffloads(
           parts.push({ ...(result.toolCallId !== undefined ? { toolCallId: result.toolCallId } : {}), type: "toolCallResult", content: result.content });
           continue;
         }
-        const slice = body.slice(0, budget);
+        const slice = safeSlice(body, budget); // surrogate-safe page-in head; lengths below adapt to what survived the cut
         parts.push({
           ...(result.toolCallId !== undefined ? { toolCallId: result.toolCallId } : {}),
           type: "toolCallResult",
@@ -628,9 +630,10 @@ export async function recallOffloads(
         continue; // Evicted or unreadable between index and read — skip silently, ranking already done.
       }
       const sliceChars = Math.min(budget, body.length);
-      hits.push({ hash: entry.hash, score: entry.score, charsShown: sliceChars, bodyChars: body.length });
-      bodies.set(entry.hash, body.slice(0, sliceChars));
-      budget -= sliceChars;
+      const shown = safeSlice(body, sliceChars); // surrogate-safe: recall bodies ride back into the live prompt
+      hits.push({ hash: entry.hash, score: entry.score, charsShown: shown.length, bodyChars: body.length });
+      bodies.set(entry.hash, shown);
+      budget -= shown.length;
     }
     return { hits, bodies, scanned: corpus.docs.size };
   } catch {

@@ -443,6 +443,15 @@ describe("renderTranscript honesty marker (item 7)", () => {
     const rendered = renderTranscript([msg({ role: "tool", text: "", results: [{ content: "tiny" }] })]);
     expect(rendered).not.toContain("[truncated:");
   });
+
+  it("cuts an emoji-straddling tool result without leaving a dangling surrogate half", () => {
+    // Live crash geometry 22.12: 2108-char result, 🤖 (U+D83E U+DD16) straddling index 1999/2000 —
+    // a raw slice(0, 2000) shipped the lone high half and the engine answered parse_error.101 with a 400.
+    const long = "e".repeat(1999) + "\u{1F916}" + "t".repeat(107);
+    const rendered = renderTranscript([msg({ role: "tool", text: "", results: [{ content: long }] })]);
+    expect(rendered).toContain(`[tool result: ${"e".repeat(1999)} [truncated: 2108 chars total, first 1999 shown`);
+    expect(rendered).not.toContain("\ud83e");
+  });
 });import { stripDeliberationPreamble } from "../compaction";
 
 describe("stripDeliberationPreamble", () => {

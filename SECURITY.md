@@ -35,4 +35,4 @@ Everything else stays in memory. No network calls: measurement runs through the 
 Open an issue on the repository (or follow the disclosure path of the [ai_toolbox](https://github.com/TheRealCrunch3r/ai-toolbox) project while the two repos are developed in lockstep). For anything touching user data at rest, prefer private contact over a public issue.
 
 ---
-*Gates at last verification (20.12.2026): typecheck ✅ · lint ✅ · build ✅ · vitest 22 files / 215 tests green.*
+*Gates at last verification (22.12.2026): typecheck ✅ · lint ✅ · build ✅ · vitest 23 files / 224 tests green.*

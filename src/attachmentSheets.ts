@@ -2,6 +2,7 @@ import * as fs from "fs/promises";
 import * as path from "path";
 import { stateDir } from "./archive";
 import { demoteAuthorityLines, hashOf } from "./compaction";
+import { safeSlice } from "./textSafety";
 
 /**
  * Attachment fact-sheets (plan P5, owner-approved 13.12): the first time a file attachment appears in
@@ -267,7 +268,7 @@ function buildTextSheet(header: Array<string>, text: string): FactSheetBuild {
   let joined = lines.join("\n");
   if (joined.length > SHEET_MAX_CHARS) {
     // Honest truncation: a clipped fact-sheet says so instead of pretending to be complete.
-    joined = `${joined.slice(0, SHEET_MAX_CHARS)}\n[sheet truncated at ${SHEET_MAX_CHARS} characters — the verbatim archive remains the full record]`;
+    joined = `${safeSlice(joined, SHEET_MAX_CHARS)}\n[sheet truncated at ${SHEET_MAX_CHARS} characters — the verbatim archive remains the full record]`;
   }
   return { text: joined, unextractable: false };
 }

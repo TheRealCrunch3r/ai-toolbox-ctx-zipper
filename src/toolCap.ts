@@ -10,6 +10,8 @@
  * This is where owning the prediction loop actually pays off.
  */
 
+import { safeSlice } from "./textSafety";
+
 /** Deliberately coarse: a real per-call token count would cost more than it saves. */
 const CHARS_PER_TOKEN = 4;
 
@@ -31,9 +33,13 @@ function notice(kept: number, total: number): string {
   );
 }
 
-/** Cuts one string to the budget and appends an honest notice about what was lost. */
+/** Cuts one string to the budget and appends an honest notice about what was lost.
+ *  The cut itself is surrogate-safe: an emoji straddling the boundary loses both halves rather than
+ *  shipping a dangling one that would kill the engine's JSON parser downstream (see textSafety). */
 function capText(text: string, maxChars: number): string {
-  return text.length <= maxChars ? text : text.slice(0, maxChars) + notice(maxChars, text.length);
+  if (text.length <= maxChars) return text;
+  const kept = safeSlice(text, maxChars);
+  return kept + notice(kept.length, text.length);
 }
 
 /**
