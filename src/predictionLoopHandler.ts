@@ -46,6 +46,7 @@ import {
 import { configSchematics } from "./config";
 import { buildToolDefinitions, type FunctionSchemaPort } from "./schemaAccounting";
 import { capTools } from "./toolCap";
+import { claimAnnouncement, getUpdateStatus, LOCAL_VERSION } from "./updateChecker";
 
 // Phase 4: these came from deriving the SDK's unexported controller types; the ports in
 // ./sdkPort name them directly, so no Awaited<ReturnType<...>> gymnastics are needed.
@@ -121,6 +122,11 @@ export async function handlePredictionLoop(ctl: LoopHandlerControllerPort) {
   // rides only when the session has tools at all (gate further down) — a refused or zero-tool session
   // stays genuinely tool-less, which boundary contracts #2/#3 promise and flag loudly.
   const globalConfig = ctl.getGlobalPluginConfig(configSchematics);
+  // Update check (ported from ai_toolbox's updateChecker, adapted 22.12): fire-and-forget — at most
+  // one hub fetch per machine per day (24h TTL inside getUpdateStatus, stamped on every attempt),
+  // and exactly ONE status line per published version per install (dual latch: state file + process).
+  // Nothing here may throw into the prediction loop; announceUpdateOnce swallows everything.
+  void announceUpdateOnce(ctl, globalConfig.get<string>("vaultPath").trim());
   const recallAttached = tools.length > 0;
 
   ctl.debug(`Tool use session: opened=${sessionOpened}, tools=${tools.length}`);
@@ -1292,4 +1298,24 @@ export function createGenStats(): { track(fragment: PredictionFragmentPort): voi
       };
     },
   };
+}
+/**
+ * One-shot update notice (22.12 port from ai_toolbox): fetch the published .VERSION (24h-cached),
+ * and when a strictly-newer version exists that this install has not announced yet, post a single
+ * "done" status line — the same surface the stats footer rides. Fire-and-forget by construction;
+ * never throws into the prediction loop.
+ */
+async function announceUpdateOnce(ctl: LoopHandlerControllerPort, vaultPath: string): Promise<void> {
+  try {
+    const status = await getUpdateStatus(vaultPath);
+    if (status === null) return; // quiet: fresh cache, same/older, or any degradation
+    if (!claimAnnouncement(vaultPath, status.version)) return; // already told this version
+    ctl.createStatus({
+      status: "done",
+      text: `📦 ctx-zipper ${status.version} is available (installed ${LOCAL_VERSION}) — update via LM Studio → Extensions, or ${status.url}`,
+    });
+    console.log(`[CtxZipper][UPDATE-CHECK] Update notice posted: ${status.version} (installed ${LOCAL_VERSION})`);
+  } catch (err) {
+    console.warn("[CtxZipper][UPDATE-CHECK] Notice failed (non-fatal):", err instanceof Error ? err.message : String(err));
+  }
 }

@@ -59,7 +59,7 @@ Both answers are local: one Context-labelled block, no prediction, no stats foot
 npm run typecheck    # tsc --noEmit
 npm run lint         # eslint src
 npm run build        # tsc -p tsconfig.json
-npm test             # vitest — 23 files / 224 tests green (22.12.2026)
+npm test             # vitest — 24 files / 237 tests green (22.12.2026)
 ```
 
 Dev workflow and gate discipline → [CONTRIBUTING.md](CONTRIBUTING.md).

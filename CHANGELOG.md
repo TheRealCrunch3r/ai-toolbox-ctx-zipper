@@ -5,7 +5,9 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.1.6] - 2026-12-22
+### Added
+- **Update check with one-shot in-chat notice** (new `src/updateChecker.ts`, wired into `predictionLoopHandler.ts`): the plugin checks the published `.VERSION` on the LM Studio hub (`…/ai-toolbox-ctx-zipper/files/.VERSION`, verified live 22.12: HTTP 200, single v-prefixed token) at most once per machine per 24h — stamped on every attempt incl. failures — and posts exactly ONE status line per published version per install when a strictly-newer version exists: "📦 ctx-zipper vX.Y.Z is available (installed vA.B.C) — update via LM Studio → Extensions". State lives in `update-check.json` inside the plugin's persistent data dir (survives reinstalls); dedupe is dual-latched (state file + per-process). Desktop toast deliberately absent: this SDK's PluginContext exposes no client/system.notify surface (verified against the installed d.ts), so the prediction loop's status line is the only honest channel. `LOCAL_VERSION` joins the version-stamp contract (package.json + manifest.json + .VERSION + constant), drift-guarded by a test. No config surface changed, no dismiss tool (once-per-version construction makes it unnecessary). Pins: `src/tests/updateChecker.test.ts` — compare edges, both parse shapes, TTL stamping (cache hit never re-stamps), failure degradation, corrupt-state tolerance, announcement latches, drift guard.
 
 ### Changed
 - **Command prefix switched from `/` to `#`** (`src/commands.ts`): the command table now recognises `#compact`, `#compress` and `#usage` only. LM Studio treats a leading `/` specially in some chat surfaces, so the hashtag prefix fires unambiguously everywhere. Detection rules are unchanged (first word of the most recent user message, case-insensitive); `predictionLoopHandler.ts` logs a near-miss diagnostic for any command-like first word that did not match.

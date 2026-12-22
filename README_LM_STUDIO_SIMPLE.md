@@ -8,7 +8,7 @@
 <b>🚀 Easy install:</b> <code>npm run install-plugin  (lms dev --install -y)</code> OR copy the <b>dist/</b> folder into your LM Studio plugins directory<br/>
 </div>
 
-`v0.1.5` · `224 tests green (23 files)` · `5 locales` · `MIT` · `Node 20+` · companion of [`ai_toolbox` v1.9.27](https://github.com/TheRealCrunch3r/ai-toolbox)
+`v0.1.6` · `237 tests green (24 files)` · `5 locales` · `MIT` · `Node 20+` · companion of [`ai_toolbox` v1.9.27](https://github.com/TheRealCrunch3r/ai-toolbox)
 
 ## Highlights
 
@@ -90,10 +90,10 @@ npm install
 npx lms dev            :: Dev mode / installation
 npm run typecheck      :: tsc --noEmit
 npm run lint           :: eslint src
-npm test               :: vitest — 23 files / 224 tests green
+npm test               :: vitest — 24 files / 237 tests green
 ```
 
-Gate discipline lives in this repo: typecheck · lint · build · vitest (23 files / 224 tests). The large cross-plugin regression canon stays with ai_toolbox.
+Gate discipline lives in this repo: typecheck · lint · build · vitest (24 files / 237 tests). The large cross-plugin regression canon stays with ai_toolbox.
 
 ## Verification checklist (before "GO for two-plugin operation")
 
@@ -110,4 +110,4 @@ Gate discipline lives in this repo: typecheck · lint · build · vitest (23 fil
 
 ## Release notes
 
-Version history → [RELEASE_NOTES.md](RELEASE_NOTES.md) · detailed log in Keep-a-Changelog format → [CHANGELOG.md](CHANGELOG.md). Latest: **v0.1.5** (20.12) — terminated predict errors phrased as engine-stop status + transient footer renders cut (`ed4ec20`), tool-less replies route reasoning like the act() path, perf wave 3 (memos, batched writes, bounded caches, watermark sidecar, cache telemetry), and hashtag commands `#compact` `#compress` `#usage` — answered locally, no model call. The v0.1.4 line carried the external-audit defect wave plus the perf waves. Full detail → CHANGELOG.md.
+Version history → [RELEASE_NOTES.md](RELEASE_NOTES.md) · detailed log in Keep-a-Changelog format → [CHANGELOG.md](CHANGELOG.md). Latest: **v0.1.6** (22.12) — update check with one-shot in-chat notice (hub `.VERSION`, ≤1 fetch per machine per day, dual-latched dedupe — no dismiss tool needed by construction), surrogate-safe truncation (`safeSlice` — a lone high surrogate can no longer kill generation), and the `#` command prefix (`#compact` `#compress` `#usage`; `/` retired). The v0.1.5 line carried the terminated-predict phrasing, tool-less reasoning routing, perf wave 3 and the original slash commands. Full detail → CHANGELOG.md.

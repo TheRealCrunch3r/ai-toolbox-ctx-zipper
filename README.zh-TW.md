@@ -2,14 +2,14 @@
 <a href="README.md">English</a> · <a href="README.de.md">Deutsch</a> · <a href="README.es.md">Español</a> · <a href="README.zh-CN.md">简体中文</a> · <b>繁體中文</b><br/>
 <h1>Ctx-Zipper — 面向 LM Studio 本地 LLM 的就地上下文壓縮外掛</h1><hr/>
 <b>雙外掛方案中的壓縮半邊。</b>`ai_toolbox` 提供工具（117 個）；本外掛接管預測循環，<b>就地</b>壓縮上下文，讓對話在觸及上下文上限之後仍能繼續。<br/>可逆壓縮 · 安全切點絕不拆散工具對 · KV 快取友好的分塊摘要 —— 完全本地，無需雲端。
-<br/><a href="#"><img src="https://img.shields.io/badge/version-v0.1.5-2f80ed?style=plastic" alt="version v0.1.5"/></a> <a href="#獨立運行僅本外掛"><img src="https://img.shields.io/badge/tools-2%20offered-7c3aed?style=plastic" alt="提供 2 個工具 —— recall 與 usage 隨真實會話提供"/></a> <a href="#"><img src="https://img.shields.io/badge/tests-224%20green%20%C2%B7%2023%20suites-3fb950?style=plastic" alt="tests 224 green · 23 suites"/></a> <a href="#"><img src="https://img.shields.io/badge/LM%20Studio-plugin-e84393?style=plastic" alt="LM Studio 外掛"/></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/TheRealCrunch3r/ai-toolbox-ctx-zipper?style=plastic" alt="license MIT (live-verified from LICENSE)"/></a> <a href="#"><img src="https://img.shields.io/badge/runtime-Node%20%E2%89%A5%2020-83cd29?style=plastic&logo=node.js" alt="runtime Node ≥ 20"/></a><br/>
+<br/><a href="#"><img src="https://img.shields.io/badge/version-v0.1.6-2f80ed?style=plastic" alt="version v0.1.6"/></a> <a href="#獨立運行僅本外掛"><img src="https://img.shields.io/badge/tools-2%20offered-7c3aed?style=plastic" alt="提供 2 個工具 —— recall 與 usage 隨真實會話提供"/></a> <a href="#"><img src="https://img.shields.io/badge/tests-237%20green%20%C2%B7%2024%20suites-3fb950?style=plastic" alt="tests 237 green · 24 suites"/></a> <a href="#"><img src="https://img.shields.io/badge/LM%20Studio-plugin-e84393?style=plastic" alt="LM Studio 外掛"/></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/TheRealCrunch3r/ai-toolbox-ctx-zipper?style=plastic" alt="license MIT (live-verified from LICENSE)"/></a> <a href="#"><img src="https://img.shields.io/badge/runtime-Node%20%E2%89%A5%2020-83cd29?style=plastic&logo=node.js" alt="runtime Node ≥ 20"/></a><br/>
 <b>文件：</b><a href="DOCUMENTATION.md">Documentation</a> · <a href="QUICK_START.md">Quick Start</a> · <a href="ARCHITECTURE.md">Architecture</a> · <a href="SETTINGS_REFERENCE.md">Settings Reference</a> · <a href="CHANGELOG.md">Changelog</a><br/>
 <a href="CONTRIBUTING.md">Contributing</a> · <a href="SECURITY.md">Security</a> · <a href="GLOSSARY.md">Glossary</a><br/>
 <br>
 <b>🚀 輕鬆安裝：</b><code>npm run install-plugin  (lms dev --install -y)</code> 或將 <b>dist/</b> 資料夾複製到 LM Studio 外掛目錄<br/>
 </div>
 
-`v0.1.5` · `224 項測試全綠（23 個檔案）` · `5 種語言` · `MIT` · `Node 20+` · [`ai_toolbox` v1.9.27](https://github.com/TheRealCrunch3r/ai-toolbox) 的伴侶外掛
+`v0.1.6` · `237 項測試全綠（24 個檔案）` · `5 種語言` · `MIT` · `Node 20+` · [`ai_toolbox` v1.9.27](https://github.com/TheRealCrunch3r/ai-toolbox) 的伴侶外掛
 
 ## 亮點
 
@@ -72,10 +72,10 @@ npm install
 npx lms dev            :: 開發模式 / 安裝
 npm run typecheck      :: tsc --noEmit
 npm run lint           :: eslint src
-npm test               :: vitest — 23 個檔案 / 224 項測試全綠
+npm test               :: vitest — 24 個檔案 / 237 項測試全綠
 ```
 
-閘門紀律在本倉庫：typecheck · lint · build · vitest（23 個檔案 / 224 項測試）。大型跨外掛回歸正典仍由 ai_toolbox 承擔。
+閘門紀律在本倉庫：typecheck · lint · build · vitest（24 個檔案 / 237 項測試）。大型跨外掛回歸正典仍由 ai_toolbox 承擔。
 
 ## 驗證清單（雙外掛運行「GO」之前）
 
@@ -90,4 +90,4 @@ npm test               :: vitest — 23 個檔案 / 224 項測試全綠
 
 ## 發布說明
 
-版本歷史 → [RELEASE_NOTES.md](RELEASE_NOTES.md) · Keep-a-Changelog 格式的原詳細日誌 → [CHANGELOG.md](CHANGELOG.md)。最新：**v0.1.5**（20.12）— 終止的預測請求表述為引擎停止狀態（而非原始堆疊追蹤）+ 削減瞬態頁腳轉譯（`ed4ec20`），無工具回覆像 act() 路徑一樣路由推理，效能波 3（備忘、批次寫入、有界快取、水位線附屬、快取遙測）以及斜線命令 `#compact` `#compress` `#usage` —— 本地回應、無模型呼叫。v0.1.4 一線帶來外部稽核缺陷波 + 效能波。完整細節見 CHANGELOG.md。
+版本歷史 → [RELEASE_NOTES.md](RELEASE_NOTES.md) · Keep-a-Changelog 格式的原詳細日誌 → [CHANGELOG.md](CHANGELOG.md)。最新：**v0.1.6**（22.12）— 更新檢查帶一次性聊天內提示（hub `.VERSION`，每機每天至多 1 次抓取，雙鎖去重——構造上無需忽略工具）、截斷不再劈開 UTF-16 代理對（`safeSlice`——落單高代理不會再殺死生成）以及 `#` 命令前綴（`#compact` `#compress` `#usage`；`/` 已退役）。v0.1.5 一線帶來終止預測表述、無工具回覆推理路由、效能波 3 與最初的斜線命令。完整細節見 CHANGELOG.md。

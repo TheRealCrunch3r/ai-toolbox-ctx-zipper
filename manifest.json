@@ -3,6 +3,6 @@
   "runner": "node",
   "owner": "crunch3r",
   "name": "ai-toolbox-ctx-zipper",
-  "version": "v0.1.5",
+  "version": "v0.1.6",
   "revision": 2
 }

@@ -31,15 +31,16 @@ Terms used across the ctx-zipper docs and server logs. Behavior details → [DOC
 
 ## Gates & canon stamps
 
-- **Gates (this repo):** `npm run typecheck` · `npm run lint` · `npm run build` · `npm test` (vitest). Last verified green 22.12.2026 — 23 files / 224 tests (per-suite counts via `npm test`; archiveStore carries 6 pins incl. the 16.12 watermark fast path; slashCommands carries 16).
-- **Canon:** the large regression suite lives with [ai_toolbox](https://github.com/TheRealCrunch3r/ai-toolbox) (ai_toolbox v1.9.27: 96 suites / 1403 green); ctx-zipper's own contracts are pinned by its vitest suite (23 files / 224 tests) — gate discipline stays in this repo.
+- **Gates (this repo):** `npm run typecheck` · `npm run lint` · `npm run build` · `npm test` (vitest). Last verified green 22.12.2026 — 24 files / 237 tests (per-suite counts via `npm test`; archiveStore carries 6 pins incl. the 16.12 watermark fast path; slashCommands carries 16).
+- **Canon:** the large regression suite lives with [ai_toolbox](https://github.com/TheRealCrunch3r/ai-toolbox) (ai_toolbox v1.9.27: 96 suites / 1403 green); ctx-zipper's own contracts are pinned by its vitest suite (24 files / 237 tests) — gate discipline stays in this repo.
 - **SDK contract:** `@lmstudio/sdk` ^1.5.0 on both sides; verified v1.5.0 facts pinned in code comments (`respond()` accepts callbacks + abort signal only, no per-call generation parameters).
 
 ## Version stamps
 
 | Stamp | Meaning |
 |---|---|
-| **v0.1.5** (2026-12-20) | Terminated predict errors phrased + transient footer renders cut (`ed4ec20`); tool-less replies route reasoning like the act() path (deliberation tags, delimiter leak dropped, port honesty); perf wave 3 (memos, batched writes, bounded caches, watermark sidecar, cache telemetry); hashtag commands `#compact` `#compress` `#usage` — answered locally, no model call. Current release (`package.json` at 0.1.5; `.VERSION` updated; manifest rev 2). |
+| **v0.1.6** (2026-12-22) | Update check with one-shot in-chat notice (hub `.VERSION`, ≤1 fetch per machine per 24h, dual-latched dedupe — no dismiss tool needed by construction); surrogate-safe truncation (`safeSlice` — fixes the 22.12 generation death from a lone high surrogate riding into countTokens); command prefix `/` → `#`. Current release (`package.json` at 0.1.6; `.VERSION` updated; manifest rev 2). |
+| **v0.1.5** (2026-12-20) | Terminated predict errors phrased + transient footer renders cut (`ed4ec20`); tool-less replies route reasoning like the act() path (deliberation tags, delimiter leak dropped, port honesty); perf wave 3 (memos, batched writes, bounded caches, watermark sidecar, cache telemetry); hashtag commands `#compact` `#compress` `#usage` — answered locally, no model call. Superseded by v0.1.6 — `package.json` was 0.1.5, manifest rev 2. |
 | **v0.1.4** (2026-12-16) | External-audit defect wave (13 fixes incl. atomic shared file stores, retry idempotency, cache-key collision fixes) + perf wave (parallel tokenizer walks, score-before-read rehydration, watermark fast path). Superseded by v0.1.5 — `package.json` was 0.1.4, manifest rev 1. |
 | **v0.1.3** (2026-12-12) | Configurable tool-budget reserve, rolling compaction-outcome log, braille progress dial, `zipper_recall` retrieval tool. |
 | **v0.1.2** (2026-12-05) | Tighter state-document prompts, pinned SDK/loop constraints as comments, prompt-structure contract tests. |
