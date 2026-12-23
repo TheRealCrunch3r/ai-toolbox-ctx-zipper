@@ -421,6 +421,46 @@ describe("act() failure handling", () => {
     expect(world.actCalls).toBe(2);
     expect(world.statuses.filter(s => s.initial.status === "error")).toHaveLength(0);
   });
+
+  // Live regression (23.12 10:34): the SDK's JSON parser hit end-of-stream inside a truncated
+  // tool-call arguments string -> bare SyntaxError "Unterminated string in JSON at position 2363"
+  // after 28131 emitted fragments. Two bugs fired on this shape: isTerminatedError's substring
+  // match hit the "terminated" inside "Unterminated" (misdiagnosed as an engine fault), and with
+  // the regex fixed the SyntaxError would otherwise fall through to `throw error` (raw stack trace).
+  // Both are pinned here: the phrasing must be the truncated-tool-call one, never "terminated".
+  it("a truncated tool-call JSON SyntaxError is phrased as truncation, never as a terminated connection", async () => {
+    const world = makeWorld({
+      tools: [fakeTool("alpha")],
+      act: async opts => {
+        // Visible output first: emitted=true makes runPrediction rethrow instead of retrying.
+        opts.onPredictionFragment?.(fragment("partial answer"));
+        throw errorNamed("SyntaxError", "Unterminated string in JSON at position 2363 (line 1 column 2364)");
+      },
+    });
+    await expect(handlePredictionLoop(world.ctl)).resolves.toBeUndefined();
+    expect(world.actCalls).toBe(1);
+    const errorStatuses = world.statuses.filter(s => s.initial.status === "error");
+    expect(errorStatuses).toHaveLength(1);
+    expect(errorStatuses[0]?.initial.text).toMatch(/cut off mid-JSON/i);
+    expect(errorStatuses[0]?.initial.text).not.toMatch(/terminated/i);
+  });
+
+  // Same shape, but a real SyntaxError instance — pins the instanceof arm of the branch
+  // (the test above exercises the name=== arm the SDK re-wrap path takes). Both arms must match.
+  it("a genuine SyntaxError instance takes the same truncation phrasing", async () => {
+    const world = makeWorld({
+      tools: [fakeTool("alpha")],
+      act: async opts => {
+        opts.onPredictionFragment?.(fragment("partial answer"));
+        throw new SyntaxError("Unterminated string in JSON at position 2363");
+      },
+    });
+    await expect(handlePredictionLoop(world.ctl)).resolves.toBeUndefined();
+    expect(world.actCalls).toBe(1);
+    const errorStatuses = world.statuses.filter(s => s.initial.status === "error");
+    expect(errorStatuses).toHaveLength(1);
+    expect(errorStatuses[0]?.initial.text).toMatch(/cut off mid-JSON/i);
+  });
 });
 
 // ---------------------------------------------------------------------------

@@ -287,6 +287,27 @@ export async function handlePredictionLoop(ctl: LoopHandlerControllerPort) {
       return;
     }
 
+    // The SDK parses streamed tool-call arguments as JSON; when the model is cut off mid-call
+    // (output limit reached, or the stream severed underneath the parser) this surfaces as a
+    // SyntaxError — "Unterminated string in JSON at position N" (live 23.12 10:34, frags=28131).
+    // The name check mirrors the ToolCallRequest branch above: the SDK re-wraps transport errors
+    // and can lose the class, so instanceof alone is not enough (and errorNamed-style plain
+    // Errors with name="SyntaxError" must match too). Same family as the malformed-call case:
+    // the model ran out of room, not a plugin or transport failure. Phrase it and swallow —
+    // falling through to `throw error` would hand the raw stack trace to the host as "Failed to
+    // send message" for what is a routine truncation.
+    if (error instanceof SyntaxError || name === "SyntaxError") {
+      ctl.debug("Tool-call JSON truncated mid-stream:", message);
+      console.log("[CtxZipper][diag] TruncatedToolCallJSON: " + String(message).slice(0, 300));
+      ctl.createStatus({
+        status: "error",
+        text:
+          "The model's tool call was cut off mid-JSON — usually a sign it ran out of room to " +
+          "finish the call. This reply was stopped; send another message to continue.",
+      });
+      return;
+    }
+
     // Single source of truth: isOverflowError below owns every overflow phrasing, so this branch and
     // runPrediction's retry gate can never drift apart again (the 13.12 bug was exactly such a drift).
     if (isOverflowError(error)) {
@@ -1149,13 +1170,16 @@ function isOverflowError(error: unknown): boolean {
  * The undici Fetch.terminate surface: a predict request killed underneath the loop
  * (engine fault, channel error) comes back as a bare "terminated" — name Error or
  * TypeError depending on where the SDK re-wraps it, and sometimes inside a boxed,
- * multi-line message — with no "Generation failed:" prefix. Matching the word anywhere
- * in the message is deliberate: the observed live message was not a clean one-liner.
+ * multi-line message — with no "Generation failed:" prefix. Matching anywhere in the
+ * message is deliberate: the observed live message was not a clean one-liner. The
+ * word boundaries are NOT optional: "Unterminated string in JSON" (a SyntaxError from
+ * truncated tool-call arguments, live 23.12 10:34) contains "terminated" as a plain
+ * substring — without \b that JSON parse failure was misdiagnosed as an engine fault.
  * Only consulted after the abort guard, so a user stop never reaches here.
  */
 function isTerminatedError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
-  return /terminated/i.test(message);
+  return /\bterminated\b/i.test(message);
 }
 
 /**
