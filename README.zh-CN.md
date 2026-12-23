@@ -2,14 +2,14 @@
 <a href="README.md">English</a> · <a href="README.de.md">Deutsch</a> · <a href="README.es.md">Español</a> · <b>简体中文</b> · <a href="README.zh-TW.md">繁體中文</a><br/>
 <h1>Ctx-Zipper — 面向 LM Studio 本地 LLM 的就地上下文压缩插件</h1><hr/>
 <b>双插件方案中的压缩半边。</b>`ai_toolbox` 提供工具（117 个）；本插件接管预测循环，<b>就地</b>压缩上下文，让对话在触及上下文上限之后仍能继续。<br/>可逆压缩 · 安全切点绝不拆散工具对 · KV 缓存友好的分块摘要 —— 完全本地，无需云端。
-<br/><a href="#"><img src="https://img.shields.io/badge/version-v0.1.6-2f80ed?style=plastic" alt="version v0.1.6"/></a> <a href="#独立运行仅本插件"><img src="https://img.shields.io/badge/tools-2%20offered-7c3aed?style=plastic" alt="提供 2 个工具 —— recall 与 usage 随真实会话提供"/></a> <a href="#"><img src="https://img.shields.io/badge/tests-237%20green%20%C2%B7%2024%20suites-3fb950?style=plastic" alt="tests 237 green · 24 suites"/></a> <a href="#"><img src="https://img.shields.io/badge/LM%20Studio-plugin-e84393?style=plastic" alt="LM Studio 插件"/></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/TheRealCrunch3r/ai-toolbox-ctx-zipper?style=plastic" alt="license MIT (live-verified from LICENSE)"/></a> <a href="#"><img src="https://img.shields.io/badge/runtime-Node%20%E2%89%A5%2020-83cd29?style=plastic&logo=node.js" alt="runtime Node ≥ 20"/></a><br/>
+<br/><a href="#"><img src="https://img.shields.io/badge/version-v0.1.7-2f80ed?style=plastic" alt="version v0.1.7"/></a> <a href="#独立运行仅本插件"><img src="https://img.shields.io/badge/tools-2%20offered-7c3aed?style=plastic" alt="提供 2 个工具 —— recall 与 usage 随真实会话提供"/></a> <a href="#"><img src="https://img.shields.io/badge/tests-239%20green%20%C2%B7%2024%20suites-3fb950?style=plastic" alt="tests 239 green · 24 suites"/></a> <a href="#"><img src="https://img.shields.io/badge/LM%20Studio-plugin-e84393?style=plastic" alt="LM Studio 插件"/></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/TheRealCrunch3r/ai-toolbox-ctx-zipper?style=plastic" alt="license MIT (live-verified from LICENSE)"/></a> <a href="#"><img src="https://img.shields.io/badge/runtime-Node%20%E2%89%A5%2020-83cd29?style=plastic&logo=node.js" alt="runtime Node ≥ 20"/></a><br/>
 <b>文档：</b><a href="DOCUMENTATION.md">Documentation</a> · <a href="QUICK_START.md">Quick Start</a> · <a href="ARCHITECTURE.md">Architecture</a> · <a href="SETTINGS_REFERENCE.md">Settings Reference</a> · <a href="CHANGELOG.md">Changelog</a><br/>
 <a href="CONTRIBUTING.md">Contributing</a> · <a href="SECURITY.md">Security</a> · <a href="GLOSSARY.md">Glossary</a><br/>
 <br>
 <b>🚀 轻松安装：</b><code>npm run install-plugin  (lms dev --install -y)</code> 或将 <b>dist/</b> 文件夹复制到 LM Studio 插件目录<br/>
 </div>
 
-`v0.1.6` · `237 项测试全绿（24 个文件）` · `5 种语言` · `MIT` · `Node 20+` · [`ai_toolbox` v1.9.27](https://github.com/TheRealCrunch3r/ai-toolbox) 的伴侣插件
+`v0.1.7` · `239 项测试全绿（24 个文件）` · `5 种语言` · `MIT` · `Node 20+` · [`ai_toolbox` v1.9.31](https://github.com/TheRealCrunch3r/ai-toolbox) 的伴侣插件
 
 ## 亮点
 
@@ -72,10 +72,10 @@ npm install
 npx lms dev            :: 开发模式 / 安装
 npm run typecheck      :: tsc --noEmit
 npm run lint           :: eslint src
-npm test               :: vitest — 24 个文件 / 237 项测试全绿
+npm test               :: vitest — 24 个文件 / 239 项测试全绿
 ```
 
-门禁纪律在本仓库：typecheck · lint · build · vitest（24 个文件 / 237 项测试）。大型跨插件回归正典仍由 ai_toolbox 承担。
+门禁纪律在本仓库：typecheck · lint · build · vitest（24 个文件 / 239 项测试）。大型跨插件回归正典仍由 ai_toolbox 承担。
 
 ## 验证清单（双插件运行"GO"之前）
 
@@ -90,4 +90,4 @@ npm test               :: vitest — 24 个文件 / 237 项测试全绿
 
 ## 发布说明
 
-版本历史 → [RELEASE_NOTES.md](RELEASE_NOTES.md) · Keep-a-Changelog 格式的详细日志 → [CHANGELOG.md](CHANGELOG.md)。最新：**v0.1.6**（22.12）— 更新检查带一次性聊天内提示（hub `.VERSION`，每机每天至多 1 次抓取，双锁去重——构造上无需忽略工具）、截断不再劈开 UTF-16 代理对（`safeSlice`——落单高代理不会再杀死生成）以及 `#` 命令前缀（`#compact` `#compress` `#usage`；`/` 已退役）。v0.1.5 一线带来终止预测表述、无工具回复推理路由、性能波 3 与最初的斜杠命令。完整细节见 CHANGELOG.md。
+版本历史 → [RELEASE_NOTES.md](RELEASE_NOTES.md) · Keep-a-Changelog 格式的详细日志 → [CHANGELOG.md](CHANGELOG.md)。最新：**v0.1.7**（23.12）—— 被截断的工具调用 JSON（`SyntaxError: Unterminated string in JSON…`）现在表述为截断而非连接中断：terminated 正则不再匹配「Unterminated」中的「terminated」，专门的 `SyntaxError` 分支以诚实措辞吞下该错误。v0.1.6 一线带来更新检查（一次性聊天内提示）、代理对安全截断（`safeSlice`）与 `#` 命令前缀。完整细节见 CHANGELOG.md。

@@ -69,4 +69,4 @@ below your configured `triggerPercent` when the unmeasured margin is spent. Guid
 - Align governor semantics: ai_toolbox `contextGuardToolResultCap` ↔ here `maxToolResultTokens`.
 
 ---
-*Gates at last verification (22.12.2026): typecheck ✅ · lint ✅ · build ✅ · vitest 24 files / 237 tests green.*
+*Gates at last verification (23.12.2026): typecheck ✅ · lint ✅ · build ✅ · vitest 24 files / 239 tests green.*

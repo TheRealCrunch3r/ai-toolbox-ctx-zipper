@@ -2,14 +2,14 @@
 <a href="README.md">English</a> · <a href="README.de.md">Deutsch</a> · <b>Español</b> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.zh-TW.md">繁體中文</a><br/>
 <h1>Ctx-Zipper — Compactación de contexto in situ para LLMs locales en LM Studio</h1><hr/>
 <b>La mitad de compactación del setup de dos plugins.</b> `ai_toolbox` provee las herramientas (117); este plugin posee el bucle de predicción y compacta el contexto <b>in situ</b>, para que un chat siga funcionando más allá del muro del límite de contexto.<br/>Compactación reversible · cortes seguros que nunca separan pares de herramientas · resúmenes amigables con la KV-cache — todo local, sin nube.
-<br/><a href="#"><img src="https://img.shields.io/badge/version-v0.1.6-2f80ed?style=plastic" alt="version v0.1.6"/></a> <a href="#operación-solo-este-plugin-solo"><img src="https://img.shields.io/badge/tools-2%20offered-7c3aed?style=plastic" alt="tools 2 ofrecidos — recall y uso en sesiones reales"/></a> <a href="#"><img src="https://img.shields.io/badge/tests-237%20green%20%C2%B7%2024%20suites-3fb950?style=plastic" alt="tests 237 verdes · 24 suites"/></a> <a href="#"><img src="https://img.shields.io/badge/LM%20Studio-plugin-e84393?style=plastic" alt="plugin de LM Studio"/></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/TheRealCrunch3r/ai-toolbox-ctx-zipper?style=plastic" alt="licencia MIT (verificada en vivo desde LICENSE)"/></a> <a href="#"><img src="https://img.shields.io/badge/runtime-Node%20%E2%89%A5%2020-83cd29?style=plastic&logo=node.js" alt="runtime Node ≥ 20"/></a><br/>
+<br/><a href="#"><img src="https://img.shields.io/badge/version-v0.1.7-2f80ed?style=plastic" alt="version v0.1.7"/></a> <a href="#operación-solo-este-plugin-solo"><img src="https://img.shields.io/badge/tools-2%20offered-7c3aed?style=plastic" alt="tools 2 ofrecidos — recall y uso en sesiones reales"/></a> <a href="#"><img src="https://img.shields.io/badge/tests-239%20green%20%C2%B7%2024%20suites-3fb950?style=plastic" alt="tests 237 verdes · 24 suites"/></a> <a href="#"><img src="https://img.shields.io/badge/LM%20Studio-plugin-e84393?style=plastic" alt="plugin de LM Studio"/></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/TheRealCrunch3r/ai-toolbox-ctx-zipper?style=plastic" alt="licencia MIT (verificada en vivo desde LICENSE)"/></a> <a href="#"><img src="https://img.shields.io/badge/runtime-Node%20%E2%89%A5%2020-83cd29?style=plastic&logo=node.js" alt="runtime Node ≥ 20"/></a><br/>
 <b>Documentación:</b> <a href="DOCUMENTATION.md">Documentation</a> · <a href="QUICK_START.md">Quick Start</a> · <a href="ARCHITECTURE.md">Architecture</a> · <a href="SETTINGS_REFERENCE.md">Settings Reference</a> · <a href="CHANGELOG.md">Changelog</a><br/>
 <a href="CONTRIBUTING.md">Contributing</a> · <a href="SECURITY.md">Security</a> · <a href="GLOSSARY.md">Glossary</a><br/>
 <br>
 <b>🚀 Instalación fácil:</b> <code>npm run install-plugin  (lms dev --install -y)</code> O copia la carpeta <b>dist/</b> al directorio de plugins de LM Studio<br/>
 </div>
 
-`v0.1.6` · `237 tests verdes (24 archivos)` · `5 idiomas` · `MIT` · `Node 20+` · companion de [`ai_toolbox` v1.9.27](https://github.com/TheRealCrunch3r/ai-toolbox)
+`v0.1.7` · `239 tests verdes (24 archivos)` · `5 idiomas` · `MIT` · `Node 20+` · companion de [`ai_toolbox` v1.9.31](https://github.com/TheRealCrunch3r/ai-toolbox)
 
 ## Highlights
 
@@ -72,10 +72,10 @@ npm install
 npx lms dev            :: modo dev / instalación
 npm run typecheck      :: tsc --noEmit
 npm run lint           :: eslint src
-npm test               :: vitest — 24 archivos / 237 tests verdes
+npm test               :: vitest — 24 archivos / 239 tests verdes
 ```
 
-La disciplina de puertas vive en este repo: typecheck · lint · build · vitest (24 archivos / 237 tests). El canon de regresión grande entre plugins se queda con ai_toolbox.
+La disciplina de puertas vive en este repo: typecheck · lint · build · vitest (24 archivos / 239 tests). El canon de regresión grande entre plugins se queda con ai_toolbox.
 
 ## Checklist de verificación (antes del "GO para operación de dos plugins")
 
@@ -90,4 +90,4 @@ La disciplina de puertas vive en este repo: typecheck · lint · build · vitest
 
 ## Notas de versión
 
-Historial de versiones → [RELEASE_NOTES.md](RELEASE_NOTES.md) · registro detallado en formato Keep-a-Changelog → [CHANGELOG.md](CHANGELOG.md). Lo más nuevo: **v0.1.6** (22.12) — comprobación de actualizaciones con aviso único en el chat (`.VERSION` del hub, ≤1 consulta por máquina por día, dedupe con doble seguro — no se necesita herramienta de descarte), cortes que no rompen pares surrogados (`safeSlice` — ningún surrogate suelto puede matar la generación) y el prefijo de comandos `#` (`#compact` `#compress` `#usage`; `/` retirado). La línea v0.1.5 trajo la formulación de predicciones terminadas, el ruteo de razonamiento sin herramientas, la ola de rendimiento 3 y los comandos slash originales. Detalle completo → CHANGELOG.md.
+Historial de versiones → [RELEASE_NOTES.md](RELEASE_NOTES.md) · registro detallado en formato Keep-a-Changelog → [CHANGELOG.md](CHANGELOG.md). Lo más nuevo: **v0.1.7** (23.12) — el JSON de tool-call cortado a mitad (`SyntaxError: Unterminated string in JSON…`) ahora se formula como truncación en vez de conexión muerta: la regex terminated ya no coincide con «terminated» dentro de «Unterminated», y una rama `SyntaxError` dedicada absorbe el fallo con redacción honesta. La línea v0.1.6 trajo la comprobación de actualizaciones con aviso único en el chat, los cortes que no rompen pares surrogados (`safeSlice`) y el prefijo de comandos `#`. Detalle completo → CHANGELOG.md.
