@@ -96,4 +96,4 @@ output → phrased for the user and swallowed, never surfaced as raw "Generation
 - Governor semantics alignment: ai_toolbox `contextGuardToolResultCap` ↔ here `maxToolResultTokens`.
 
 ---
-*Gates at last verification (23.12.2026): typecheck ✅ · lint ✅ · build ✅ · vitest 28 files / 274 tests green — incl. live-verified measurement-relay publication in LMS (relay file on disk with a schema-included exact figure).*
+*Gates at last verification (23.12.2026): typecheck ✅ · lint ✅ · build ✅ · vitest 28 files / 277 tests green — incl. live-verified measurement-relay publication in LMS (relay file on disk with a schema-included exact figure).*
