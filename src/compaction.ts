@@ -556,7 +556,7 @@ async function runPrompt(
   let reply = await source.respond(Chat.from([{ role: "user", content: prompt }]), opts);
   const stopReason = (reply as { stats?: { stopReason?: string } }).stats?.stopReason;
   if (boostMode && stopReason === "maxPredictedTokensReached") {
-    console.error(`[CtxZipper][diag][INFO] boost summary hit maxTokens=${BOOST_SUMMARY_MAX_TOKENS} - retrying once without the bound`);
+    console.log(`[CtxZipper][diag][INFO] boost summary hit maxTokens=${BOOST_SUMMARY_MAX_TOKENS} - retrying once without the bound`);
     reply = await source.respond(Chat.from([{ role: "user", content: prompt }]), { signal });
   }
   // Boost A: when the SDK parsed reasoning out, nonReasoningContent is the clean answer; fall back
@@ -767,7 +767,7 @@ export async function summarize(
         selectionStats.fellBack += 1;
       }
     }
-    console.error(
+    console.log(
       `[CtxZipper][diag][INFO] boost selection: ${selectionStats.kept}/${selectionStats.batches} batch(es) kept verbatim ` +
         `(${keptChunks} excerpt(s)), ${selectionStats.fellBack} fell back to summarization` +
         (plan.coveredChunks < plan.totalChunks ? `, ${plan.totalChunks - plan.coveredChunks} chunk(s) uncovered` : ""),

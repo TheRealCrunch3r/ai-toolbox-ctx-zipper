@@ -173,7 +173,7 @@ export async function handlePredictionLoop(ctl: LoopHandlerControllerPort) {
       if (probeMessage.getRole() !== "user") continue;
       const firstWord = probeMessage.getText().trim().split(/\s+/)[0] ?? "";
       if (firstWord.startsWith("#")) {
-        console.error("[CtxZipper][diag][INFO] command-like first word not recognized: " + firstWord);
+        console.log("[CtxZipper][diag][INFO] command-like first word not recognized: " + firstWord);
       }
       break;
     }
