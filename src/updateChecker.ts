@@ -30,7 +30,7 @@ import { stateDir } from "./archive";
  * ALL identical v-prefixed value on every bump. Mechanically guarded by
  * src/tests/updateChecker.test.ts (drift pin), which fails loud on any divergence.
  */
-export const LOCAL_VERSION = "v0.1.7";
+export const LOCAL_VERSION = "v0.1.8";
 
 /** The published .VERSION file on the LM Studio hub — the single line of text IS the current published version. Verified live 22.12: HTTP 200, HTML SSR route carrying exactly one v-prefixed token (v0.1.5). */
 const PUBLISHED_VERSION_URL = "https://lmstudio.ai/crunch3r/ai-toolbox-ctx-zipper/files/.VERSION";

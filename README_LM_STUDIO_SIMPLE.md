@@ -8,7 +8,7 @@
 <b>🚀 Easy install:</b> <code>npm run install-plugin  (lms dev --install -y)</code> OR copy the <b>dist/</b> folder into your LM Studio plugins directory<br/>
 </div>
 
-`v0.1.7` · `239 tests green (24 files)` · `5 locales` · `MIT` · `Node 20+` · companion of [`ai_toolbox` v1.9.31](https://github.com/TheRealCrunch3r/ai-toolbox)
+`v0.1.8` · `274 tests green (28 files)` · `5 locales` · `MIT` · `Node 20+` · companion of [`ai_toolbox` v1.9.31](https://github.com/TheRealCrunch3r/ai-toolbox)
 
 ## Highlights
 
@@ -90,10 +90,10 @@ npm install
 npx lms dev            :: Dev mode / installation
 npm run typecheck      :: tsc --noEmit
 npm run lint           :: eslint src
-npm test               :: vitest — 24 files / 239 tests green
+npm test               :: vitest — 28 files / 274 tests green
 ```
 
-Gate discipline lives in this repo: typecheck · lint · build · vitest (24 files / 239 tests). The large cross-plugin regression canon stays with ai_toolbox.
+Gate discipline lives in this repo: typecheck · lint · build · vitest (28 files / 274 tests). The large cross-plugin regression canon stays with ai_toolbox.
 
 ## Verification checklist (before "GO for two-plugin operation")
 
@@ -110,4 +110,4 @@ Gate discipline lives in this repo: typecheck · lint · build · vitest (24 fil
 
 ## Release notes
 
-Version history → [RELEASE_NOTES.md](RELEASE_NOTES.md) · detailed log in Keep-a-Changelog format → [CHANGELOG.md](CHANGELOG.md). Latest: **v0.1.7** (23.12) — truncated tool-call JSON (`SyntaxError: Unterminated string in JSON…`) is now phrased as truncation instead of a dead connection: the terminated-error regex no longer matches the "terminated" inside "Unterminated", and a dedicated `SyntaxError` branch swallows the failure with honest wording. The v0.1.6 line carried the update check with one-shot in-chat notice, surrogate-safe truncation (`safeSlice`) and the `#` command prefix. Full detail → CHANGELOG.md.
+Version history → [RELEASE_NOTES.md](RELEASE_NOTES.md) · detailed log in Keep-a-Changelog format → [CHANGELOG.md](CHANGELOG.md). Latest: **v0.1.8** (23.12) — Boost Mode (`boostMode`, default off) makes compaction on large windows roughly 2–5× faster: old sealed chunks are kept as verbatim excerpt IDs (≤8 per batch, 15 s timeout, designed fallback to summarization) while the recent tail stays summarized, plus a bounded summary (2400 tokens, one unbounded retry) and a futility guard that skips only futile pressure passes. The tool-use session leak on the `#compact`/`#compress`/`#usage` reply path is fixed (exactly-one dispose, pinned by tests), so the host no longer rejects the next `startToolUseSession`. Diagnostics now carry explicit `[INFO]`/`[WARN]` tags and `package-lock.json` is synced to 0.1.8. Full detail → CHANGELOG.md.

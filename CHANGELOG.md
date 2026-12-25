@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.8] - 2026-12-23
+
+### Added
+
+- **Boost Mode** (`boostMode`, boolean, default **off**): faster compaction on large windows (~2–5× live) with an honest fidelity trade-off on old history. (A) Bounded summary: `BOOST_SUMMARY_MAX_TOKENS = 2400` plus a no-deliberation directive; if the model still hits `maxPredictedTokensReached`, one unbounded retry runs (`[CtxZipper][diag][INFO] boost summary hit maxTokens=…` marks it). (B) Verbatim batch selection (`src/selection.ts`, only when `boostMode` and more than one chunk): up to 8 excerpt IDs per batch kept verbatim, 15 s per-batch timeout, designed fallback to summarization (`[CtxZipper][diag][INFO] boost selection: X/Y …`). A futility guard skips pressure-triggered passes when the fixed portion leaves less than `MIN_SUMMARY_RESERVE` tokens of room; it never skips `#compact`/`#compress`, overflow recovery, or a breached window (`used >= limit`) — at breach the pass runs as recovery instead (compaction reclaimed ~91k tokens from a full window, live-verified 24.12 with boostMode off). `boostMode` is deliberately not part of the summary cache key. Live-verified 23.12 in LM Studio: selection 5/5 then 14/15 batches verbatim, bounded-summary retry fired; compaction 49636 → 30432/128512 tokens.
+
+### Fixed
+
+- **Tool-use session leak on the command local-reply path** (`src/predictionLoopHandler.ts`): `#compact`/`#compress`/`#usage` replies returned at a bare `return` before the main `try/finally`, so the session opened by the loop was never disposed — every command turn leaked it and the host rejected the next `startToolUseSession` with "Processing stage ended. Did you forget to dispose the tool use session?" (live 23.12, `main.log`). The command path now disposes in a `finally` (`session?.[Symbol.dispose]()`, dispose failures logged, never masked). Pin: `src/tests/slashCommands.test.ts` asserts `disposeCalls` is exactly 1. Live-verified after reinstall: zero new dispose errors across `#compact` → normal-reply cycles.
+
+### Changed
+
+- All `[CtxZipper][diag]` stderr diagnostics now carry an explicit `[INFO]`/`[WARN]` tag in the message text — the host tags plugin stderr `[ERROR]` unconditionally, so the level lives in the line itself.
+- `package-lock.json` synced to 0.1.8 — stale at 0.1.6 since the 0.1.7 bump (the drift guard covers the 4-file contract, not the lock).
+
 ## [0.1.7] - 2026-12-23
 
 ### Fixed
@@ -273,29 +288,6 @@ Suite progression across the arc: 90/9 → **133 tests / 14 files** green; typec
 ### Added
 
 - **Prompt structure contract tests** (`src/tests/compaction.test.ts`, 2 tests): summarize and merge prompts are captured through a recording stand-in engine via the real SDK surface (`Chat.getMessagesArray()`) and pinned — all eight state sections, every load-bearing rule (final-version-wins, exact identifier reproduction, no-process-narrative), the chronological-override clause in the merge call, and both partial-state delimiters. Suite total: 40/40 passing; gates typecheck/lint/build clean at commit.
-
-## [Unreleased]
-### Added
-- stats footer boundary tests: showStats on/off coverage for emitStatsFooter (suite now 38/38)
-
-- **Port boundary tests** (`src/tests/sdkPort.boundary.test.ts`, 10 tests): the handler's sdkPort contract verified with plain fakes — AbortError normalisation on pre-cancel, tool-session refusal degradation, empty-session warning, exactly-one retry on pre-emission transport failure, double-failure phrasing, overflow swallow, malformed-tool-call swallow, `measure()` engine-500 fallback end-to-end, and the tool-status lifecycle (`callingTool` → `toolCallSucceeded`). Suite total: 36 tests, all passing. cache.ts independence gate checked: only trivial structural blocks vs upstream (PASS).
-
-
-### Added
-
-- Boundary tests for the rewritten compaction engine (`src/tests/compaction.test.ts`, 22 tests): cut-rule safety (`isSafeCut`), split selection (`findSplitIndex`: system-floor, user-cut preference, -1 fallbacks), fingerprint/hash/folder-name contracts, `pruneForSummary` purity, `mergeStates` pass-through rules, `memoryNote` paths, and chunk stability of `summarize` (sealed-chunk cache keys stay prefix-stable across append-only growth; cache hit suppresses repeat model calls). Suite total: 26 tests, all passing.
-
-### Added
-
-- **P4b: Per-conversation retention cap with pause-on-cap** (`d117f92`). Conversation archive stores now enforce a hard `MAX_STORE_BYTES = 50 * 1024 * 1024` (50 MiB) limit per conversation (`src/archiveStore.ts`). When a store reaches the cap it is **paused, not deleted** — paused stores are the only verbatim copy, so they surface via `{ ok: true, paused: true }` and the status line suffix `· archive paused at the 50-MiB cap`, taking precedence over `· archive degraded`.
-
-### Validation (P4b)
-
-- Gates green at merge: `npm run typecheck`, `npm run lint`, `npm run build` all exit 0.
-- Compiled marker confirmed in `dist/archiveStore.js:62` (`exports.MAX_STORE_BYTES = 50 * 1024 * 1024;`).
-- Live-fire verified on the installed runtime bundle (`.lmstudio/production.js`, plugin entry used by LM Studio) via server-log inspection: cap/pause logic present and `[CtxZipper]` diagnostics (tool-offload events, retention messages) observed in `%USERPROFILE%/.lmstudio/server-logs/2026-12/2026-12-05.1.log`.
-- Note: no conversation is expected to reach the 50 MiB cap during normal use; the paused branch is covered by design (pause-before-delete).
-- **Regression coverage landed** (`src/tests/archiveStore.test.ts`, vitest): the paused branch is now test-verified — cap hit returns `{ ok: true, paused: true, appended: 0 }` with the file byte-identical, empty passes never pause, and appending resumes once under the cap. The cap is exercised via a `fs/promises` mock that fakes `stat` for the designated store file (no 50 MiB writes in the test run).
 
 ## [0.1.1] - 2026-12-05
 
