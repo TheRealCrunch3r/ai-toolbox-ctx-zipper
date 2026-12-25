@@ -1,0 +1,126 @@
+/**
+ * Boost Mode A (reasoning best-effort): bounded summarizer generations with a
+ * no-deliberation directive, nonReasoningContent preference, and exactly ONE
+ * unbounded retry when the bound truncates the answer. Exercised through
+ * mergeStates — the simplest public entry that reaches runPrompt with a fake
+ * source, no SDK objects involved (same discipline as compaction.test.ts).
+ */
+import { describe, expect, it, vi } from "vitest";
+import { mergeStates } from "../compaction";
+
+const SIGNAL = new AbortController().signal;
+const STATES = ["state one", "state two"];
+
+function promptOf(call: unknown[]): string {
+  // Same capture discipline as compaction.test.ts: the SDK Chat has no public .messages —
+  // getMessagesArray() is the surface, and each message exposes getText() (not .content).
+  const chat = call[0] as { getMessagesArray(): Array<{ getText(): string }> };
+  const messages = chat.getMessagesArray();
+  return messages.length > 0 ? messages[0].getText() : "";
+}
+
+describe("boostMode reasoning best-effort (runPrompt via mergeStates)", () => {
+  it("boost off: inert — no maxTokens bound, no directive, content used", async () => {
+    const respond = vi.fn(async () => ({
+      content: "CONTENT",
+      nonReasoningContent: "CLEAN",
+      stats: {},
+    }));
+    const out = await mergeStates({ respond } as never, STATES, SIGNAL);
+    expect(out).toBe("CONTENT");
+    const opts = (respond.mock.calls[0] as unknown[])[1] as { maxTokens?: number };
+    expect(opts.maxTokens).toBeUndefined();
+    expect(promptOf(respond.mock.calls[0] as unknown[])).not.toContain("think aloud");
+  });
+
+  it("boost on: bounds maxTokens and prepends the no-deliberation directive", async () => {
+    const respond = vi.fn(async () => ({
+      content: "DOC",
+      nonReasoningContent: "DOC",
+      stats: {},
+    }));
+    await mergeStates({ respond } as never, STATES, SIGNAL, true);
+    const opts = (respond.mock.calls[0] as unknown[])[1] as { maxTokens?: number; signal?: AbortSignal };
+    expect(opts.maxTokens).toBe(2400);
+    expect(opts.signal).toBe(SIGNAL);
+    expect(promptOf(respond.mock.calls[0] as unknown[])).toContain("do not think aloud");
+  });
+
+  it("boost on + truncation: exactly one retry, retry carries no bound", async () => {
+    const respond = vi.fn(async (_chat: unknown, opts?: { maxTokens?: number }) => {
+      if (opts?.maxTokens !== undefined) {
+        return {
+          content: "cut off mid sentence",
+          nonReasoningContent: "cut off mid sentence",
+          stats: { stopReason: "maxPredictedTokensReached" },
+        };
+      }
+      return { content: "full summary", nonReasoningContent: "full summary", stats: {} };
+    });
+    const out = await mergeStates({ respond } as never, STATES, SIGNAL, true);
+    expect(out).toBe("full summary");
+    expect(respond).toHaveBeenCalledTimes(2);
+    const retryOpts = (respond.mock.calls[1] as unknown[])[1] as { maxTokens?: number };
+    expect(retryOpts.maxTokens).toBeUndefined();
+  });
+
+  it("boost on: prefers nonReasoningContent when present", async () => {
+    const respond = vi.fn(async () => ({
+      content: "thinking noise ANSWER",
+      nonReasoningContent: "ANSWER",
+      stats: {},
+    }));
+    const out = await mergeStates({ respond } as never, STATES, SIGNAL, true);
+    expect(out).toBe("ANSWER");
+  });
+
+  it("boost on: falls back to content when nonReasoningContent is empty", async () => {
+    const respond = vi.fn(async () => ({
+      content: "CONTENT",
+      nonReasoningContent: "   ",
+      stats: {},
+    }));
+    const out = await mergeStates({ respond } as never, STATES, SIGNAL, true);
+    expect(out).toBe("CONTENT");
+  });
+
+  it("boost off: a truncating source is NOT retried (single call)", async () => {
+    const respond = vi.fn(async () => ({
+      content: "one call only",
+      nonReasoningContent: "",
+      stats: { stopReason: "maxPredictedTokensReached" },
+    }));
+    const out = await mergeStates({ respond } as never, STATES, SIGNAL);
+    expect(out).toBe("one call only");
+    expect(respond).toHaveBeenCalledTimes(1);
+  });
+
+  it("boost on, fallback: thinking-tag block before the document is stripped", async () => {
+    const respond = vi.fn(async () => ({
+      content: "<thinking>plan: do X, then Y</thinking>\n## Objective\nreal document",
+      nonReasoningContent: "   ",
+      stats: {},
+    }));
+    const out = await mergeStates({ respond } as never, STATES, SIGNAL, true);
+    expect(out).toBe("## Objective\nreal document");
+  });
+
+  it("boost off: LSEP-delimited deliberation span is stripped from content", async () => {
+    const respond = vi.fn(async () => ({
+      content: "LM_STUDIO_INTERNAL_LSEP_START deliberation LM_STUDIO_INTERNAL_LSEP_END\nkept content",
+      nonReasoningContent: "",
+      stats: {},
+    }));
+    const out = await mergeStates({ respond } as never, STATES, SIGNAL);
+    expect(out).toBe("kept content");
+  });
+
+  it("boost on: a deliberation-only fallback is refused, not cached", async () => {
+    const respond = vi.fn(async () => ({
+      content: "<thinking>only planning, no document</thinking>",
+      nonReasoningContent: "",
+      stats: {},
+    }));
+    await expect(mergeStates({ respond } as never, STATES, SIGNAL, true)).rejects.toThrow("empty response");
+  });
+});

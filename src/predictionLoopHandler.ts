@@ -31,9 +31,13 @@ import {
   fingerprint,
   folderName,
   getConsecutiveSchemaBlindFailures,
+  isBoostFutilityMemoized,
+  isFutileUnderBoost,
   isLLM,
+  markBoostFutility,
   measure,
   memoryNote,
+  MIN_SUMMARY_RESERVE,
   pruneForSummary,
   renderTranscript,
   shouldWarnMeasureDegraded,
@@ -169,7 +173,7 @@ export async function handlePredictionLoop(ctl: LoopHandlerControllerPort) {
       if (probeMessage.getRole() !== "user") continue;
       const firstWord = probeMessage.getText().trim().split(/\s+/)[0] ?? "";
       if (firstWord.startsWith("#")) {
-        console.error("[CtxZipper][diag] command-like first word not recognized: " + firstWord);
+        console.error("[CtxZipper][diag][INFO] command-like first word not recognized: " + firstWord);
       }
       break;
     }
@@ -179,7 +183,18 @@ export async function handlePredictionLoop(ctl: LoopHandlerControllerPort) {
   // so every measurement below can include the real schema payload where definitions exist.
   const prepared = await prepareChat(ctl, source, history, toolDefinitions, modeForCommand(command));
   if (command !== undefined) {
-    await emitCommandReply(ctl, command, prepared, replyTag);
+    try {
+      await emitCommandReply(ctl, command, prepared, replyTag);
+    } finally {
+      // The command path returns before the main try/finally below, so dispose the session here too —
+      // otherwise every #compact/#compress/#usage turn leaks its tool-use session, and the host rejects
+      // the next startToolUseSession with "Processing stage ended. Did you forget to dispose...".
+      try {
+        session?.[Symbol.dispose]();
+      } catch (disposeError) {
+        console.log("[CtxZipper][diag] session dispose failed:", disposeError instanceof Error ? disposeError.message : String(disposeError));
+      }
+    }
     return;
   }
 
@@ -426,6 +441,7 @@ async function prepareChat(
   const vaultPath = config.get<string>("vaultPath").trim();
   const showStatus = config.get<boolean>("showStatus");
   const maxPinChars = config.get<number>("maxPinChars");
+  const boostMode = config.get<boolean>("boostMode");
   const archiving = vaultPath !== "";
   // The outcome object exists ONLY for forced passes (#compact #compress): the command report is built
   // from it, never guessed. Reply and usage passes leave it undefined, so no normal round pays for it.
@@ -561,6 +577,27 @@ async function prepareChat(
     return { chat: candidate, ctx: before };
   }
 
+  // Boost mode futility guard: when the fixed (un-compressible) portion plus a minimum summary
+  // reserve already meets the context limit, this compaction pass cannot produce a usable summary -
+  // skip it loudly instead of burning a model call. Pressure-triggered passes only: forced passes
+  // (#compact #compress), overflow recovery and a breached window (used >= limit) are never blocked. The WeakMap memo
+  // remembers a futile window per engine handle, so an unchanged window on a later turn skips
+  // without re-deriving anything. Inert unless boostMode is on - with it off this code never runs.
+  if (boostMode && mode !== "force" && before.used < before.limit) { // breach: run as recovery, never skip
+    if (isBoostFutilityMemoized(source, before) || isFutileUnderBoost(before, MIN_SUMMARY_RESERVE)) {
+      markBoostFutility(source, before);
+      ctl.debug(
+        `Compaction skipped: boost futility guard - fixed portion ${before.used}/${before.limit} leaves ` +
+          `less than ${MIN_SUMMARY_RESERVE} tokens of room for a summary.`,
+      );
+      console.error(
+        "[CtxZipper][diag][WARN] Compaction SKIPPED (boost futility guard): used=" +
+          before.used + "/" + before.limit + " reserve=" + MIN_SUMMARY_RESERVE,
+      );
+      return { chat: candidate, ctx: before };
+    }
+  }
+
   const splitIndex = await findSplitIndex(messages, systemCount, keepRecentTokens, message =>
     cachedCount(source, renderTranscript([message])),
   );
@@ -687,6 +724,7 @@ async function prepareChat(
         cache: createCache(vaultPath),
         chunkTokens: config.get<number>("chunkTokens"),
         priorSummary,
+        boostMode,
         onProgress: text => { progressText = text; renderAnnounce(); },
       });
     }
@@ -699,6 +737,7 @@ async function prepareChat(
     const summary = await consolidateState(source, mergedSummary, {
       signal: ctl.abortSignal,
       budgetTokens: config.get<number>("foldSummaryTokens"),
+      boostMode,
     });
 
     let archivedTo: string | undefined;
@@ -804,6 +843,13 @@ async function prepareChat(
           ? `(${toCompact.length} messages summarized`
           : `(S1 pruned ${toCompact.length - summaryInput.length}/${toCompact.length}, S2 summarized ${summaryInput.length}`) +
         (reused > 0 ? `, ${reused}/${result.chunksTotal} parts reused from cache` : "") +
+        // Boost C honesty: selection mode replaced summarization for some old chunks with verbatim
+        // excerpt picks — the status line must say so, and name every batch that fell back.
+        (result.selection !== undefined
+          ? ` · boost: ${result.selection.kept}/${result.selection.batches} old-chunk batches kept as verbatim excerpts` +
+            (result.selection.fellBack > 0 ? `, ${result.selection.fellBack} fell back to summary` : "") +
+            ", unselected parts of kept chunks leave the summary (archive intact)"
+          : "") +
         ")" +
         // P4a: size first — "how big was what left the window" is the question this line exists for.
         (archivedTo === undefined ? "" : ` · archived ${formatKiB(archivedBytes)} → ${archivedTo}`) +

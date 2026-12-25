@@ -372,6 +372,15 @@ describe("#compact through the handler", () => {
     expect(alias.actCalls).toBe(0);
     expect(alias.blocks[alias.blocks.length - 1].texts[0]).toContain("#compact —");
   });
+
+  it("disposes the tool-use session on the command path (no leak)", async () => {
+    // The command path returns before the main try/finally, so it must dispose its own session.
+    // Regression: a leaked session makes the host reject the NEXT startToolUseSession with
+    // "Processing stage ended. Did you forget to dispose the tool use session?".
+    const world = smallLlmWorld([sys(), user("#compact")]);
+    await handlePredictionLoop(world.ctl);
+    expect(world.disposeCalls).toBe(1);
+  });
 });
 
 // ---------------------------------------------------------------------------

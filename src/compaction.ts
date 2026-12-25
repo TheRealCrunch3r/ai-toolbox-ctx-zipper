@@ -5,6 +5,7 @@ import { type SummaryCache } from "./cache";
 import { cachedCount } from "./tokenAccounting";
 import { type FunctionSchemaPort } from "./schemaAccounting";
 import { safeSlice } from "./textSafety";
+import { chunkText, planSelection, runSelection, assembleExcerpts } from "./selection";
 
 /**
  * The compaction core: decides where the live history gets cut, what the model still sees verbatim,
@@ -156,7 +157,7 @@ export async function measure(
       // Engine-side template/render failures (e.g. a 500 from applyPromptTemplate) must not
       // kill the prediction loop. Degrade to an unmeasured pass: used=0 disables the
       // trigger heuristic, and the caller's chunkTokens budget still governs compaction.
-      console.error("[CtxZipper][diag] measure() failed; proceeding unmeasured (used=0/limit=0):", error);
+      console.error("[CtxZipper][diag][WARN] measure() failed; proceeding unmeasured (used=0/limit=0):", error);
       streaksFor(source).failures += 1;
       return { used: 0, limit: 0 };
     }
@@ -167,7 +168,7 @@ export async function measure(
     // misclassified refusal costs the trigger heuristic until the next recovery, also loud.
     const looksLikeRefusal = error instanceof Error && /tool|schema|definition/i.test(error.message);
     if (!looksLikeRefusal) {
-      console.error("[CtxZipper][diag] measure() failed; proceeding unmeasured (used=0/limit=0):", error);
+      console.error("[CtxZipper][diag][WARN] measure() failed; proceeding unmeasured (used=0/limit=0):", error);
       streaksFor(source).failures += 1;
       return { used: 0, limit: 0 };
     }
@@ -181,7 +182,7 @@ export async function measure(
       streaks.schemaBlind += 1;
       return { used, limit, schema: { toolCount: definitions.length, included: false } };
     } catch (fallbackError) {
-      console.error("[CtxZipper][diag] measure() failed; proceeding unmeasured (used=0/limit=0):", fallbackError);
+      console.error("[CtxZipper][diag][WARN] measure() failed; proceeding unmeasured (used=0/limit=0):", fallbackError);
       streaksFor(source).failures += 1;
       return { used: 0, limit: 0 };
     }
@@ -427,9 +428,11 @@ function mergePrompt(partials: Array<string>): string {
 /**
  * The only model call in this file. Verified against the installed @lmstudio/sdk v1.5.0 d.ts:
  * `respond()`'s options object carries callbacks, an abort signal and generator-scoped fields
- * (pluginConfig / workingDirectory) — no per-call generation parameters exist here to tighten the
- * summary further. Temperature and friends therefore ride on the model/engine settings, which is
- * where they belong for a state document that must stay factual rather than creative.
+ * (pluginConfig / workingDirectory). Re-verified 23.12 against the installed d.ts: LLM.respond's
+ * opts ALSO carry per-call generation parameters (LLMPredictionConfigInput#maxTokens) — Boost Mode A
+ * uses exactly that bound; generator handles have no such field and ignore it (best-effort
+ * degradation). Temperature still rides on the model/engine settings, where it belongs for a state
+ * document that must stay factual rather than creative.
  */
 /**
  * Deliberation-preamble strip (fix for the polluted-summaries defect, found 12.12): thinking-capable
@@ -442,6 +445,34 @@ function mergePrompt(partials: Array<string>): string {
  * warns instead — observable degradation beats silent guessing.
  */
 const SECTION_HEADING_LINES = STATE_SECTIONS.split("\n").map(line => line.trim());
+
+/**
+ * Tag-wrapped deliberation pass (Finding 1): stripDeliberationPreamble drops only prose BEFORE the first
+ * section heading, so <thinking>-style blocks and LM_STUDIO_INTERNAL_LSEP_* deliberation spans that
+ * appear after a heading - or that make up the whole reply - survive into the cached state document when
+ * the SDK did not parse reasoning out (nonReasoningContent empty) and runPrompt falls back to content.
+ * The state document rides into every later turn, so leaked deliberation contaminates the context.
+ * Paired blocks only: an unclosed open tag is left in place, and a deliberation-only reply then trips
+ * the empty-output guard in runPrompt instead of being cached. Lone LSEP markers are delimiters, never
+ * document content, and are dropped even without a pair. Idempotent; one stderr diag per call that
+ * actually removed something, so the removal is visible in main.log.
+ */
+const THINKING_TAG_BLOCK_RE = /<(thinking|think|reasoning)(?:\s[^>]*)?>[\s\S]*?<\/\1\s*>/gi;
+const LSEP_SPAN_RE = /LM_STUDIO_INTERNAL_LSEP_START[\s\S]*?LM_STUDIO_INTERNAL_LSEP_END/g;
+const LSEP_MARKER_RE = /LM_STUDIO_INTERNAL_LSEP_(?:START|END)/g;
+
+export function stripDeliberationTags(text: string): string {
+  const stripped = text
+    .replace(THINKING_TAG_BLOCK_RE, "")
+    .replace(LSEP_SPAN_RE, "")
+    .replace(LSEP_MARKER_RE, "");
+  if (stripped !== text) {
+    console.error(
+      `[CtxZipper][diag] summarizer deliberation tags stripped: ${text.length - stripped.length} chars removed`,
+    );
+  }
+  return stripped;
+}
 
 export function stripDeliberationPreamble(text: string): string {
   const lines = text.split("\n");
@@ -502,10 +533,36 @@ export function demoteAuthorityLines(text: string): string {
   return out.join("\n");
 }
 
-async function runPrompt(source: TokenSource, prompt: string, signal: AbortSignal): Promise<string> {
-  const reply = await source.respond(Chat.from([{ role: "user", content: prompt }]), { signal });
+// Boost Mode A (reasoning best-effort): bound the generation so a thinking summarizer cannot burn
+// its window on deliberation. 2400 tokens is generous for the fixed-section state documents.
+const BOOST_SUMMARY_MAX_TOKENS = 2400;
+const BOOST_NO_DELIBERATION_DIRECTIVE =
+  "Formatting rule: do not think aloud. No planning prose and no thinking/reasoning tags - reply with the requested document only.";
+
+async function runPrompt(
+  source: TokenSource,
+  prompt: string,
+  signal: AbortSignal,
+  boostMode = false,
+): Promise<string> {
   // One choke point for every summarizer output in the plugin (summarize non-LLM path, chunked summarize, mergeStates).
-  const text = reply.content.trim();
+  // The bound rides in as a plain (non-fresh) opts object: LLM.respond honours maxTokens;
+  // LLMGeneratorHandle.respond has no such field and simply ignores it - degradation, never failure.
+  const opts: { signal: AbortSignal; maxTokens?: number } = { signal };
+  if (boostMode) {
+    opts.maxTokens = BOOST_SUMMARY_MAX_TOKENS;
+    prompt = `${BOOST_NO_DELIBERATION_DIRECTIVE}\n\n${prompt}`;
+  }
+  let reply = await source.respond(Chat.from([{ role: "user", content: prompt }]), opts);
+  const stopReason = (reply as { stats?: { stopReason?: string } }).stats?.stopReason;
+  if (boostMode && stopReason === "maxPredictedTokensReached") {
+    console.error(`[CtxZipper][diag][INFO] boost summary hit maxTokens=${BOOST_SUMMARY_MAX_TOKENS} - retrying once without the bound`);
+    reply = await source.respond(Chat.from([{ role: "user", content: prompt }]), { signal });
+  }
+  // Boost A: when the SDK parsed reasoning out, nonReasoningContent is the clean answer; fall back
+  // to content when empty (reasoning parsing off, or the model emitted only reasoning).
+  const raw = boostMode && reply.nonReasoningContent.trim() !== "" ? reply.nonReasoningContent : reply.content;
+  const text = stripDeliberationTags(raw).trim();
   // An empty summarizer output is a FAILURE, not a result: caching "" and letting the caller advance
   // splitIndex on it would strand the compacted range behind the archive only — never re-summarized
   // again. Loud failure per invariant 5 (the caller degrades to sending the full history instead).
@@ -567,12 +624,27 @@ export interface SummarizeOpts {
    */
   priorSummary?: string;
   onProgress?: (text: string) => void;
+  /**
+   * Boost Mode (opt-in, default off): bounds summarizer generations and suppresses deliberation
+   * (see runPrompt). Additive and optional - omitting it keeps the original behavior exactly.
+   */
+  boostMode?: boolean;
 }
 
 // SummarizeOpts/SummarizeResult above are the plugin's public contract; their field names mirror the
 // API consumers already compile against.
 
-export interface SummarizeResult { summary: string; chunksTotal: number; chunksSummarized: number; }
+export interface SummarizeResult {
+  summary: string;
+  chunksTotal: number;
+  chunksSummarized: number;
+  /**
+   * Boost Mode C disclosure (additive, present only when selection ran): how many batches the model
+   * answered with verbatim excerpt IDs and how many fell back to standard summarization. The handler
+   * surfaces this so "selection mode was used" is never silent.
+   */
+  selection?: { batches: number; kept: number; fellBack: number };
+}
 
 /**
  * Summarizes from the original messages, never from a previous summary (invariant 4). The per-chunk
@@ -596,18 +668,22 @@ export async function summarize(
   }
 
   if (!isLLM(engine)) {
-    const summary = await runPrompt(engine, summarizePrompt(renderTranscript(transcript)), options.signal);
+    const summary = await runPrompt(engine, summarizePrompt(renderTranscript(transcript)), options.signal, options.boostMode);
     // Same single-call fold as the chunked path (P2): the standing summary, when present, rides along
     // in one mergeStates call instead of a second generation at the call site.
     const prior = options.priorSummary ?? "";
     const states = prior.trim() !== "" ? [prior, summary] : [summary];
-    return { summary: await mergeStates(engine, states, options.signal), chunksTotal: 1, chunksSummarized: 1 };
+    return { summary: await mergeStates(engine, states, options.signal, options.boostMode), chunksTotal: 1, chunksSummarized: 1 };
   }
 
   // Namespaced cache key: the budget is part of what shaped each rendered chunk, so changing
   // `chunkTokens` cleanly invalidates prior keys (one deliberate refill) instead of producing partial,
   // boundary-reshuffled misses. The transcript version rides along for format changes.
   const effectiveChunk = options.chunkTokens ?? CHUNK_TOKENS;
+  // Cache-key note: boostMode is deliberately NOT part of the key. A Boost-A-bounded (or its
+  // unbounded-retry) summary and a non-boost summary are equally valid summaries of the same
+  // rendered chunk, so toggling boost may change what a cache hit returns — accepted trade, not
+  // a bug. Keeping the key boost-independent also preserves the frozen key contract.
   const keyPrefix = `${SUMMARIZER_TRANSCRIPT_VERSION}:${effectiveChunk}:`;
 
   // P5 (perf arc 20.12): drop entries from an older transcript version or chunk budget before the
@@ -618,7 +694,93 @@ export async function summarize(
   }
 
   const chunks = await chunkBoundaries(engine, transcript, effectiveChunk);
+
+  // Boost Mode C (Strata-style selection): when there is more than one chunk and Boost is on, the
+  // OLD chunks (everything except the most recent one) go through verbatim excerpt SELECTION instead
+  // of summarization — the model answers a small JSON array of excerpt IDs per batch (~40 output
+  // tokens) and the selected chunks ride into the merge VERBATIM. The most recent chunk keeps the
+  // standard summary: it is the freshest material and selection's fidelity trade is least worth it
+  // there. Every failure path — refusal, timeout, unparseable reply, engine error — falls back to
+  // standard summarization for that batch, and uncovered chunks (batch cap reached) always do, so
+  // selection never drops a whole chunk from the record. The fidelity trade is narrower but REAL:
+  // when a chunk contributes at least one selected excerpt, only those excerpts ride into the
+  // summary and the chunk's unselected remainder leaves it (still verbatim in the archive).
+  //
+  // Selection calls use PLAIN respond (no generation bound, no directive): a JSON array answer needs
+  // neither — a truncated reply simply fails strict parsing and falls back. The reasoning-stripped
+  // text is preferred when present (Boost A doctrine), with the same empty fallback to full content.
+  // Selection outcomes are deliberately NOT cached: the picks are model-nondeterministic, so caching
+  // them would freeze one run's choices into every later pass. Only fallback summaries cache
+  // normally under the existing content-hash namespace (they are deterministic summaries, same as
+  // before). The verbatim archive and split-index advance are untouched — selection changes what
+  // the SUMMARY contains, never what gets archived or re-summarized.
+  const useSelection = options.boostMode === true && chunks.length > 1;
+  const oldChunks = useSelection ? chunks.slice(0, -1) : [];
+  const selectionStats = { batches: 0, kept: 0, fellBack: 0 };
+  // Per OLD-chunk truth: true = at least one of its excerpts was selected verbatim (skip
+  // summarizing it); absent = summarize normally (fell back, or uncovered by the batch cap).
+  const selectedVerbatim = new Set<number>();
+  let selectedExcerpt = "";
+  if (useSelection) {
+    // Each old chunk is far bigger than one excerpt (~16k-token seal budget): split every chunk into
+    // 900-char excerpt units so selection numbers small, quotable pieces instead of whole chunks.
+    // Selection stats and assembleExcerpts work on the FLAT excerpt list; excerptOwner maps every
+    // excerpt position back to its owning old-chunk index so the loop below can skip exactly the
+    // chunks that contributed a verbatim excerpt.
+    const texts: string[] = [];
+    const excerptOwner: number[] = [];
+    for (let c = 0; c < oldChunks.length; c += 1) {
+      for (const piece of chunkText(renderTranscript(oldChunks[c]))) {
+        texts.push(piece);
+        excerptOwner.push(c);
+      }
+    }
+    const plan = planSelection(texts);
+    selectionStats.batches = plan.batches.length;
+    options.onProgress?.(`Boost selection… (${plan.batches.length} batch${plan.batches.length === 1 ? "" : "es"})`);
+    const outcomes = await runSelection(
+      plan,
+      async (prompt, signal) => {
+        // Plain respond (see above): the JSON-array answer is short and needs no bound. Prefer the
+        // reasoning-stripped text when the SDK parsed reasoning out (same doctrine as runPrompt's
+        // Boost A), falling back to the full content when it is empty.
+        const reply = await engine.respond(Chat.from([{ role: "user", content: prompt }]), { signal });
+        return reply.nonReasoningContent.trim() !== "" ? reply.nonReasoningContent : reply.content;
+      },
+      options.signal,
+    );
+    let keptChunks = 0;
+    for (let i = 0; i < plan.groups.length; i += 1) {
+      const outcome = outcomes[i];
+      if (outcome && !outcome.fellBack && outcome.ids !== null) {
+        selectionStats.kept += 1;
+        keptChunks += outcome.ids.length;
+        // Every selected excerpt marks its OWNING chunk as verbatim-kept; a chunk with no selected
+        // excerpt is NOT kept — it falls to standard summarization so nothing is silently dropped.
+        // An EMPTY valid answer ([]) counts as kept with zero excerpts: the model successfully
+        // decided nothing qualifies — that is a success, not a fallback.
+        for (const id of outcome.ids) {
+          const owner = excerptOwner[plan.groups[i][id - 1]];
+          if (owner !== undefined) selectedVerbatim.add(owner);
+        }
+      } else {
+        selectionStats.fellBack += 1;
+      }
+    }
+    console.error(
+      `[CtxZipper][diag][INFO] boost selection: ${selectionStats.kept}/${selectionStats.batches} batch(es) kept verbatim ` +
+        `(${keptChunks} excerpt(s)), ${selectionStats.fellBack} fell back to summarization` +
+        (plan.coveredChunks < plan.totalChunks ? `, ${plan.totalChunks - plan.coveredChunks} chunk(s) uncovered` : ""),
+    );
+    selectedExcerpt = assembleExcerpts(texts, plan, outcomes);
+  }
+
   const partials: Array<string> = [];
+  if (selectedExcerpt.trim() !== "") {
+    // The verbatim excerpt document is ONE state that rides into the merge alongside the
+    // summaries of the recent-tail chunk and every fallen-back/uncovered old chunk.
+    partials.push(selectedExcerpt);
+  }
   // P5 (perf arc 20.12): MISS pairs are collected and written as ONE batch instead of one full-file
   // rewrite per chunk. Caches without setMany keep the exact per-key behavior inside the loop.
   const pending: Array<[string, string]> = [];
@@ -632,6 +794,11 @@ export async function summarize(
   // generation; the content-hash cache above removes most repeat calls without any concurrency.
   try {
     for (let position = 0; position < chunks.length; position += 1) {
+      // Boost C: a chunk that contributed a selected excerpt (already pushed above, verbatim) must
+      // NOT also be summarized, and its cache must stay untouched — its unselected remainder is
+      // intentionally NOT summarized (the trade is pinned in the selection block above). Chunks with
+      // no selected excerpt — fallen-back, uncovered, or cleanly rejected — fall through below.
+      if (selectedVerbatim.has(position)) continue;
       const rendered = renderTranscript(chunks[position]);
       const key = keyPrefix + hashOf(rendered);
       const hit = await options.cache.get(key);
@@ -641,7 +808,7 @@ export async function summarize(
         continue;
       }
       options.onProgress?.(`Compacting context… (part ${position + 1}/${chunks.length})`);
-      const partial = await runPrompt(engine, summarizePrompt(rendered), options.signal);
+      const partial = await runPrompt(engine, summarizePrompt(rendered), options.signal, options.boostMode);
       if (options.cache.setMany !== undefined) {
         pending.push([key, partial]);
       } else {
@@ -675,8 +842,13 @@ export async function summarize(
   if (states.filter(state => state.trim() !== "").length >= 2) {
     options.onProgress?.("Merging partial states…");
   }
-  const summary = await mergeStates(engine, states, options.signal);
-  return { summary, chunksTotal: chunks.length, chunksSummarized: summarized };
+  const summary = await mergeStates(engine, states, options.signal, options.boostMode);
+  return {
+    summary,
+    chunksTotal: chunks.length,
+    chunksSummarized: summarized,
+    ...(useSelection ? { selection: selectionStats } : {}),
+  };
 }
 
 /** Everything the Phase-2 offloader writes in front of a replaced tool result. */
@@ -735,6 +907,7 @@ export async function mergeStates(
   source: TokenSource,
   states: Array<string>,
   signal: AbortSignal,
+  boostMode = false,
 ): Promise<string> {
   const present = states.map(state => state.trim()).filter(state => state !== "");
   if (present.length === 0) {
@@ -743,7 +916,7 @@ export async function mergeStates(
   if (present.length === 1) {
     return present[0];
   }
-  return runPrompt(source, mergePrompt(present), signal);
+  return runPrompt(source, mergePrompt(present), signal, boostMode);
 }
 
 /**
@@ -764,7 +937,7 @@ function foldPrompt(state: string): string {
   );
 }
 
-export interface ConsolidateOpts { signal: AbortSignal; budgetTokens: number }
+export interface ConsolidateOpts { signal: AbortSignal; budgetTokens: number; boostMode?: boolean }
 
 /** Folds an over-budget standing summary down with one model call; under budget it is a free byte-identical pass-through. */
 export async function consolidateState(source: TokenSource, state: string, options: ConsolidateOpts): Promise<string> {
@@ -775,7 +948,7 @@ export async function consolidateState(source: TokenSource, state: string, optio
     `[CtxZipper][diag] consolidation: standing summary at ${tokens} tokens exceeds the ${options.budgetTokens}-token fold budget — densifying with one model call`,
   );
   // Rides runPrompt like every other summarizer output: preamble strip + authority demotion apply to folded docs too.
-  return runPrompt(source, foldPrompt(state), options.signal);
+  return runPrompt(source, foldPrompt(state), options.signal, options.boostMode);
 }
 
 /**
@@ -879,4 +1052,41 @@ export function buildChat(
     shaped.append(message);
   }
   return shaped;
+}
+
+// ---------------------------------------------------------------------------
+// Boost Mode: futility guard (opt-in via the boostMode config; off by default).
+// ---------------------------------------------------------------------------
+
+/**
+ * Minimum tokens a summary needs in the window to be worth a model call. If the fixed
+ * (un-compressible) portion plus this reserve already meets the context limit, compaction
+ * cannot produce a usable summary - the pass is futile and must be skipped, not attempted.
+ */
+export const MIN_SUMMARY_RESERVE = 512;
+
+/** True when compaction cannot help: the un-compressible portion leaves no room for a summary. */
+export function isFutileUnderBoost(
+  measurement: Measurement,
+  minReserve: number = MIN_SUMMARY_RESERVE,
+): boolean {
+  return measurement.used >= measurement.limit - minReserve;
+}
+
+// Failure memo: remembers, per engine handle, the measurement at which the last boost-guard skip
+// fired, so a later turn with an unchanged window skips without re-deriving anything. WeakMap
+// keeps it GC-clean; resetBoostFutilityMemo exists for tests.
+let boostFutilityMemo = new WeakMap<object, { used: number; limit: number }>();
+
+export function markBoostFutility(key: object, measurement: Measurement): void {
+  boostFutilityMemo.set(key, { used: measurement.used, limit: measurement.limit });
+}
+
+export function isBoostFutilityMemoized(key: object, measurement: Measurement): boolean {
+  const memo = boostFutilityMemo.get(key);
+  return memo !== undefined && memo.used === measurement.used && memo.limit === measurement.limit;
+}
+
+export function resetBoostFutilityMemo(): void {
+  boostFutilityMemo = new WeakMap<object, { used: number; limit: number }>();
 }
