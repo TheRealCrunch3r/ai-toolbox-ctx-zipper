@@ -1,7 +1,7 @@
 /**
  * Boost Mode A (reasoning best-effort): bounded summarizer generations with a
  * no-deliberation directive, nonReasoningContent preference, and exactly ONE
- * unbounded retry when the bound truncates the answer. Exercised through
+ * bounded retry (doubled maxTokens, never unbounded) when the bound truncates the answer. Exercised through
  * mergeStates — the simplest public entry that reaches runPrompt with a fake
  * source, no SDK objects involved (same discipline as compaction.test.ts).
  */
@@ -46,9 +46,9 @@ describe("boostMode reasoning best-effort (runPrompt via mergeStates)", () => {
     expect(promptOf(respond.mock.calls[0] as unknown[])).toContain("do not think aloud");
   });
 
-  it("boost on + truncation: exactly one retry, retry carries no bound", async () => {
+  it("boost on + truncation: exactly one retry, retry carries a doubled bound (never unbounded)", async () => {
     const respond = vi.fn(async (_chat: unknown, opts?: { maxTokens?: number }) => {
-      if (opts?.maxTokens !== undefined) {
+      if (opts?.maxTokens !== undefined && opts.maxTokens <= 2400) {
         return {
           content: "cut off mid sentence",
           nonReasoningContent: "cut off mid sentence",
@@ -61,7 +61,7 @@ describe("boostMode reasoning best-effort (runPrompt via mergeStates)", () => {
     expect(out).toBe("full summary");
     expect(respond).toHaveBeenCalledTimes(2);
     const retryOpts = (respond.mock.calls[1] as unknown[])[1] as { maxTokens?: number };
-    expect(retryOpts.maxTokens).toBeUndefined();
+    expect(retryOpts.maxTokens).toBe(4800);
   });
 
   it("boost on: prefers nonReasoningContent when present", async () => {
@@ -122,5 +122,19 @@ describe("boostMode reasoning best-effort (runPrompt via mergeStates)", () => {
       stats: {},
     }));
     await expect(mergeStates({ respond } as never, STATES, SIGNAL, true)).rejects.toThrow("empty response");
+  });
+
+  it("boost on + double truncation: the truncated summary is cached and the WARN is loud", async () => {
+    const warn = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const respond = vi.fn(async () => ({
+      content: "cut off mid sentence",
+      nonReasoningContent: "cut off mid sentence",
+      stats: { stopReason: "maxPredictedTokensReached" },
+    }));
+    const out = await mergeStates({ respond } as never, STATES, SIGNAL, true);
+    expect(out).toBe("cut off mid sentence");
+    expect(respond).toHaveBeenCalledTimes(2);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("still truncated"));
+    warn.mockRestore();
   });
 });

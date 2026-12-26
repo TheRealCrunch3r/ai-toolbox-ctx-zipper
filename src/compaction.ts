@@ -556,8 +556,16 @@ async function runPrompt(
   let reply = await source.respond(Chat.from([{ role: "user", content: prompt }]), opts);
   const stopReason = (reply as { stats?: { stopReason?: string } }).stats?.stopReason;
   if (boostMode && stopReason === "maxPredictedTokensReached") {
-    console.log(`[CtxZipper][diag][INFO] boost summary hit maxTokens=${BOOST_SUMMARY_MAX_TOKENS} - retrying once without the bound`);
-    reply = await source.respond(Chat.from([{ role: "user", content: prompt }]), { signal });
+    console.log(`[CtxZipper][diag][INFO] boost summary hit maxTokens=${BOOST_SUMMARY_MAX_TOKENS} - retrying once with a doubled bound`);
+    // Doubled bound, never unbounded: a deliberating summarizer must not be able to generate until
+    // the context/KV is exhausted (the unbounded retry was the one engine-load path boost mode opened).
+    reply = await source.respond(Chat.from([{ role: "user", content: prompt }]), { signal, maxTokens: BOOST_SUMMARY_MAX_TOKENS * 2 });
+    // Loud degradation (invariant 5): a retry that ALSO truncates caches a cut-off summary —
+    // the truncated result is valid-but-degraded, so it must never pass without a trace.
+    const retryStop = (reply as { stats?: { stopReason?: string } }).stats?.stopReason;
+    if (retryStop === "maxPredictedTokensReached") {
+      console.error(`[CtxZipper][diag][WARN] boost summary still truncated at ${BOOST_SUMMARY_MAX_TOKENS * 2} tokens - caching the truncated summary`);
+    }
   }
   // Boost A: when the SDK parsed reasoning out, nonReasoningContent is the clean answer; fall back
   // to content when empty (reasoning parsing off, or the model emitted only reasoning).
@@ -681,7 +689,7 @@ export async function summarize(
   // boundary-reshuffled misses. The transcript version rides along for format changes.
   const effectiveChunk = options.chunkTokens ?? CHUNK_TOKENS;
   // Cache-key note: boostMode is deliberately NOT part of the key. A Boost-A-bounded (or its
-  // unbounded-retry) summary and a non-boost summary are equally valid summaries of the same
+  // doubled-bound retry) summary and a non-boost summary are equally valid summaries of the same
   // rendered chunk, so toggling boost may change what a cache hit returns — accepted trade, not
   // a bug. Keeping the key boost-independent also preserves the frozen key contract.
   const keyPrefix = `${SUMMARIZER_TRANSCRIPT_VERSION}:${effectiveChunk}:`;

@@ -156,7 +156,7 @@ export const configSchematics = createConfigSchematics()
       displayName: "Boost Mode",
       subtitle:
         "Speeds up compaction on thinking models: skips compaction passes that cannot help, bounds " +
-        "summarizer output best-effort (one unbounded retry if the bound truncates) so reasoning text " +
+        "summarizer output best-effort (one doubled-bound retry if the bound truncates) so reasoning text " +
         "never lands in the summary, and keeps OLD history as verbatim excerpt picks instead of " +
         "summaries. Fidelity trade: unselected parts of a chunk with any selected excerpt leave the " +
         "summary (they stay in the verbatim archive); recent history is still fully summarized. It does " +
