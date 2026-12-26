@@ -12,7 +12,7 @@
  * writeFile, appendFile, readFile — runs against the real filesystem in a temp dir, so the rest of
  * appendMessages (dedup, header, seq ordering) executes for real.
  */
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import * as fs from "fs/promises";
 import * as os from "os";
 import * as path from "path";
@@ -147,12 +147,12 @@ describe("archiveStore paused-archive branch", () => {
   });
 
   it("watermark never defeats dedup: an overlapping range still converges through the full path", async () => {
-    // baseIndex 2 sits AT the watermark → full path; indices 2 and 3 are already stored, so only the
-    // genuinely new one is appended and the file stays free of duplicates.
+    // baseIndex 2 sits AT the watermark → full path; identical records at indices 2 and 3 are already
+    // stored, so only the genuinely new one is appended and the file stays free of duplicates.
     const result = await appendMessages(
       file,
       "fp-test",
-      [msg("user", "under the cap"), msg("assistant", "again"), msg("user", "genuinely new")],
+      [msg("user", "back under the cap"), msg("assistant", "more work", [{ name: "read_file" }]), msg("user", "genuinely new")],
       2,
     );
     expect(result.ok).toBe(true);
@@ -246,13 +246,11 @@ describe("watermark sidecar (P7)", () => {
     expect(sidecar.storeMtimeMs).toBe(stat.mtimeMs);
   });
 
-  it("adoption runs the fast path: the sidecar's watermark — not the file's contents — drives the append", async () => {
+  it("rejects a divergent sidecar watermark and falls back to the store maxima", async () => {
     const file = path.join(dir, "fp-wm-mech.jsonl");
     await appendMessages(file, "fp-wm-mech", [msg("user", "q1"), msg("assistant", "a1")], 0);
-    // Craft a sidecar whose stat matches the file exactly (so every adoption gate passes) but whose
-    // watermark diverges from the file's real seqs. If adoption happens, the fast path stamps seq 101
-    // off the sidecar; a non-adopted full read would compute seq 3 from the file instead. The divergent
-    // seq is the mechanism probe — production sidecars never diverge.
+    // The stat matches, but the claimed watermark diverges from the file's real seqs. Validation must
+    // reject it; the full read computes seq 3 from the store instead of trusting seq 101.
     const stat = await fs.stat(file);
     await fs.writeFile(
       `${file}.watermark.json`,
@@ -273,7 +271,32 @@ describe("watermark sidecar (P7)", () => {
     expect(result.appended).toBe(1);
 
     const back = await readStore(file);
-    expect(back.records.map(record => record.seq)).toEqual([1, 2, 101]);
+    expect(back.records.map(record => record.seq)).toEqual([1, 2, 3]);
+    expect(back.records.map(record => record.index)).toEqual([0, 1, 2]);
+  });
+
+  it("rejects negative sidecar watermarks instead of using them for fast-path sequence numbers", async () => {
+    const file = path.join(dir, "fp-wm-negative.jsonl");
+    await appendMessages(file, "fp-wm-negative", [msg("user", "q1"), msg("assistant", "a1")], 0);
+    const stat = await fs.stat(file);
+    await fs.writeFile(
+      `${file}.watermark.json`,
+      JSON.stringify({
+        fingerprint: "fp-wm-negative",
+        version: 1,
+        lastAppendedIndex: -1,
+        lastSeq: 0,
+        storeSize: stat.size,
+        storeMtimeMs: stat.mtimeMs,
+      }),
+      "utf8",
+    );
+    resetWatermarksForTest();
+
+    const result = await appendMessages(file, "fp-wm-negative", [msg("user", "q2")], 2);
+    expect(result.ok).toBe(true);
+    const back = await readStore(file);
+    expect(back.records.map(record => record.seq)).toEqual([1, 2, 3]);
     expect(back.records.map(record => record.index)).toEqual([0, 1, 2]);
   });
 
@@ -302,18 +325,20 @@ describe("watermark sidecar (P7)", () => {
     await appendMessages(file, "fp-wm-tamper", [msg("user", "q1"), msg("assistant", "a1")], 0);
     // Something touched the store behind the sidecar's back: a corrupt tail, new size + mtime.
     await fs.appendFile(file, "half-written remnant\n", "utf8");
+    const before = await fs.readFile(file, "utf8");
     resetWatermarksForTest();
 
     const result = await appendMessages(file, "fp-wm-tamper", [msg("user", "q2")], 2);
-    expect(result.ok).toBe(true);
-    expect(result.appended).toBe(1);
+    expect(result.ok).toBe(false);
+    expect(result.appended).toBe(0);
+    expect(result.reason).toContain("original file preserved");
 
-    // Adoption was skipped (stat mismatch) → the full read repaired the tail instead of appending
-    // blindly behind the remnant, which would have hidden q2 from every line-at-a-time reader forever.
+    // A stat mismatch must never turn into a destructive repair. The corrupt original remains available
+    // for manual recovery, and the new message is reported as not archived rather than hidden behind it.
+    expect(await fs.readFile(file, "utf8")).toBe(before);
     const back = await readStore(file);
-    expect(back.truncatedTail).toBe(false);
-    expect(back.records.map(record => record.text)).toEqual(["q1", "a1", "q2"]);
-    expect(back.records.map(record => record.seq)).toEqual([1, 2, 3]);
+    expect(back.truncatedTail).toBe(true);
+    expect(back.records.map(record => record.text)).toEqual(["q1", "a1"]);
   });
 
   it("ignores a sidecar from another fingerprint or a foreign format version", async () => {
@@ -361,5 +386,85 @@ describe("watermark sidecar (P7)", () => {
     const backB = await readStore(fileB);
     expect(backB.records.map(record => record.seq)).toEqual([1, 2]);
     expect(backB.records.map(record => record.index)).toEqual([0, 1]);
+  });
+});
+
+describe("archiveStore persisted-record regressions", () => {
+  let dir: string;
+  let file: string;
+
+  beforeEach(async () => {
+    dir = await fs.mkdtemp(path.join(os.tmpdir(), "ctx-zipper-archive-validation-"));
+    file = path.join(dir, "conversation.jsonl");
+    resetWatermarksForTest();
+  });
+
+  afterEach(async () => {
+    capControl.cappedFile = null;
+    resetWatermarksForTest();
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+
+  it("keeps both versions when a replayed index has different content", async () => {
+    const first = await appendMessages(file, "fp-dedup-content", [msg("user", "original")], 0);
+    expect(first.ok).toBe(true);
+
+    const changed = await appendMessages(file, "fp-dedup-content", [msg("user", "changed")], 0);
+    expect(changed.ok).toBe(true);
+    expect(changed.appended).toBe(1);
+    expect(changed.skipped).toBe(0);
+
+    const replay = await appendMessages(file, "fp-dedup-content", [msg("user", "changed")], 0);
+    expect(replay.ok).toBe(true);
+    expect(replay.appended).toBe(0);
+    expect(replay.skipped).toBe(1);
+
+    const back = await readStore(file);
+    expect(back.records.map(record => record.index)).toEqual([0, 0]);
+    expect(back.records.map(record => record.seq)).toEqual([1, 2]);
+    expect(back.records.map(record => record.text)).toEqual(["original", "changed"]);
+  });
+
+  it("pauses when the projected post-write size crosses the cap", async () => {
+    const initial = await appendMessages(file, "fp-projected-cap", [msg("user", "seed")], 0);
+    expect(initial.ok).toBe(true);
+    const before = await fs.readFile(file, "utf8");
+
+    capControl.cappedFile = file;
+    capControl.cappedSize = MAX_STORE_BYTES - 1;
+    try {
+      const result = await appendMessages(file, "fp-projected-cap", [msg("assistant", "overflow")], 1);
+      expect(result.ok).toBe(true);
+      expect(result.paused).toBe(true);
+      expect(result.appended).toBe(0);
+      expect(result.skipped).toBe(0);
+      expect(await fs.readFile(file, "utf8")).toBe(before);
+    } finally {
+      capControl.cappedFile = null;
+    }
+  });
+
+  it("rejects malformed archives without discarding any original bytes", async () => {
+    const header = { type: "header", version: 1, fingerprint: "fp-malformed", createdAt: "2026-01-01T00:00:00.000Z" };
+    const valid = { type: "record", seq: 1, index: 0, role: "user", text: "kept" };
+    const malformed = { type: "record", seq: 2, index: 1, role: "user" };
+    const afterMalformed = { type: "record", seq: 3, index: 2, role: "user", text: "not reachable" };
+    const lines = [header, valid, malformed, afterMalformed].map(line => JSON.stringify(line));
+    await fs.writeFile(file, `${lines.join("\n")}\n`, "utf8");
+
+    const back = await readStore(file);
+    expect(back.truncatedTail).toBe(true);
+    expect(back.records).toEqual([valid]);
+
+    const before = await fs.readFile(file, "utf8");
+    const result = await appendMessages(file, "fp-malformed", [msg("assistant", "new")], 1);
+    expect(result.ok).toBe(false);
+    expect(result.appended).toBe(0);
+    expect(result.reason).toContain("original file preserved");
+
+    expect(await fs.readFile(file, "utf8")).toBe(before);
+    const unchanged = await readStore(file);
+    expect(unchanged.truncatedTail).toBe(true);
+    expect(unchanged.records.map(record => record.text)).toEqual(["kept"]);
   });
 });

@@ -1,6 +1,5 @@
-import { promises as fs } from "fs";
 import * as path from "path";
-import { parseJsonObject, withFileLock, writeJsonAtomic } from "./fileStore";
+import { readJsonMemo, setBoundedMapEntry, withFileLock, writeJsonAtomic } from "./fileStore";
 
 /**
  * One summary per fixed chunk of conversation history. The key is a content hash of the
@@ -30,6 +29,48 @@ export type SummaryCache = {
 
 const CHUNK_FILE = ".ctx-zipper-chunks.json";
 
+const MAX_MEMORY_CACHE_ENTRIES = 512;
+const MAX_FILE_CACHE_ENTRIES = 512;
+const MAX_FILE_CACHE_BYTES = 1024 * 1024;
+
+function setMemoryEntry(store: Map<string, string>, key: string, value: string): void {
+  if (!store.has(key) && store.size >= MAX_MEMORY_CACHE_ENTRIES) {
+    const oldest = store.keys().next().value;
+    if (oldest !== undefined) store.delete(oldest);
+  }
+  store.set(key, value);
+}
+
+/** Exact property contribution for JSON.stringify(entries, null, 2), including its separators. */
+function fileCacheEntryBytes(key: string, value: string): number {
+  return 6 + Buffer.byteLength(JSON.stringify(key), "utf8") + Buffer.byteLength(JSON.stringify(value), "utf8");
+}
+
+function fileCacheBytes(entries: Record<string, string>): number {
+  // The braces contribute two bytes; each property contributes its JSON key/value and six bytes
+  // for the pretty-printer's indentation and separators. This lets eviction update the byte total
+  // without repeatedly serializing the whole cache.
+  let bytes = 2;
+  for (const [key, value] of Object.entries(entries)) bytes += fileCacheEntryBytes(key, value);
+  return bytes;
+}
+
+/** Evict oldest entries until both hard limits hold; returns the number removed. */
+function enforceFileCacheBounds(entries: Record<string, string>): number {
+  const keys = Object.keys(entries);
+  let bytes = fileCacheBytes(entries);
+  let dropped = 0;
+  while (keys.length > MAX_FILE_CACHE_ENTRIES || bytes > MAX_FILE_CACHE_BYTES) {
+    const oldest = keys.shift();
+    if (oldest === undefined) break;
+    const value = entries[oldest];
+    delete entries[oldest];
+    bytes -= fileCacheEntryBytes(oldest, value);
+    dropped += 1;
+  }
+  return dropped;
+}
+
 export function createMemoryCache(): SummaryCache {
   const store = new Map<string, string>();
   return {
@@ -37,11 +78,11 @@ export function createMemoryCache(): SummaryCache {
       return store.get(key);
     },
     async set(key, value) {
-      store.set(key, value);
+      setMemoryEntry(store, key, value);
     },
     // Trivial for a Map — no persistence, so no prune counterpart (version bumps restart the process).
     async setMany(pairs) {
-      for (const [key, value] of pairs) store.set(key, value);
+      for (const [key, value] of pairs) setMemoryEntry(store, key, value);
     },
   };
 }
@@ -49,56 +90,46 @@ export function createMemoryCache(): SummaryCache {
 /**
  * A restarted process must not re-summarize history it summarized before — that is the
  * exact cost this cache exists to avoid. So chunk summaries live in a JSON file inside
- * the configured vault folder, keyed by content hash.
+ * the configured vault folder, keyed by content hash plus an optional conversation/model namespace.
  */
-export function createFileCache(vaultPath: string): SummaryCache {
+export function createFileCache(vaultPath: string, namespace = ""): SummaryCache {
   const target = path.join(vaultPath, CHUNK_FILE);
-  let store: Record<string, string> | undefined;
+  // A vault file is shared by conversations and models. Prefix every persisted key so one chat/model
+  // cannot read or prune another namespace; the default remains compatible with existing raw-key callers.
+  const keyPrefix = namespace === "" ? "" : `ns:${JSON.stringify(namespace)}:`;
+  const storageKey = (key: string): string => `${keyPrefix}${key}`;
 
   const loadStore = async (): Promise<Record<string, string>> => {
-    if (store !== undefined) {
-      return store;
-    }
-    // A corrupt or hand-edited file degrades to "empty" instead of poisoning every later write with a
-    // non-object (JSON.parse of `null` would otherwise make `entries[key] = value` throw downstream).
-    let parsed: Record<string, unknown> | undefined;
-    try {
-      parsed = parseJsonObject(await fs.readFile(target, "utf8"));
-    } catch {
-      parsed = undefined; // Missing or unreadable file: start empty.
-    }
+    // Always validate/reload through the stat-checked store memo. A per-instance `store` would be
+    // stale as soon as another cache instance or plugin process wrote a newer file.
+    const parsed = await readJsonMemo(target);
     const entries: Record<string, string> = {};
     if (parsed !== undefined) {
       for (const [key, value] of Object.entries(parsed)) {
         if (typeof value === "string") entries[key] = value;
       }
     }
-    store = entries;
-    return store;
+    return entries;
   };
 
   return {
     async get(key) {
-      return (await loadStore())[key];
+      return (await loadStore())[storageKey(key)];
     },
     async set(key, value) {
-      // Serialized per file: two parallel summaries (two chats) would otherwise both load the same
-      // stale store and the second write would discard the first key. Atomic write so a crash mid-save
-      // leaves the previous complete cache standing instead of a file every loader reads as empty.
       await withFileLock(target, async () => {
         const entries = await loadStore();
-        entries[key] = value;
-        store = entries;
+        entries[storageKey(key)] = value;
+        enforceFileCacheBounds(entries);
         await writeJsonAtomic(target, entries).catch(() => undefined); // disk trouble must not kill a prediction round
       });
     },
     async setMany(pairs) {
       if (pairs.length === 0) return;
-      // Same serialization and atomicity as `set` — once for the whole batch instead of once per pair.
       await withFileLock(target, async () => {
         const entries = await loadStore();
-        for (const [key, value] of pairs) entries[key] = value;
-        store = entries;
+        for (const [key, value] of pairs) entries[storageKey(key)] = value;
+        enforceFileCacheBounds(entries);
         await writeJsonAtomic(target, entries).catch(() => undefined); // disk trouble must not kill a prediction round
       });
     },
@@ -108,11 +139,17 @@ export function createFileCache(vaultPath: string): SummaryCache {
         const entries = await loadStore();
         const kept: Record<string, string> = {};
         for (const [key, value] of Object.entries(entries)) {
-          if (key.startsWith(keepPrefix)) kept[key] = value;
+          if (keyPrefix !== "" && !key.startsWith(keyPrefix)) {
+            // Another conversation/model namespace shares the file but must never be pruned here.
+            kept[key] = value;
+            continue;
+          }
+          const localKey = keyPrefix === "" ? key : key.slice(keyPrefix.length);
+          if (localKey.startsWith(keepPrefix)) kept[key] = value;
           else dropped += 1;
         }
+        dropped += enforceFileCacheBounds(kept);
         if (dropped > 0) {
-          store = kept;
           // Persist only when the prune actually removed something — a no-op prune costs no write.
           await writeJsonAtomic(target, kept).catch(() => undefined);
         }
@@ -123,10 +160,18 @@ export function createFileCache(vaultPath: string): SummaryCache {
 }
 
 // Kept at module scope on purpose: the handler runs once per message, so a cache built
-// inside it would vanish before any later message could ever hit it.
-const defaultMemory = createMemoryCache();
+// inside it would vanish before any later message could ever hit it. Empty-vault caches are
+// partitioned by conversation key; the outer map is bounded like every other process-local store.
+const memoryCaches = new Map<string, SummaryCache>();
+const MAX_MEMORY_CACHES = 64;
 
-export function createCache(vaultPath: string): SummaryCache {
+export function createCache(vaultPath: string, namespace = ""): SummaryCache {
   const vault = vaultPath.trim();
-  return vault === "" ? defaultMemory : createFileCache(vault);
+  if (vault !== "") return createFileCache(vault, namespace);
+  const memoryKey = `${path.resolve(vaultPath)}\0${namespace}`;
+  const existing = memoryCaches.get(memoryKey);
+  if (existing !== undefined) return existing;
+  const cache = createMemoryCache();
+  setBoundedMapEntry(memoryCaches, memoryKey, cache, MAX_MEMORY_CACHES);
+  return cache;
 }

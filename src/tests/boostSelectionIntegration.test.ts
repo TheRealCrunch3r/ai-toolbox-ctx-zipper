@@ -48,7 +48,7 @@ function promptOf(call: unknown[]): string {
  * exactly two messages per chunk (greedy walk: [u1,a1], [u2,a2], [u3,a3]). respond() is injected
  * per test.
  */
-function makeEngine(history: Array<ChatMessage>, respond: (chat: unknown) => Promise<unknown>) {
+function makeEngine(history: Array<ChatMessage>, respond: (chat: unknown, opts?: unknown) => Promise<unknown>) {
   const sizes = new Map<string, number>();
   for (const message of history) sizes.set(renderTranscript([message]), 10);
   const engine = {
@@ -212,5 +212,29 @@ describe("boost selection integration (summarize chunked path)", () => {
     expect(prompts.filter(p => p.includes("HEADMARK_A"))).toHaveLength(2);
     expect(mergePrompt).toContain("HEADMARK_A");
     expect(mergePrompt).not.toContain("TAILMARK_B");
+  });
+
+  it("selection generations are bounded: the selection respond call carries a maxTokens cap", async () => {
+    // Runaway insurance (BOOST_SELECTION_MAX_TOKENS in compaction.ts): every boost generation —
+    // selection included — must carry a token bound so a deliberating model cannot hold KV hostage
+    // for the full per-batch timeout across up to 24 batches. Truncation degrades safely: the
+    // capped answer fails strict parsing and the batch falls back to summarization.
+    const history = [
+      msg({ role: "user", text: "u1" }), msg({ role: "assistant", text: "a1" }),
+      msg({ role: "user", text: "u2" }), msg({ role: "assistant", text: "a2" }),
+      msg({ role: "user", text: "u3" }), msg({ role: "assistant", text: "a3" }),
+    ];
+    let selectionOpts: { maxTokens?: number; signal?: AbortSignal } | undefined;
+    const { engine } = makeEngine(history, async (chat: unknown, opts?: unknown) => {
+      if (promptOf([chat]).includes("worth keeping VERBATIM")) {
+        selectionOpts = opts as { maxTokens?: number; signal?: AbortSignal } | undefined;
+        return { content: "[1]", nonReasoningContent: "", stats: {} };
+      }
+      return { content: "SUMMARY", nonReasoningContent: "", stats: {} };
+    });
+    await summarize(engine, history, { signal, cache: createMemoryCache(), chunkTokens: 25, boostMode: true });
+    expect(selectionOpts).toBeDefined();
+    expect(selectionOpts?.maxTokens).toBe(512);
+    expect(selectionOpts?.signal).toBeInstanceOf(AbortSignal);
   });
 });

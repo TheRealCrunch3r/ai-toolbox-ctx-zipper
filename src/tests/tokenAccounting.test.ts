@@ -10,9 +10,10 @@ describe("cachedCount — memoized per-message token counting", () => {
 
   it("counts identical rendered text exactly once across repeated evaluations", async () => {
     const spy = vi.fn(async () => 42);
-    await cachedCount({ countTokens: spy }, "role: user\nstable message");
-    await cachedCount({ countTokens: spy }, "role: user\nstable message");
-    await cachedCount({ countTokens: spy }, "role: user\nstable message");
+    const source = { countTokens: spy };
+    await cachedCount(source, "role: user\nstable message");
+    await cachedCount(source, "role: user\nstable message");
+    await cachedCount(source, "role: user\nstable message");
     expect(spy).toHaveBeenCalledTimes(1);
   });
 
@@ -21,10 +22,11 @@ describe("cachedCount — memoized per-message token counting", () => {
       await new Promise((r) => setTimeout(r, 20));
       return 7;
     });
+    const source = { countTokens: spy };
     const results = await Promise.all([
-      cachedCount({ countTokens: spy }, "parallel text"),
-      cachedCount({ countTokens: spy }, "parallel text"),
-      cachedCount({ countTokens: spy }, "parallel text"),
+      cachedCount(source, "parallel text"),
+      cachedCount(source, "parallel text"),
+      cachedCount(source, "parallel text"),
     ]);
     expect(spy).toHaveBeenCalledTimes(1);
     expect(results).toEqual([7, 7, 7]);
@@ -52,14 +54,15 @@ describe("cachedCount — memoized per-message token counting", () => {
   it("the cache is bounded: oldest entry evicted past the limit, newest kept", async () => {
     let calls = 0;
     const spy = vi.fn(async () => { calls += 1; return 1; });
+    const source = { countTokens: spy };
     for (let i = 0; i <= COUNT_CACHE_LIMIT; i += 1) {
-      await cachedCount({ countTokens: spy }, `t${i}`);
+      await cachedCount(source, `t${i}`);
     }
     expect(spy).toHaveBeenCalledTimes(COUNT_CACHE_LIMIT + 1); // every distinct text counted once so far
-    await cachedCount({ countTokens: spy }, "t0");            // oldest was evicted → recount
+    await cachedCount(source, "t0");                        // oldest was evicted → recount
     expect(spy).toHaveBeenCalledTimes(COUNT_CACHE_LIMIT + 2);
     const before = calls;
-    await cachedCount({ countTokens: spy }, `t${COUNT_CACHE_LIMIT}`); // newest survived eviction → still cached
+    await cachedCount(source, `t${COUNT_CACHE_LIMIT}`);      // newest survived eviction → still cached
     expect(calls).toBe(before);
   });
 });
@@ -121,8 +124,9 @@ describe("token-count cache observability (P8)", () => {
 
   it("resetTokenCountCache zeroes the counters along with the table", async () => {
     const spy = vi.fn(async () => 1);
-    await cachedCount({ countTokens: spy }, "x");
-    await cachedCount({ countTokens: spy }, "x");
+    const source = { countTokens: spy };
+    await cachedCount(source, "x");
+    await cachedCount(source, "x");
     expect(tokenCountCacheStats().hits).toBe(1);
     resetTokenCountCache();
     expect(tokenCountCacheStats()).toEqual({ hits: 0, misses: 0, evictions: 0, failed: 0, size: 0 });

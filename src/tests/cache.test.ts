@@ -10,7 +10,7 @@ vi.mock("../fileStore", async () => {
   return { ...actual, writeJsonAtomic: vi.fn(actual.writeJsonAtomic) };
 });
 
-import { createFileCache, createMemoryCache, type SummaryCache } from "../cache";
+import { createCache, createFileCache, createMemoryCache, type SummaryCache } from "../cache";
 import { SUMMARIZER_TRANSCRIPT_VERSION } from "../compaction";
 import { writeJsonAtomic } from "../fileStore";
 
@@ -109,6 +109,23 @@ describe("file cache namespace prune (P5)", () => {
     const dropped = await needPruneStale(cache)(current);
     expect(dropped).toBe(0);
     expect(writes).not.toHaveBeenCalled();
+  });
+});
+
+describe("cache namespace isolation", () => {
+  it("keeps identical chunk keys separate by conversation and model namespace", async () => {
+    const vault = path.join(tmpRoot, "namespace-isolation");
+    await fs.mkdir(vault, { recursive: true });
+    const key = `${SUMMARIZER_TRANSCRIPT_VERSION}:25:shared-chunk`;
+    const modelA = createCache(vault, "conversation-a\\0model-a");
+    const modelB = createCache(vault, "conversation-a\\0model-b");
+    await modelA.set(key, "MODEL_A");
+    await modelB.set(key, "MODEL_B");
+
+    expect(await modelA.get(key)).toBe("MODEL_A");
+    expect(await modelB.get(key)).toBe("MODEL_B");
+    expect(await createCache(vault, "conversation-a\\0model-a").get(key)).toBe("MODEL_A");
+    expect(await createCache(vault, "conversation-b\\0model-a").get(key)).toBeUndefined();
   });
 });
 

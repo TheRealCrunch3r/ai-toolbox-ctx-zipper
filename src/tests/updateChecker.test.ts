@@ -117,13 +117,23 @@ describe("getUpdateStatus", () => {
 describe("claimAnnouncement (one line per version per install)", () => {
   beforeEach(() => __resetUpdateAnnouncementForTests());
 
-  it("claims once per process, then stays quiet across processes via the state file", () => {
+  it("claims once per process, then stays quiet across processes via the state file", async () => {
     const vault = tmpVault();
-    expect(claimAnnouncement(vault, "0.9.9")).toBe(true);
-    expect(claimAnnouncement(vault, "0.9.9")).toBe(false); // per-process latch
+    expect(await claimAnnouncement(vault, "0.9.9")).toBe(true);
+    expect(await claimAnnouncement(vault, "0.9.9")).toBe(false); // per-process latch
     __resetUpdateAnnouncementForTests(); // simulate a fresh process (plugin reload / restart)
-    expect(claimAnnouncement(vault, "0.9.9")).toBe(false); // state latch survives
-    expect(claimAnnouncement(vault, "1.0.0")).toBe(true); // a genuinely newer release claims again
+    expect(await claimAnnouncement(vault, "0.9.9")).toBe(false); // state latch survives
+    expect(await claimAnnouncement(vault, "1.0.0")).toBe(true); // a genuinely newer release claims again
+  });
+
+  it("serializes concurrent claims so only one caller can announce a version", async () => {
+    const vault = tmpVault();
+    const results = await Promise.all([
+      claimAnnouncement(vault, "0.9.9"),
+      claimAnnouncement(vault, "0.9.9"),
+    ]);
+    expect(results.filter(Boolean)).toHaveLength(1);
+    expect(await claimAnnouncement(vault, "0.9.9")).toBe(false);
   });
 });
 

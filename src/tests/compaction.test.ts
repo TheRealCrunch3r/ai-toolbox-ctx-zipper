@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import * as path from "node:path";
 import type { Chat, ChatMessage, LLM } from "@lmstudio/sdk";
 import { createMemoryCache } from "../cache";
 import {
@@ -139,8 +140,7 @@ describe("fingerprint / hashOf / folderName", () => {
     expect(hashOf("hello ")).not.toBe(digest);
   });
 
-  it("fingerprint ignores system turns and survives append-only growth", () => {
-    // The fingerprint covers the first three conversation turns; growth past them must not rotate it.
+  it("fingerprint covers system turns and the complete later history", () => {
     const opening = [
       msg({ role: "system", text: "persona" }),
       msg({ role: "user", text: "first question" }),
@@ -152,10 +152,36 @@ describe("fingerprint / hashOf / folderName", () => {
       msg({ role: "assistant", text: "more" }),
       msg({ role: "user", text: "even later" }),
     ];
-    expect(fingerprint(grown)).toBe(fingerprint(opening));
-    // Growth inside the first three conversation turns does rotate the key — by design.
+    // This is a safe fallback, not a stable session key: append-only growth rotates it.
+    expect(fingerprint(grown)).not.toBe(fingerprint(opening));
+    const changedSystem = [msg({ role: "system", text: "new persona" }), ...opening.slice(1), ...grown.slice(opening.length)];
+    expect(fingerprint(changedSystem)).not.toBe(fingerprint(grown));
+    const differentLater = [...opening, msg({ role: "assistant", text: "different later answer" })];
+    expect(fingerprint(differentLater)).not.toBe(fingerprint([...opening, msg({ role: "assistant", text: "more" })]));
     const rewritten = [opening[0], msg({ role: "user", text: "different opening" }), opening[2], opening[3]];
     expect(fingerprint(rewritten)).not.toBe(fingerprint(opening));
+  });
+
+  it("canonicalizes vault path aliases in the identity namespace", () => {
+    const messages = [msg({ role: "user", text: "same opening" })];
+    const root = path.resolve("ctx-zipper-identity");
+    const vault = path.join(root, "Vault");
+    const alias = `${root}${path.sep}.${path.sep}Vault`;
+
+    expect(fingerprint(messages, alias)).toBe(fingerprint(messages, vault));
+    if (process.platform === "win32") {
+      expect(fingerprint(messages, vault.toUpperCase())).toBe(fingerprint(messages, vault));
+    }
+  });
+
+  it("fingerprint includes complete tool-result payloads", () => {
+    const history = (tail: string): Array<ChatMessage> => [
+      msg({ role: "user", text: "question" }),
+      msg({ role: "assistant", text: "working" }),
+      msg({ role: "tool", text: "", results: [{ content: `${"x".repeat(3000)}${tail}` }] }),
+    ];
+
+    expect(fingerprint(history("first"))).not.toBe(fingerprint(history("second")));
   });
 
   it("folderName slugifies the first user turn and always carries a hash suffix", () => {

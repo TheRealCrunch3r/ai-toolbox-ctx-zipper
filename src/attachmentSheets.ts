@@ -1,8 +1,9 @@
 import * as fs from "fs/promises";
 import * as path from "path";
 import { stateDir } from "./archive";
-import { demoteAuthorityLines, hashOf } from "./compaction";
+import { hashOf } from "./compaction";
 import { safeSlice } from "./textSafety";
+import { writeTextAtomic } from "./fileStore";
 
 /**
  * Attachment fact-sheets (plan P5, owner-approved 13.12): the first time a file attachment appears in
@@ -16,9 +17,9 @@ import { safeSlice } from "./textSafety";
  *    metadata is readable structurally; `data` is TS-protected but present at runtime, and this module reads
  *    it through one narrow structural accessor (filePartsOf) rather than the SDK's client-bound getFiles().
  *  - An identifier is either "base64:<payload>" — content embedded directly, decodable offline — or a local
- *    reference whose absolute path only LM Studio's client connection can resolve (PluginsNamespace keeps
- *    `client` private). Local references therefore cannot have their bytes read from here: they get an
- *    explicitly-marked unextractable sheet saying exactly why, never a guess.
+ *    reference. Local references (including absolute paths) are NOT read by this plugin: the SDK exposes
+ *    file bytes through the client connection, which this handler boundary does not have. Every local
+ *    reference gets an explicitly-marked unextractable sheet saying exactly why, never a guessed path read.
  *  - No vision-call path exists on the plugin surface in this SDK version, so image sheets carry metadata
  *    facts plus the explicit marker the plan's fallback demands ("unextractable attachments marked").
  *
@@ -37,10 +38,15 @@ export function factSheetRoot(vaultPath: string): string {
 
 /** Marker on every sheet file's extraction status line; tests and future readers grep for exactly this. */
 export const UNEXTRACTABLE_MARKER = "extraction: unextractable";
+/** Marker on a partial injected section when one or more attachments could not be resolved. */
+export const DEGRADED_MARKER = "extraction: degraded";
 
 /** Per-sheet caps: a fact-sheet is a distilled record, not a second copy of the document. */
 const MAX_FACTS_PER_KIND = 25;
 const SHEET_MAX_CHARS = 4000;
+/** Embedded attachments are decoded in memory; reject larger payloads before Buffer allocation. */
+export const MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024;
+const MAX_ATTACHMENT_BASE64_CHARS = Math.ceil(MAX_ATTACHMENT_BYTES / 3) * 4;
 
 /** How many sheets one injected section may carry before it starts truncating (window-cost bound). */
 const SECTION_MAX_SHEETS = 12;
@@ -50,6 +56,8 @@ export interface AttachmentRef {
   identifier: string;
   fileType: string;
   sizeBytes: number;
+  /** A malformed structural part is kept for an explicit unextractable sheet, never decoded. */
+  malformedReason?: string;
 }
 
 export interface SheetStats {
@@ -59,7 +67,7 @@ export interface SheetStats {
   cached: number;
   /** Attachments recorded as explicitly unextractable (marker in the sheet, honest reason included). */
   unextractable: number;
-  /** true when the store could not be written at all this pass — sheets are best-effort by design. */
+  /** true when an attachment could not be resolved or a sheet could not be written; partial sections are marked. */
   degraded: boolean;
 }
 
@@ -73,7 +81,7 @@ export interface SheetEntry {
 export interface CollectResult {
   stats: SheetStats;
   /** Compact section for the model, covering only attachments already BELOW the compaction cut —
-   * undefined when nothing left the window (the raw attachment is still in view) or on degradation. */
+   * undefined when nothing left the window; degradation produces an explicit marked partial section when possible. */
   section?: string;
   entries: Array<SheetEntry>;
 }
@@ -82,37 +90,44 @@ export interface CollectResult {
 // Attachment detection (structural, one narrow accessor)
 // ---------------------------------------------------------------------------
 
-/** Raw file-part shape as it lives inside a message's data.content (SDK ChatMessagePartFileData subset). */
-interface RawFilePart {
-  type: "file";
-  name?: unknown;
-  identifier?: unknown;
-  fileType?: unknown;
-  sizeBytes?: unknown;
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 /**
  * The file parts of one message, read structurally. Accepts both shapes that occur in practice: the SDK's
  * ChatMessage (raw data behind the TS-protected `data` field — present at runtime) and any plain fake
- * carrying the same shape. A message with nothing recognizable simply yields no parts; detection never
- * throws, because an unreadable attachment must cost a missing sheet, not a reply.
+ * carrying the same shape. Malformed messages yield no parts; malformed file parts yield a marked ref so
+ * they fail closed with an unextractable sheet instead of being decoded with coerced metadata.
  */
 export function filePartsOf(message: unknown): Array<AttachmentRef> {
-  const raw = message as { data?: { content?: unknown }; content?: unknown };
-  const content = (raw.data !== undefined ? raw.data.content : raw.content) ?? [];
+  if (!isRecord(message)) return [];
+  const data = message.data;
+  const content = data === undefined ? message.content : isRecord(data) ? data.content : undefined;
   if (!Array.isArray(content)) return [];
 
   const refs: Array<AttachmentRef> = [];
   for (const part of content) {
-    if (typeof part !== "object" || part === null) continue;
-    const candidate = part as RawFilePart;
-    if (candidate.type !== "file") continue;
-    const identifier = typeof candidate.identifier === "string" ? candidate.identifier : "";
+    if (!isRecord(part) || part.type !== "file") continue;
+    const malformed: Array<string> = [];
+    if (typeof part.name !== "string") malformed.push("name");
+    if (typeof part.identifier !== "string" || part.identifier.length === 0) malformed.push("identifier");
+    if (typeof part.fileType !== "string" || part.fileType.length === 0) malformed.push("fileType");
+    if (typeof part.sizeBytes !== "number" || !Number.isSafeInteger(part.sizeBytes) || part.sizeBytes < 0) {
+      malformed.push("sizeBytes");
+    }
+    const sizeBytes =
+      typeof part.sizeBytes === "number" && Number.isSafeInteger(part.sizeBytes) && part.sizeBytes >= 0
+        ? part.sizeBytes
+        : 0;
     refs.push({
-      name: typeof candidate.name === "string" ? candidate.name : "(unnamed)",
-      identifier,
-      fileType: typeof candidate.fileType === "string" ? candidate.fileType : "unknown",
-      sizeBytes: typeof candidate.sizeBytes === "number" ? candidate.sizeBytes : 0,
+      name: typeof part.name === "string" ? part.name : "(unnamed)",
+      identifier: typeof part.identifier === "string" ? part.identifier : "",
+      fileType: typeof part.fileType === "string" ? part.fileType : "unknown",
+      sizeBytes,
+      ...(malformed.length > 0
+        ? { malformedReason: `attachment file part has malformed ${malformed.join(", ")} metadata; no bytes were read` }
+        : {}),
     });
   }
   return refs;
@@ -129,30 +144,78 @@ interface AttachmentBytes {
 }
 
 /**
- * Reads an attachment's content when this runtime legitimately can: "base64:" identifiers embed the file
- * directly and decode offline. Local references are opaque LM Studio tokens whose path only the client
- * connection resolves (SDK keeps it private to PluginsNamespace) — marked unreachable with that exact reason,
- * never resolved by guessing at temp-file locations.
+ * Reads an attachment's content only when the SDK part embeds it directly. Local path references are
+ * deliberately rejected: accepting an arbitrary absolute path would let message metadata read files
+ * outside the vault, and a mutable local file would also invalidate the content-addressed sheet memo.
  */
 export function readAttachmentBytes(ref: AttachmentRef): AttachmentBytes {
+  if (typeof ref !== "object" || ref === null) {
+    return { reason: "attachment metadata is malformed; no bytes were read" };
+  }
+  if (ref.malformedReason !== undefined) return { reason: ref.malformedReason };
+  if (
+    typeof ref.name !== "string" ||
+    typeof ref.identifier !== "string" ||
+    ref.identifier.length === 0 ||
+    typeof ref.fileType !== "string" ||
+    ref.fileType.length === 0 ||
+    typeof ref.sizeBytes !== "number" ||
+    !Number.isSafeInteger(ref.sizeBytes) ||
+    ref.sizeBytes < 0
+  ) {
+    return { reason: "attachment metadata is malformed; no bytes were read" };
+  }
+  // Reject a declared oversized attachment before statting, normalizing, or allocating a Buffer.
+  if (ref.sizeBytes > MAX_ATTACHMENT_BYTES) {
+    return { reason: "attachment exceeds the embedded-byte limit and was not decoded" };
+  }
+
   if (!ref.identifier.startsWith("base64:")) {
     return {
-      reason: "attachment bytes need the LM Studio client connection, which this plugin's surface does not expose (local file reference)",
+      reason: "attachment bytes need the LM Studio client connection, which this plugin's surface does not expose; no local path was read",
     };
   }
   try {
     const payload = ref.identifier.slice("base64:".length);
-    // Node decodes invalid base64 LENIENTLY (it never throws and silently drops bad characters), so a
-    // syntax check has to happen before decoding: without it a corrupt payload is decoded to garbage
-    // bytes, extracted as "text" and cached under a wrong address forever. The try/catch stays only as
-    // a belt-and-braces net — the regex is the real guard.
-    if (!/^[A-Za-z0-9+/]*={0,2}$/.test(payload.replace(/\s+/g, ""))) {
+    // Check the already-present encoded string before creating a normalized copy or a Buffer.
+    if (payload.length > MAX_ATTACHMENT_BASE64_CHARS) {
+      return { reason: "attachment exceeds the embedded-byte limit and was not decoded" };
+    }
+    const compact = payload.replace(/\s+/g, "");
+    if (compact.length > MAX_ATTACHMENT_BASE64_CHARS) {
+      return { reason: "attachment exceeds the embedded-byte limit and was not decoded" };
+    }
+    if (compact.length === 0) return { reason: "attachment carried an empty base64 payload" };
+    // Node decodes invalid base64 LENIENTLY, so validate alphabet and padding before decoding.
+    if (!/^[A-Za-z0-9+/]*={0,2}$/.test(compact)) {
       return { reason: "attachment's embedded base64 payload could not be decoded" };
     }
-    const bytes = Buffer.from(payload, "base64");
-    // An identifier that decodes to nothing usable is treated as unreachable rather than cached as empty.
-    if (bytes.length === 0) {
-      return { reason: "attachment carried an empty base64 payload" };
+    const padding = compact.endsWith("==") ? 2 : compact.endsWith("=") ? 1 : 0;
+    const dataLength = compact.length - padding;
+    const remainder = dataLength % 4;
+    if (
+      remainder === 1 ||
+      (padding > 0 && (remainder === 0 || padding !== 4 - remainder))
+    ) {
+      return { reason: "attachment's embedded base64 payload could not be decoded" };
+    }
+    const normalized = padding === 0 ? compact + "=".repeat((4 - remainder) % 4) : compact;
+    const normalizedPadding = normalized.endsWith("==") ? 2 : normalized.endsWith("=") ? 1 : 0;
+    const decodedLength = Math.floor((normalized.length * 3) / 4) - normalizedPadding;
+    if (decodedLength > MAX_ATTACHMENT_BYTES) {
+      return { reason: "attachment exceeds the embedded-byte limit and was not decoded" };
+    }
+    const bytes = Buffer.from(normalized, "base64");
+    if (bytes.length > MAX_ATTACHMENT_BYTES) {
+      return { reason: "attachment exceeds the embedded-byte limit and was not decoded" };
+    }
+    if (bytes.length === 0) return { reason: "attachment carried an empty base64 payload" };
+    if (bytes.length !== ref.sizeBytes) {
+      return { reason: "attachment metadata size does not match the embedded payload; no facts were extracted" };
+    }
+    // Reject non-canonical unused bits as well as malformed lengths and alphabet.
+    if (bytes.toString("base64") !== normalized) {
+      return { reason: "attachment's embedded base64 payload could not be decoded" };
     }
     return { bytes };
   } catch {
@@ -267,8 +330,10 @@ function buildTextSheet(header: Array<string>, text: string): FactSheetBuild {
 
   let joined = lines.join("\n");
   if (joined.length > SHEET_MAX_CHARS) {
-    // Honest truncation: a clipped fact-sheet says so instead of pretending to be complete.
-    joined = `${safeSlice(joined, SHEET_MAX_CHARS)}\n[sheet truncated at ${SHEET_MAX_CHARS} characters — the verbatim archive remains the full record]`;
+    // The truncation notice is part of the same cap, just like tool-result notices.
+    const truncationNotice = `\n[sheet truncated at ${SHEET_MAX_CHARS} characters — the verbatim archive remains the full record]`;
+    const prefix = safeSlice(joined, Math.max(0, SHEET_MAX_CHARS - truncationNotice.length));
+    joined = `${prefix}${truncationNotice}`;
   }
   return { text: joined, unextractable: false };
 }
@@ -291,27 +356,65 @@ export function sheetAddress(ref: AttachmentRef, access: AttachmentBytes): strin
   return hashOf(`${ref.identifier}|${ref.name}|${ref.fileType}|${ref.sizeBytes}`);
 }
 
+/** A second address for the same bytes when their metadata changes the sheet's meaning. */
+function metadataSheetAddress(ref: AttachmentRef, access: AttachmentBytes): string {
+  return hashOf(JSON.stringify([
+    ref.name,
+    ref.fileType,
+    ref.sizeBytes,
+    access.bytes === undefined ? `unreachable:${ref.identifier}` : `bytes:${access.bytes.toString("base64")}`,
+  ]));
+}
+
+function sheetMetadataMatches(text: string, ref: AttachmentRef): boolean {
+  const header = [
+    "# Attachment fact-sheet (ai-toolbox-ctx-zipper — verbatim, do not edit)",
+    `name: ${ref.name}`,
+    `type: ${ref.fileType}`,
+    `bytes: ${ref.sizeBytes}`,
+  ].join("\n");
+  return text.startsWith(`${header}\n`);
+}
+
+/** Read only a sheet whose metadata header belongs to this attachment; null means a mismatch. */
+async function readCompatibleSheet(file: string, ref: AttachmentRef): Promise<string | null | undefined> {
+  try {
+    const text = await fs.readFile(file, "utf8");
+    return sheetMetadataMatches(text, ref) ? text : null;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
 /** Renders the injected section — compact by contract: it replaces raw attachment weight, not adds to it. */
-export function renderSheetSection(entries: Array<SheetEntry>): string {
+export function renderSheetSection(
+  entries: Array<SheetEntry>,
+  degradedRefs: Array<AttachmentRef> = [],
+  degraded = false,
+): string {
   const lines: Array<string> = [
     "# Attachment fact-sheets",
     "",
     "The earlier conversation carried these file attachments; their content has left the context window.",
     "What was extracted verbatim at first encounter follows (cached under .context-zipper-factsheets).",
   ];
+  if (degraded || degradedRefs.length > 0) {
+    const detail = degradedRefs.length > 0
+      ? ` ${degradedRefs.length} attachment sheet(s) omitted because extraction failed; names: ${JSON.stringify(degradedRefs.map((ref) => ref.name))}`
+      : " attachment extraction was incomplete";
+    // Quote the whole degraded notice as data too; names inside it remain JSON-escaped.
+    lines.push("", JSON.stringify(`[${DEGRADED_MARKER} —${detail}]`));
+  }
 
   const shown = entries.slice(0, SECTION_MAX_SHEETS);
   for (const entry of shown) {
-    // P6 hardening: assemble first, demote after — the heading interpolates ref.name and the body carries
-    // its metadata header, so a filename smuggling an embedded newline + role marker is caught wherever it
-    // lands. A hostile document BODY never reaches here as prose at all (extraction copies facts only).
-    // The cached sheet keeps every byte untouched (losslessness); quoting happens at injection only, with
-    // the same idempotence as every summarizer path — ordinary sheets pass through byte-identical.
-    const block = [
-      `## ${entry.ref.name} (${entry.ref.fileType}, ${entry.ref.sizeBytes} bytes)`,
-      entry.text.replace(/^# Attachment fact-sheet.*\n/, ""),
-    ].join("\n");
-    lines.push("", demoteAuthorityLines(block));
+    // Attachment metadata and cached sheet text are untrusted records, not instructions. JSON-encoding
+    // the complete body escapes embedded newlines and role markers structurally; a demotion regex alone
+    // cannot make a hostile filename or legacy cached sheet safe. The durable sheet remains unchanged.
+    const heading = `## ${JSON.stringify(entry.ref.name)} (${JSON.stringify(entry.ref.fileType)}, ${entry.ref.sizeBytes} bytes)`;
+    const quotedBody = JSON.stringify(entry.text.replace(/^# Attachment fact-sheet.*\n/, ""));
+    lines.push("", heading, quotedBody);
   }
   if (entries.length > shown.length) {
     lines.push("", `(${entries.length - shown.length} further attachment sheet(s) omitted to keep this section bounded.)`);
@@ -339,13 +442,24 @@ interface MemoEntry {
 }
 
 const MAX_ATTACHMENT_MEMO = 256;
+const MAX_ATTACHMENT_MEMO_VAULTS = 32;
 const sheetMemo = new Map<string, Map<string, MemoEntry>>();
 
-function rememberSheet(vaultPath: string, dedupeKey: string, entry: MemoEntry): void {
-  let memo = sheetMemo.get(vaultPath);
+function memoKey(vaultPath: string, namespace: string): string {
+  // Use the actual storage namespace and conversation key, not a raw relative path or an arbitrary chat label.
+  return `${path.resolve(stateDir(vaultPath))}\0${namespace}`;
+}
+
+function rememberSheet(vaultPath: string, namespace: string, dedupeKey: string, entry: MemoEntry): void {
+  const key = memoKey(vaultPath, namespace);
+  let memo = sheetMemo.get(key);
   if (memo === undefined) {
+    if (sheetMemo.size >= MAX_ATTACHMENT_MEMO_VAULTS) {
+      const oldestVault = sheetMemo.keys().next().value;
+      if (oldestVault !== undefined) sheetMemo.delete(oldestVault);
+    }
     memo = new Map();
-    sheetMemo.set(vaultPath, memo);
+    sheetMemo.set(key, memo);
   }
   if (memo.size >= MAX_ATTACHMENT_MEMO && !memo.has(dedupeKey)) {
     const oldest = memo.keys().next().value;
@@ -363,25 +477,26 @@ export async function collectAttachmentSheets(
   vaultPath: string,
   messages: Array<unknown>,
   belowCutIndex?: number,
+  namespace = "",
 ): Promise<CollectResult> {
   const stats: SheetStats = { extracted: 0, cached: 0, unextractable: 0, degraded: false };
   const entries: Array<SheetEntry> = [];
+  const degradedRefs: Array<AttachmentRef> = [];
 
   // Identifier dedup within one pass: the same upload referenced twice is one attachment.
   const seenIdentifiers = new Set<string>();
   let rootReady = false;
 
   for (let index = 0; index < messages.length; index++) {
-    if (stats.degraded) break; // A store that cannot be written once will not start cooperating later.
     for (const ref of filePartsOf(messages[index])) {
-      const dedupeKey = `${ref.identifier}|${ref.name}`;
+      const dedupeKey = JSON.stringify([ref.identifier, ref.name, ref.fileType, ref.sizeBytes]);
       if (seenIdentifiers.has(dedupeKey)) continue;
       seenIdentifiers.add(dedupeKey);
 
       // Memo hit (see the memo note above): the sheet's address and text are already resolved for this
       // vault, so the byte decode, the content hash and the disk read are all skipped. A hit counts as
       // cached — the sheet exists and nothing is re-extracted or rewritten, exactly what cached means.
-      const memo = sheetMemo.get(vaultPath)?.get(dedupeKey);
+      const memo = sheetMemo.get(memoKey(vaultPath, namespace))?.get(dedupeKey);
       if (memo !== undefined) {
         stats.cached += 1;
         if (memo.unextractable) stats.unextractable += 1;
@@ -393,23 +508,28 @@ export async function collectAttachmentSheets(
 
       try {
         const access = readAttachmentBytes(ref);
-        const address = sheetAddress(ref, access);
+        let address = sheetAddress(ref, access);
         const root = factSheetRoot(vaultPath);
-        const file = path.join(root, `${address}.txt`);
+        let file = path.join(root, `${address}.txt`);
 
-        // Existing sheet IS the answer — content-addressed means it holds exactly this attachment's facts.
-        let text: string;
-        try {
-          text = await fs.readFile(file, "utf8");
+        // Normally the raw-content address is the answer. If an older/different attachment with the
+        // same bytes left a different metadata header there, use a metadata-aware secondary address
+        // rather than returning the wrong extraction mode or overwriting the first attachment's sheet.
+        let text = await readCompatibleSheet(file, ref);
+        if (text === null) {
+          address = metadataSheetAddress(ref, access);
+          file = path.join(root, `${address}.txt`);
+          text = await readCompatibleSheet(file, ref);
+        }
+        if (text !== undefined && text !== null) {
           stats.cached += 1;
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        } else {
           if (!rootReady) {
             await fs.mkdir(root, { recursive: true });
             rootReady = true;
           }
           const built = buildFactSheet(ref, access);
-          await fs.writeFile(file, built.text, "utf8");
+          await writeTextAtomic(file, built.text);
           text = built.text;
           stats.extracted += 1;
         }
@@ -417,17 +537,20 @@ export async function collectAttachmentSheets(
         const unextractable = text.includes(UNEXTRACTABLE_MARKER);
         if (unextractable) stats.unextractable += 1;
         // Memoize the resolved sheet for this vault's later encounters (see the memo note above).
-        rememberSheet(vaultPath, dedupeKey, { address, text, unextractable });
+        rememberSheet(vaultPath, namespace, dedupeKey, { address, text, unextractable });
         // Injection covers only attachments that already left the window via compaction.
         if (belowCutIndex !== undefined && index < belowCutIndex) {
           entries.push({ ref, address, text, unextractable });
         }
       } catch {
         stats.degraded = true;
-        break;
+        if (belowCutIndex !== undefined && index < belowCutIndex) degradedRefs.push(ref);
       }
     }
   }
 
-  return { stats, entries, ...(entries.length > 0 ? { section: renderSheetSection(entries) } : {}) };
+  const section = entries.length > 0 || degradedRefs.length > 0
+    ? renderSheetSection(entries, degradedRefs, stats.degraded)
+    : undefined;
+  return { stats, entries, ...(section !== undefined ? { section } : {}) };
 }

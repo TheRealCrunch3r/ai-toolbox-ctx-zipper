@@ -128,6 +128,36 @@ describe("runSelection", () => {
     const outcomes = await runSelection(plan, async () => "I refuse to pick", SIGNAL, 1000);
     expect(outcomes[0]).toEqual({ ids: null, fellBack: true, reason: "unparseable" });
   });
+
+  it("an already-aborted signal issues ZERO engine calls; every batch falls back uncalled", async () => {
+    const plan = planSelection(["alpha", "beta"], 30, 24); // 2 batches
+    expect(plan.batches.length).toBe(2);
+    const controller = new AbortController();
+    controller.abort();
+    const run = vi.fn(async () => "[1]");
+    const outcomes = await runSelection(plan, run, controller.signal, 1000);
+    expect(run).not.toHaveBeenCalled();
+    expect(outcomes).toHaveLength(2);
+    expect(outcomes.every(o => o.fellBack && o.reason === "error")).toBe(true);
+  });
+
+  it("an abort mid-run stops engine calls after it; later batches fall back uncalled", async () => {
+    const plan = planSelection(["alpha", "beta", "gamma"], 30, 24); // 3 batches
+    expect(plan.batches.length).toBe(3);
+    const controller = new AbortController();
+    let calls = 0;
+    const run = vi.fn(async () => {
+      calls += 1;
+      if (calls === 1) controller.abort(); // user stops right after the first batch's reply
+      return "[1]";
+    });
+    const outcomes = await runSelection(plan, run, controller.signal, 1000);
+    expect(calls).toBe(1);
+    expect(outcomes).toHaveLength(3);
+    expect(outcomes[0]).toEqual({ ids: [1], fellBack: false, reason: "ok" });
+    expect(outcomes[1]).toEqual({ ids: null, fellBack: true, reason: "error" });
+    expect(outcomes[2]).toEqual({ ids: null, fellBack: true, reason: "error" });
+  });
 });
 
 describe("assembleExcerpts", () => {

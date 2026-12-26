@@ -23,6 +23,7 @@ import * as fs from "fs/promises";
 import path from "path";
 import { stateDir } from "./archive";
 import type { Measurement } from "./compaction";
+import { writeTextAtomic } from "./fileStore";
 
 /** The stable wire filename both sides pin — rename is a contract break for the installed pair. */
 export const MEASUREMENT_RELAY_FILE = "ai-toolbox-measurement-relay.json";
@@ -90,7 +91,7 @@ export async function writeMeasurementRelay(ctx: Measurement): Promise<void> {
     if (!dirKnown) {
       await fs.mkdir(dir, { recursive: true });
     }
-    await fs.writeFile(file, JSON.stringify(payload), "utf8");
+    await writeTextAtomic(file, JSON.stringify(payload));
     // Marked ready only after a full write landed; any failure below clears the marking, so a folder
     // deleted between rounds is recreated on the next one — the mkdir self-healing is preserved.
     if (!dirKnown) {

@@ -31,6 +31,12 @@ describe("modelLabel (duck-typed identity probe)", () => {
     expect(modelLabel({ descriptor: { modelKey: "llama-3.1-8b" } })).toBe("llama-3.1-8b");
   });
 
+  it("reads the public SDK model and generator identifiers", () => {
+    expect(modelLabel({ modelKey: "llama-3.1-8b" })).toBe("llama-3.1-8b");
+    expect(modelLabel({ path: "publisher/model" })).toBe("publisher/model");
+    expect(modelLabel({ identifier: "lmstudio/generator" })).toBe("lmstudio/generator");
+  });
+
   it("falls back to id, then to 'unknown'", () => {
     expect(modelLabel({ id: "gen-handle-42" })).toBe("gen-handle-42");
     expect(modelLabel({ descriptor: {} })).toBe("unknown");
@@ -103,9 +109,9 @@ describe("logCompactionOutcome + readCompactionLog (round trip)", () => {
 
   it("trims oldest lines once past the cap and keeps the newest outcome", async () => {
     const vault = await tempVault();
-    // ~300B per line x 3000 fires ≈ 900 KB — well past the 512 KiB ceiling.
-    const pad = "x".repeat(200);
-    for (let i = 0; i < 3000; i += 1) {
+    // Twenty ~30 KB lines cross the 512 KiB ceiling without a slow 3000-write timing test.
+    const pad = "x".repeat(30_000);
+    for (let i = 0; i < 20; i += 1) {
       await logCompactionOutcome(vault, outcome({ key: `k${i}`, model: pad }));
     }
     const file = path.join(vault, "ai-toolbox-ctx-zipper-compactions.jsonl");
@@ -113,8 +119,8 @@ describe("logCompactionOutcome + readCompactionLog (round trip)", () => {
     expect(stat.size).toBeLessThanOrEqual(512 * 1024);
     const rows = await readCompactionLog(vault);
     expect(rows.length).toBeGreaterThan(1);
-    expect(rows.length).toBeLessThan(3000);
+    expect(rows.length).toBeLessThan(20);
     // The newest fire always survives the trim.
-    expect(rows[rows.length - 1]?.key).toBe("k2999");
+    expect(rows[rows.length - 1]?.key).toBe("k19");
   }, 30_000);
 });

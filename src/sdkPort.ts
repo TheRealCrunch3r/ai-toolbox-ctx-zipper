@@ -52,6 +52,136 @@ export type EngineLLM = LLM;
 export type EngineGenerator = LLMGeneratorHandle;
 export type TokenSourcePort = LLM | LLMGeneratorHandle;
 
+/** Structural message shape used by text consumers that also need tool payloads. */
+export interface MessageTextPort {
+  getText(): string;
+  getToolCallResults?(): ReadonlyArray<{ content: unknown; toolCallId?: string }>;
+  getToolCallRequests?(): ReadonlyArray<unknown>;
+  hasFiles?(): boolean;
+  /** Runtime SDK 1.5 exposes this compatibility probe even though its public d.ts does not declare it. */
+  getRaw?(): unknown;
+}
+
+/**
+ * SDK 1.5 `ChatMessage.getText()` returns only text parts; tool results are separate parts.
+ * Include both so retention, telemetry, and verbatim archives do not silently lose tool payloads.
+ * The optional getters keep lightweight structural test doubles and older adapters compatible.
+ */
+export function fullMessageText(message: MessageTextPort): string {
+  const text = message.getText();
+  const results = message.getToolCallResults?.() ?? [];
+  if (results.length === 0) return text;
+  return [text, ...results.map(result => String(result.content))].filter(part => part.length > 0).join("\n");
+}
+
+export interface MessageSnapshotPort extends MessageTextPort {
+  getRole(): string;
+}
+
+export interface MessageSnapshot {
+  role: string;
+  /** Canonical JSON-compatible representation of every SDK content part. */
+  content: unknown;
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+class CircularMessageError extends Error {}
+
+function canonicalScalar(value: unknown): unknown {
+  if (value === null || typeof value === "string" || typeof value === "boolean") return value;
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  // SDK message data is JSON-like. These tags keep non-JSON values explicit instead of
+  // allowing JSON.stringify to silently turn them into null or throw during archiving.
+  if (typeof value === "undefined") return { $type: "undefined", value: "undefined" };
+  if (typeof value === "bigint") return { $type: "bigint", value: value.toString() };
+  if (typeof value === "symbol") return { $type: "symbol", value: value.toString() };
+  if (typeof value === "function") return { $type: "function", value: value.toString() };
+  return { $type: typeof value, value: "<unsupported>" };
+}
+
+function canonicalAcyclic(value: unknown, seen: Set<object>): unknown {
+  if (value === null || typeof value !== "object") return canonicalScalar(value);
+  if (seen.has(value)) throw new CircularMessageError();
+  seen.add(value);
+  let result: unknown;
+  if (Array.isArray(value)) {
+    result = value.map(item => canonicalAcyclic(item, seen));
+  } else {
+    const source = value as Record<string, unknown>;
+    const target: Record<string, unknown> = {};
+    for (const key of Object.keys(source).sort()) {
+      target[key] = canonicalAcyclic(source[key], seen);
+    }
+    result = target;
+  }
+  seen.delete(value);
+  return result;
+}
+
+/** A graph form is used only for cyclic/non-JSON data; ordinary SDK messages stay readable JSON. */
+function canonicalGraph(value: unknown): unknown {
+  const ids = new Map<object, number>();
+  let nextId = 0;
+  const visit = (input: unknown): unknown => {
+    if (input === null || typeof input !== "object") return canonicalScalar(input);
+    if (ids.has(input)) return { $ref: ids.get(input) as number };
+    const id = nextId;
+    nextId += 1;
+    ids.set(input, id);
+    if (Array.isArray(input)) return { $array: id, items: input.map(item => visit(item)) };
+    const source = input as Record<string, unknown>;
+    return {
+      $object: id,
+      entries: Object.keys(source).sort().map(key => [key, visit(source[key])]),
+    };
+  };
+  return visit(value);
+}
+
+function canonicalize(value: unknown): unknown {
+  try {
+    return canonicalAcyclic(value, new Set<object>());
+  } catch (error) {
+    if (error instanceof CircularMessageError) return canonicalGraph(value);
+    throw error;
+  }
+}
+
+/**
+ * Capture the complete SDK message, not just getText(). The installed SDK's runtime raw content
+ * contains ordered text, tool requests (including arguments), tool results, and file metadata.
+ * The structural fallback keeps older adapters and lightweight test doubles usable; it is explicit
+ * about file content being unavailable rather than inventing bytes.
+ */
+export function messageSnapshot(message: MessageSnapshotPort): MessageSnapshot {
+  let raw: unknown;
+  try {
+    raw = message.getRaw?.();
+  } catch {
+    raw = undefined;
+  }
+  if (isObject(raw) && typeof raw.role === "string" && Array.isArray(raw.content)) {
+    return { role: raw.role, content: canonicalize(raw.content) };
+  }
+
+  const parts: unknown[] = [];
+  const text = message.getText();
+  if (text !== "") parts.push({ type: "text", text });
+  for (const request of message.getToolCallRequests?.() ?? []) {
+    parts.push({ type: "toolCallRequest", toolCallRequest: request });
+  }
+  for (const result of message.getToolCallResults?.() ?? []) {
+    parts.push({ type: "toolCallResult", toolCallResult: result });
+  }
+  if (message.hasFiles?.() === true) {
+    parts.push({ type: "file", file: { identifier: "unavailable", content: "requires-sdk-client" } });
+  }
+  return { role: message.getRole(), content: canonicalize(parts) };
+}
+
 /** One conversation message. Structural mirror of the fields the handler reads. */
 export interface ChatMessagePort {
   role: string;

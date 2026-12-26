@@ -24,22 +24,20 @@
  */
 export function chunkText(text: string, chunkChars = 900): string[] {
   if (text.length === 0) return [];
+  const size = Number.isFinite(chunkChars) ? Math.max(1, Math.floor(chunkChars)) : 900;
   const chunks: string[] = [];
   let offset = 0;
   while (offset < text.length) {
-    let end = Math.min(offset + chunkChars, text.length);
-    if (end <= offset) end = Math.min(offset + 1, text.length);
+    let end = Math.min(offset + size, text.length);
     const atEnd = text.charCodeAt(end);
     const atBefore = text.charCodeAt(end - 1);
-    // end lands between a high surrogate and its low partner -> back off so the pair stays intact.
+    // If the requested boundary splits a pair, either back off (normal case) or include the whole
+    // pair when the requested size is one code unit. Backing off to offset would otherwise loop forever.
     if (end < text.length && atEnd >= 0xdc00 && atEnd <= 0xdfff && atBefore >= 0xd800 && atBefore <= 0xdbff) {
-      end -= 1;
+      end = end === offset + 1 ? Math.min(end + 1, text.length) : end - 1;
     }
-    let piece = text.slice(offset, end);
-    // Head orphan: previous cut ended right after a high surrogate whose partner now starts here.
-    if (piece.length > 0 && offset > 0 && piece.charCodeAt(0) >= 0xdc00 && piece.charCodeAt(0) <= 0xdfff) {
-      piece = piece.slice(1);
-    }
+    // Never drop a leading code unit: every input character must occur exactly once in the output.
+    const piece = text.slice(offset, end);
     if (piece.length > 0) chunks.push(piece);
     offset = end;
   }
@@ -143,7 +141,8 @@ export interface SelectionOutcome {
  * Runs the batches SEQUENTIALLY (one model call at a time — parallel bursts would defeat the
  * whole point of Boost Mode) with a per-batch timeout. The external signal is linked in: an
  * external abort surfaces as "error", a timeout as "timeout". A failed batch never aborts the
- * run — the caller summarizes that batch instead.
+ * run — the caller summarizes that batch instead. An external abort also short-circuits the loop:
+ * batches after the abort are marked fallen back WITHOUT touching the engine at all.
  */
 export async function runSelection(
   plan: SelectionPlan,
@@ -152,18 +151,42 @@ export async function runSelection(
   timeoutMs = 15000,
 ): Promise<SelectionOutcome[]> {
   const outcomes: SelectionOutcome[] = [];
+  const timeout = Number.isFinite(timeoutMs) ? Math.max(0, timeoutMs) : 15000;
   for (let i = 0; i < plan.batches.length; i += 1) {
+    // An external abort (user stop, superseded pass) must never issue another engine call.
+    if (signal.aborted) {
+      outcomes.push({ ids: null, fellBack: true, reason: "error" });
+      continue;
+    }
     const controller = new AbortController();
-    // Set from the timer callback, not inferred from signal states afterwards: an external abort
-    // racing the timer must never be mislabeled "timeout" (diagnostic-only, but exact costs nothing).
     let timedOut = false;
-    const timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
-    const onExternal = () => controller.abort();
-    if (signal.aborted) controller.abort();
-    else signal.addEventListener("abort", onExternal, { once: true });
+    let rejectInterrupted: (error: Error) => void = () => undefined;
+    const interrupted = new Promise<never>((_resolve, reject) => {
+      rejectInterrupted = reject;
+    });
+    const onExternal = () => {
+      controller.abort();
+      rejectInterrupted(new Error("selection aborted"));
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+      rejectInterrupted(new Error("selection timed out"));
+    }, timeout);
+    signal.addEventListener("abort", onExternal, { once: true });
+    const maxIds = Math.min(8, plan.chunkCounts[i]);
     try {
-      const reply = await run(selectionPrompt(plan.batches[i]), controller.signal);
-      const ids = parseSelectionIds(reply, plan.chunkCounts[i]);
+      // Start the runner before racing it. If it has already returned a reply when it aborts the
+      // external signal, that completed reply wins; a still-pending runner is interrupted normally.
+      // This also keeps synchronous runner exceptions in the same fallback path.
+      let replyPromise: Promise<string>;
+      try {
+        replyPromise = Promise.resolve(run(selectionPrompt(plan.batches[i], maxIds), controller.signal));
+      } catch (error) {
+        replyPromise = Promise.reject(error instanceof Error ? error : new Error(String(error)));
+      }
+      const reply = await Promise.race([replyPromise, interrupted]);
+      const ids = parseSelectionIds(reply, plan.chunkCounts[i], maxIds);
       outcomes.push(
         ids === null
           ? { ids: null, fellBack: true, reason: "unparseable" }

@@ -115,4 +115,22 @@ describe("offload retention gate (stats.offloaded > 0)", () => {
     expect(stats.pruned?.deleted ?? 0).toBeGreaterThan(0);
     expect(await storeBytes(vault)).toBeLessThanOrEqual(CAP_BYTES);
   });
+
+  it("protects a live pointer carried by a tool result, not just getText()", async () => {
+    const vault = path.join(tmpRoot, "live-tool-pointer");
+    await growOverCap(vault, 51);
+    const referencedHash = "0000000000000000";
+    const referencedFile = path.join(vault, ".context-zipper-offload", `${referencedHash}.txt`);
+    // Make the referenced body the oldest candidate so the old implementation deletes it first.
+    await fs.utimes(referencedFile, new Date(0), new Date(0));
+    const pointer = `[tool output offloaded — 10 bytes, content-hash ${referencedHash}]`;
+    const history = [
+      msg({ role: "tool", text: "", results: [{ content: pointer, toolCallId: "old-call" }] }),
+      msg({ role: "tool", text: "", results: [{ content: "z".repeat(OFFLOAD_THRESHOLD_BYTES + 100), toolCallId: "new-call" }] }),
+    ];
+
+    const { stats } = await offloadLargeToolResults(vault, history, 0);
+    expect(stats.offloaded).toBe(1);
+    expect(await fs.stat(referencedFile)).toBeDefined();
+  });
 });

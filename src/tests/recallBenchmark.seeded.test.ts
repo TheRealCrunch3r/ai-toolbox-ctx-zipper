@@ -68,12 +68,13 @@ function turn(role: Turn["role"], text: string, callId?: string): unknown {
 
 /** Deterministic pointer body matching what offloadLargeToolResults leaves in the window. */
 function pointerText(hash: string, fullText: string): string {
+  const preview = fullText.slice(0, 400);
   return [
     "[tool output offloaded — " + Buffer.byteLength(fullText, "utf8") + " bytes, content-hash " + hash + "]",
     "Full text saved to: .context-zipper-offload\\" + hash + ".txt",
     "Read that file if this result is needed; do not guess its contents.",
-    "--- first 400 characters ---",
-    fullText.slice(0, 400),
+    "--- first " + preview.length + " characters ---",
+    preview,
   ].join("\n");
 }
 
@@ -224,8 +225,10 @@ describe("incremental BM25 corpus maintenance (perf fix)", () => {
 
   async function plant(body: string): Promise<void> {
     const root = path.join(incrRoot, ".context-zipper-offload");
+    const hash = hashOf(body);
     await fs.mkdir(root, { recursive: true });
-    await fs.writeFile(path.join(root, hashOf(body) + ".txt"), body, "utf8"); // content-hash name, verbatim body
+    const fileText = `# Offloaded tool output (content-hash ${hash}, ${Buffer.byteLength(body, "utf8")} bytes)\n# Written by ai-toolbox-ctx-zipper — verbatim, do not edit.\n\n${body}`;
+    await fs.writeFile(path.join(root, `${hash}.txt`), fileText, "utf8");
   }
 
   it("indexes files added after the corpus was first built and keeps existing hits intact", async () => {

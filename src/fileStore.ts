@@ -1,5 +1,6 @@
 import * as fs from "fs/promises";
 import * as path from "path";
+import { randomUUID } from "node:crypto";
 
 /**
  * Shared write discipline for the plugin's standing JSON stores (summary cache, compaction state,
@@ -16,37 +17,111 @@ import * as path from "path";
  *    previous complete content standing.
  */
 
-/** One chain per resolved file path. The set is bounded (one entry per store file), so it needs no eviction. */
+/** One chain per resolved file path; settled entries are removed so long-lived processes stay bounded. */
 const chains = new Map<string, Promise<unknown>>();
 
+/** Insert with FIFO eviction when a process-local map reaches its explicit ownership bound. */
+export function setBoundedMapEntry<K, V>(store: Map<K, V>, key: K, value: V, limit: number): void {
+  if (limit <= 0) return;
+  if (!store.has(key) && store.size >= limit) {
+    const oldest = store.keys().next().value;
+    if (oldest !== undefined) store.delete(oldest);
+  }
+  store.set(key, value);
+}
+
+const LOCK_WAIT_MS = 10_000;
+
+interface LockLease {
+  handle: Awaited<ReturnType<typeof fs.open>>;
+  token: string;
+}
+
+const pause = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
+
+async function acquireLock(lockFile: string): Promise<LockLease> {
+  await fs.mkdir(path.dirname(lockFile), { recursive: true });
+  const token = `${process.pid}:${randomUUID()}`;
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  while (true) {
+    try {
+      const handle = await fs.open(lockFile, "wx");
+      try {
+        await handle.writeFile(token, "utf8");
+      } catch (error) {
+        await handle.close().catch(() => undefined);
+        await fs.rm(lockFile, { force: true }).catch(() => undefined);
+        throw error;
+      }
+      return { handle, token };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      // Never remove a lock based on a path re-read: another waiter can replace it between the
+      // read and unlink. Fail closed and leave stale/legacy locks for owner release or manual
+      // recovery; deleting one here could delete a live replacement and violate mutual exclusion.
+      if (Date.now() >= deadline) {
+        throw new Error(`Timed out waiting for file lock: ${lockFile}`);
+      }
+      await pause(25);
+    }
+  }
+}
+
+async function releaseLock(lockFile: string, lease: LockLease): Promise<void> {
+  await lease.handle.close().catch(error => {
+    console.warn(`[CtxZipper] failed to close file lock ${lockFile}:`, error);
+  });
+  try {
+    // Do not remove another process's lease if this one was already replaced.
+    if (await fs.readFile(lockFile, "utf8") === lease.token) await fs.unlink(lockFile);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      console.warn(`[CtxZipper] failed to release file lock ${lockFile}:`, error);
+    }
+  }
+}
+
 /**
- * Runs `operation` exclusively per file path: it waits for every previously queued operation on the
- * same file to settle (success or failure — a broken chain must never strand later writers), then
- * runs. The returned promise carries the operation's own result or rejection.
+ * Serializes a read-modify-write transaction per resolved path. The in-process chain avoids lock
+ * churn, while the lock file also excludes other plugin processes sharing the same state directory.
  */
 export function withFileLock<T>(file: string, operation: () => Promise<T>): Promise<T> {
   const normalized = path.resolve(file);
   const previous = chains.get(normalized) ?? Promise.resolve();
-  const tail = previous.then(
-    () => operation(),
-    () => operation(),
-  );
-  // The chain itself must stay usable after a failure: store a version that swallows the rejection.
-  chains.set(normalized, tail.then(() => undefined, () => undefined));
+  const run = async (): Promise<T> => {
+    const lockFile = `${normalized}.lock`;
+    const lease = await acquireLock(lockFile);
+    try {
+      return await operation();
+    } finally {
+      await releaseLock(lockFile, lease);
+    }
+  };
+  const tail = previous.then(run, run);
+  const settled = tail.then(() => undefined, () => undefined);
+  chains.set(normalized, settled);
+  void settled.then(() => {
+    if (chains.get(normalized) === settled) chains.delete(normalized);
+  });
   return tail;
 }
 
-/** Writes `value` as pretty JSON without ever exposing a partial file to a concurrent reader. */
-export async function writeJsonAtomic(file: string, value: unknown): Promise<void> {
+/** Writes text through a unique temporary file and an atomic rename. */
+export async function writeTextAtomic(file: string, text: string): Promise<void> {
   await fs.mkdir(path.dirname(file), { recursive: true });
-  const temp = `${file}.${process.pid}.${Date.now()}.tmp`;
-  await fs.writeFile(temp, JSON.stringify(value, null, 2), "utf8");
+  const temp = `${file}.${process.pid}.${randomUUID()}.tmp`;
   try {
+    await fs.writeFile(temp, text, { encoding: "utf8", flag: "wx" });
     await fs.rename(temp, file);
   } catch (error) {
     await fs.rm(temp, { force: true }).catch(() => undefined);
     throw error;
   }
+}
+
+/** Writes `value` as pretty JSON without ever exposing a partial file to a concurrent reader. */
+export async function writeJsonAtomic(file: string, value: unknown): Promise<void> {
+  await writeTextAtomic(file, JSON.stringify(value, null, 2));
 }
 
 /**
@@ -89,7 +164,8 @@ interface JsonMemo {
   value: Record<string, unknown>;
 }
 
-/** One entry per standing store file — bounded by the store count, so it needs no eviction. */
+/** Bounded FIFO memo: arbitrary vault paths cannot grow process memory without limit. */
+const MAX_JSON_MEMO_ENTRIES = 256;
 const jsonMemo = new Map<string, JsonMemo>();
 
 /**
@@ -120,7 +196,13 @@ export async function readJsonMemo(file: string): Promise<Record<string, unknown
     parsed = undefined;
   }
   if (parsed !== undefined) {
+    if (jsonMemo.size >= MAX_JSON_MEMO_ENTRIES && !jsonMemo.has(normalized)) {
+      const oldest = jsonMemo.keys().next().value;
+      if (oldest !== undefined) jsonMemo.delete(oldest);
+    }
     jsonMemo.set(normalized, { size: stat.size, mtimeMs: stat.mtimeMs, value: parsed });
+  } else {
+    jsonMemo.delete(normalized);
   }
   return parsed;
 }

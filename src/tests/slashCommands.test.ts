@@ -17,6 +17,13 @@
  * tests fail at the boundary — which is the point of having the boundary.
  */
 import { describe, expect, it } from "vitest";
+import * as fsSync from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { stateDir } from "../archive";
+import { MAX_STORE_BYTES, storePath } from "../archiveStore";
+import { folderName } from "../compaction";
+import { resolveConversationKey } from "../conversationIdentity";
 import { buildCompactReport, detectCommand, type CommandMessage, type CompactionOutcome } from "../commands";
 import { handlePredictionLoop } from "../predictionLoopHandler";
 import type {
@@ -109,6 +116,60 @@ const DEFAULT_CONFIG: Record<string, unknown> = {
   maxToolResultTokens: 4000,
   stagedCompaction: false,
 };
+
+async function makeCompactionWorld(
+  vaultPath: string,
+  latestText: string,
+  storeProblem?: "failure" | "pause",
+): Promise<{ world: FakeWorld; stateFile: string; recordFile: string }> {
+  const messages = [
+    fakeMessage({ role: "user", text: "" }),
+    fakeMessage({ role: "assistant", text: "" }),
+    fakeMessage({ role: "user", text: latestText }),
+  ];
+  const engineMessages = messages as unknown as Parameters<typeof folderName>[0];
+  // Seed the preceding prefix so the handler's later full-history call extends this same session.
+  const key = await resolveConversationKey(stateDir(vaultPath), engineMessages.slice(0, -1));
+  const folder = folderName(engineMessages, stateDir(vaultPath), key);
+  const storeFile = storePath(vaultPath, key);
+  if (storeProblem === "failure") {
+    // A directory where appendMessages expects a JSONL file makes the append fail deterministically.
+    fsSync.mkdirSync(storeFile, { recursive: true });
+  } else if (storeProblem === "pause") {
+    // A sparse capped file triggers the intentional retention pause without writing 50 MiB.
+    fsSync.mkdirSync(path.dirname(storeFile), { recursive: true });
+    const fd = fsSync.openSync(storeFile, "w");
+    try {
+      fsSync.ftruncateSync(fd, MAX_STORE_BYTES);
+    } finally {
+      fsSync.closeSync(fd);
+    }
+  }
+  const world = makeWorld({
+    messages,
+    tools: [fakeTool("probe")],
+    config: {
+      vaultPath,
+      keepRecentTokens: 500,
+      stagedCompaction: true,
+      triggerPercent: 0.6,
+      showStatus: true,
+    },
+    llmShape: {
+      // The template probe measures a full window. The two empty older turns count as 1000 each;
+      // the latest turn counts as 100, producing a safe cut with no messages left to summarize.
+      countTokens: (text: string) =>
+        text === "measurement" || !text.includes("hello") && !text.includes("#compact") ? 1000 : 100,
+      contextLength: 1000,
+      applyPromptTemplate: async () => "measurement",
+    },
+  });
+  return {
+    world,
+    stateFile: path.join(vaultPath, folder, "state.md"),
+    recordFile: path.join(stateDir(vaultPath), "ai-toolbox-ctx-zipper.json"),
+  };
+}
 
 function makeWorld(opts: WorldOpts = {}): FakeWorld {
   const messages = opts.messages ?? [fakeMessage({ role: "user", text: "hello" })];
@@ -300,6 +361,12 @@ describe("buildCompactReport", () => {
     expect(buildCompactReport({ compacted: false, skipped: "no-split" })).toContain("no safe cut point");
     expect(buildCompactReport({ compacted: false, skipped: "failed" })).toContain("failed");
   });
+
+  it("reports unavailable measurements and archive degradation without claiming compaction", () => {
+    expect(buildCompactReport({ compacted: false, skipped: "measurement-unavailable" })).toMatch(/measurement unavailable/i);
+    expect(buildCompactReport({ compacted: false, skipped: "archive-failed" })).toMatch(/archive append failed/i);
+    expect(buildCompactReport({ compacted: false, skipped: "archive-paused" })).toMatch(/archive.*paused/i);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -380,6 +447,69 @@ describe("#compact through the handler", () => {
     const world = smallLlmWorld([sys(), user("#compact")]);
     await handlePredictionLoop(world.ctl);
     expect(world.disposeCalls).toBe(1);
+  });
+});
+
+describe("measurement and archive fail-closed boundaries", () => {
+  it("treats an unavailable forced measurement as an explicit skip", async () => {
+    const world = makeWorld({
+      messages: [user("#compact")],
+      tools: [fakeTool("probe")],
+      llmShape: {
+        countTokens: () => 0,
+        contextLength: 0,
+        applyPromptTemplate: async () => { throw new Error("template unavailable"); },
+      },
+    });
+    await handlePredictionLoop(world.ctl);
+
+    expect(world.actCalls).toBe(0);
+    expect(world.respondCalls).toBe(0);
+    expect(world.blocks[world.blocks.length - 1].texts[0]).toMatch(/measurement unavailable/i);
+  });
+
+  it("announces an unavailable normal measurement and does not compact", async () => {
+    const world = makeWorld({
+      messages: [user("hello")],
+      tools: [fakeTool("probe")],
+      llmShape: {
+        countTokens: () => 0,
+        contextLength: 0,
+        applyPromptTemplate: async () => { throw new Error("template unavailable"); },
+      },
+    });
+    await handlePredictionLoop(world.ctl);
+
+    expect(world.actCalls).toBe(1);
+    expect(world.blocks.some(block => block.texts.some(text => /measurement unavailable/i.test(text)))).toBe(true);
+  });
+
+  it("does not archive or save state when the store append fails", async () => {
+    const vaultPath = fsSync.mkdtempSync(path.join(os.tmpdir(), "ctx-zipper-append-"));
+    try {
+      const { world, stateFile, recordFile } = await makeCompactionWorld(vaultPath, "#compact", "failure");
+      await handlePredictionLoop(world.ctl);
+
+      expect(world.blocks[world.blocks.length - 1].texts[0]).toMatch(/archive append failed/i);
+      expect(fsSync.existsSync(stateFile)).toBe(false);
+      expect(fsSync.existsSync(recordFile)).toBe(false);
+    } finally {
+      fsSync.rmSync(vaultPath, { recursive: true, force: true });
+    }
+  });
+
+  it("does not archive or save state when the store append pauses", async () => {
+    const vaultPath = fsSync.mkdtempSync(path.join(os.tmpdir(), "ctx-zipper-pause-"));
+    try {
+      const { world, stateFile, recordFile } = await makeCompactionWorld(vaultPath, "#compact", "pause");
+      await handlePredictionLoop(world.ctl);
+
+      expect(world.blocks[world.blocks.length - 1].texts[0]).toMatch(/archive.*paused/i);
+      expect(fsSync.existsSync(stateFile)).toBe(false);
+      expect(fsSync.existsSync(recordFile)).toBe(false);
+    } finally {
+      fsSync.rmSync(vaultPath, { recursive: true, force: true });
+    }
   });
 });
 

@@ -60,8 +60,15 @@ export function detectCommand(messages: Array<CommandMessage>): SlashCommand | u
 export interface CompactionOutcome {
   /** True = the summarize pipeline ran and produced a new window this round. */
   compacted: boolean;
-  /** Why a forced pass produced nothing: nothing new, no safe cut, failure, or no tokenizer. */
-  skipped?: "empty-delta" | "no-split" | "failed" | "no-tokenizer";
+  /** Why a forced pass produced nothing: measurement/archive degradation, no cut, failure, or no tokenizer. */
+  skipped?:
+    | "empty-delta"
+    | "no-split"
+    | "measurement-unavailable"
+    | "archive-failed"
+    | "archive-paused"
+    | "failed"
+    | "no-tokenizer";
   /** Measured window fill before/after — present whenever a measurement existed. */
   tokensBefore?: number;
   tokensAfter?: number;
@@ -88,6 +95,24 @@ export function buildCompactReport(outcome: CompactionOutcome | undefined): stri
       return (
         "#compact — no safe cut point found: every candidate cut would orphan a tool result from its " +
         "request, so nothing could be compacted without breaking tool pairing."
+      );
+    }
+    if (outcome.skipped === "measurement-unavailable") {
+      return (
+        "#compact — measurement unavailable or invalid; compaction was skipped and the original history " +
+        "will be kept. No empty-window or zero-token assumption was made."
+      );
+    }
+    if (outcome.skipped === "archive-failed") {
+      return (
+        "#compact — archive append failed; compaction was skipped and the original history will be kept. " +
+        "No archive state or compaction record was saved."
+      );
+    }
+    if (outcome.skipped === "archive-paused") {
+      return (
+        "#compact — archive is paused at its size cap; compaction was skipped and the original history " +
+        "will be kept. No archive state or compaction record was saved."
       );
     }
     if (outcome.skipped === "failed") {

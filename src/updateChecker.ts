@@ -11,7 +11,7 @@
  *
  * Quiet by construction (house rule, ported unchanged): at most ONE outbound request per machine
  * per day (24h TTL stamped on EVERY attempt incl. failures), nothing may ever throw into the
- * prediction loop — every failure degrades to console.warn + null.
+ * prediction loop — every failure degrades to diag (stdout) + null.
  *
  * State file: <stateDir>/update-check.json — the plugin's persistent data area (archive.ts's
  * stateDir rulebook), so the announcement latch survives `lms dev --install` code wipes and
@@ -23,6 +23,8 @@ import * as fs from "fs";
 import * as path from "path";
 
 import { stateDir } from "./archive";
+import { diag } from "./diag";
+import { withFileLock, writeJsonAtomic } from "./fileStore";
 
 /**
  * Single source for the installed plugin version INSIDE THE CODE: member of the 4-file
@@ -100,13 +102,18 @@ function loadState(vaultPath: string): UpdateState {
   }
 }
 
-/** Persist state best-effort; failure only costs the next attempt a re-fetch (TTL semantics degrade safely). */
-function saveState(vaultPath: string, state: UpdateState): void {
+/** Persist a state patch best-effort under the same lock used by announcement claims. */
+async function saveState(vaultPath: string, state: UpdateState): Promise<boolean> {
+  const file = stateFilePath(vaultPath);
   try {
-    fs.mkdirSync(path.dirname(stateFilePath(vaultPath)), { recursive: true });
-    fs.writeFileSync(stateFilePath(vaultPath), JSON.stringify(state, null, 2), "utf8");
+    await withFileLock(file, async () => {
+      // Merge with the latest persisted state so a concurrent announcement/check cannot be overwritten.
+      await writeJsonAtomic(file, { ...loadState(vaultPath), ...state });
+    });
+    return true;
   } catch (err) {
-    console.warn("[CtxZipper][UPDATE-CHECK] State write failed (non-fatal, next attempt re-checks):", err);
+    diag("[CtxZipper][UPDATE-CHECK] State write failed (non-fatal, next attempt re-checks):", err);
+    return false;
   }
 }
 
@@ -163,7 +170,7 @@ export async function getUpdateStatus(vaultPath: string, deps: UpdateCheckDeps =
   try {
     state = loadState(vaultPath);
   } catch (err) {
-    console.warn("[CtxZipper][UPDATE-CHECK] State read failed (non-fatal, skipping this check):", err);
+    diag("[CtxZipper][UPDATE-CHECK] State read failed (non-fatal, skipping this check):", err);
     return null;
   }
 
@@ -181,28 +188,26 @@ export async function getUpdateStatus(vaultPath: string, deps: UpdateCheckDeps =
         const parsed = parsePublishedVersionBody(await res.text());
         if (parsed === null) {
           // 200 but no extractable version (hub layout change / page noise) — degrades quietly like any other miss.
-          console.warn("[CtxZipper][UPDATE-CHECK] Published .VERSION body unparseable — skipping (non-fatal)");
+          diag("[CtxZipper][UPDATE-CHECK] Published .VERSION body unparseable — skipping (non-fatal)");
         } else {
           latest = parsed;
         }
       } else {
         // Non-2xx from the hub file route is benign, quiet-skip.
-        console.warn(`[CtxZipper][UPDATE-CHECK] Hub version endpoint responded ${res.status} — skipping (non-fatal)`);
+        diag(`[CtxZipper][UPDATE-CHECK] Hub version endpoint responded ${res.status} — skipping (non-fatal)`);
       }
     } catch (err) {
       // Timeout / DNS / offline → degrade to the last known good version; checkedAt below still stamps the TTL.
-      console.warn(`[CtxZipper][UPDATE-CHECK] Fetch failed (non-fatal, using cached state): ${err instanceof Error ? err.message : String(err)}`);
+      diag(`[CtxZipper][UPDATE-CHECK] Fetch failed (non-fatal, using cached state): ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
   // Stamp ONLY on an actual fetch attempt: a cache hit must not re-stamp checkedAt,
   // otherwise the 24h TTL never expires and updates are never re-discovered.
   if (!fresh) {
-    saveState(vaultPath, {
-      ...state,
-      ...(latest !== null ? { latestVersion: latest } : {}),
-      checkedAt: nowMs,
-    });
+    const patch: UpdateState = { checkedAt: nowMs };
+    if (latest !== null) patch.latestVersion = latest;
+    await saveState(vaultPath, patch);
   }
 
   if (latest === null) return null;
@@ -227,15 +232,20 @@ export function __resetUpdateAnnouncementForTests(): void {
  * install: false when the state file already carries notifiedVersion === v, or when this process
  * already announced v. Sets both latches on success. Never throws.
  */
-export function claimAnnouncement(vaultPath: string, version: string): boolean {
+export async function claimAnnouncement(vaultPath: string, version: string): Promise<boolean> {
   try {
     const v = normalizeVersion(version);
-    const state = loadState(vaultPath);
-    if (state.notifiedVersion !== undefined && normalizeVersion(state.notifiedVersion) === v) return false;
     if (announcedVersion === v) return false;
-    announcedVersion = v;
-    saveState(vaultPath, { ...state, notifiedVersion: v });
-    return true;
+    const file = stateFilePath(vaultPath);
+    return await withFileLock(file, async () => {
+      if (announcedVersion === v) return false;
+      const state = loadState(vaultPath);
+      if (state.notifiedVersion !== undefined && normalizeVersion(state.notifiedVersion) === v) return false;
+      await writeJsonAtomic(file, { ...state, notifiedVersion: v });
+      // Latch only after the durable write succeeds; a failed claim can be retried.
+      announcedVersion = v;
+      return true;
+    });
   } catch {
     return false; // a failed claim stays quiet — the next day's check simply retries
   }

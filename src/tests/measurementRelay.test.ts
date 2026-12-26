@@ -73,8 +73,8 @@ describe("measurement relay bridge", () => {
     setMeasurementRelayDirForTests(dir);
     await writeMeasurementRelay(measurement({ used: 1000 }));
     await fs.rm(dir, { recursive: true, force: true }); // the memo still lists this dir as ready
-    await writeMeasurementRelay(measurement({ used: 2000 })); // dir gone: this round is lost, memo cleared
-    await writeMeasurementRelay(measurement({ used: 3000 })); // mkdir runs again, the write lands
+    await writeMeasurementRelay(measurement({ used: 2000 })); // atomic writer recreates the directory
+    await writeMeasurementRelay(measurement({ used: 3000 })); // the latest figure still wins
     const payload = await readPayload(measurementRelayPath());
     expect(payload.measuredUsed).toBe(3000);
   });

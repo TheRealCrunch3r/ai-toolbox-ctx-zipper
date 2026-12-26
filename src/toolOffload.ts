@@ -3,7 +3,9 @@ import * as fs from "fs/promises";
 import * as path from "path";
 import { stateDir } from "./archive";
 import { hashOf } from "./compaction";
+import { fullMessageText } from "./sdkPort";
 import { safeSlice } from "./textSafety";
+import { withFileLock, writeTextAtomic } from "./fileStore";
 
 /**
  * Tool-output offloading (Redis context-compaction reference, phase 2): a tool result that dwarfs the
@@ -56,49 +58,79 @@ interface TrackedFile {
   mtimeMs: number;
 }
 
+function addPointerHashes(text: string, hashes: Set<string>): void {
+  for (const match of text.matchAll(/content-hash ([0-9a-f]{16})/g)) {
+    if (match[1] !== undefined) hashes.add(match[1]);
+  }
+  // Rehydrated pointers use a different label but still own a live body reference.
+  for (const match of text.matchAll(/\[rehydrated from offload ([0-9a-f]{16})/g)) {
+    if (match[1] !== undefined) hashes.add(match[1]);
+  }
+}
+
 /**
- * Keeps the offload store bounded. Returns undefined when there is nothing to report (no directory
- * yet, empty, or within cap) so the common round costs one readdir and a few stats — the same
- * measure() call this runs alongside already dwarfs it, which is also why it only ever needs a log line.
+ * Finds bodies referenced outside the offload directory. Retention is rare (only over the cap), so
+ * scanning the small set of durable text stores is preferable to risking a pointer with no body.
+ * An unreadable store aborts retention: failing open would risk deleting the only verbatim copy.
  */
-async function enforceRetention(root: string): Promise<RetentionReport | undefined> {
+async function referencedHashes(root: string, messages: Array<ChatMessage>): Promise<Set<string>> {
+  const hashes = new Set<string>();
+  for (const message of messages) addPointerHashes(fullMessageText(message), hashes);
+
+  const stateRoot = path.dirname(root);
+  const visit = async (directory: string): Promise<void> => {
+    const listing = await fs.readdir(directory, { withFileTypes: true });
+    for (const entry of listing) {
+      const full = path.join(directory, entry.name);
+      if (entry.isDirectory()) {
+        if (path.resolve(full) === path.resolve(root)) continue;
+        await visit(full);
+      } else if (entry.isFile() && /\.(?:json|jsonl|md|txt)$/i.test(entry.name)) {
+        addPointerHashes(await fs.readFile(full, "utf8"), hashes);
+      }
+    }
+  };
+  await visit(stateRoot);
+  return hashes;
+}
+
+/**
+ * Keeps the offload store bounded without deleting a body that a live pointer still needs. Returns
+ * undefined when there is nothing to report or no safe deletion was possible.
+ */
+async function enforceRetention(root: string, messages: Array<ChatMessage>): Promise<RetentionReport | undefined> {
   let entries: Array<{ name: string }>;
   try {
     const listing = await fs.readdir(root, { withFileTypes: true });
-    // Names only — a vanished or renamed entry between calls can never turn into a deleted directory.
     entries = listing.filter(e => e.isFile()).map(e => ({ name: e.name }));
   } catch {
-    return undefined; // No directory (or unreadable) — nothing this pass has written to protect.
+    return undefined;
   }
 
   const files: Array<TrackedFile> = [];
   let totalBytes = 0;
   for (const entry of entries) {
-    if (!entry.name.endsWith(".txt")) continue;
+    if (!/^[0-9a-f]{16}\.txt$/.test(entry.name)) continue;
     const full = path.join(root, entry.name);
     try {
       const stat = await fs.stat(full);
       files.push({ name: entry.name, path: full, bytes: Number(stat.size), mtimeMs: Number(stat.mtimeMs) });
       totalBytes += stat.size;
     } catch {
-      // Vanished between readdir and now — the answer to "is it there" is no either way.
+      // Vanished between readdir and now — there is no body left to protect.
     }
   }
 
-  if (files.length === 0 || totalBytes <= RETENTION_CAP_BYTES) {
-    return undefined;
-  }
-
-  // Oldest first: the files most likely to be untouched by current pointers just moved on anyway.
+  if (files.length === 0 || totalBytes <= RETENTION_CAP_BYTES) return undefined;
+  const referenced = await referencedHashes(root, messages);
   files.sort((a, b) => a.mtimeMs - b.mtimeMs);
 
   let freedBytes = 0;
   const deletedNames: string[] = [];
   for (const file of files) {
-    // totalBytes is the honest running total — deletions subtract from it below, so the condition
-    // must not subtract freedBytes as well (double-counting stopped the pass one file early and
-    // could leave the store just over the cap; surfaced by the P4 retention tests).
     if (totalBytes <= RETENTION_CAP_BYTES) break;
+    const hash = file.name.slice(0, -".txt".length);
+    if (referenced.has(hash)) continue;
     try {
       await fs.unlink(file.path);
       freedBytes += file.bytes;
@@ -110,13 +142,16 @@ async function enforceRetention(root: string): Promise<RetentionReport | undefin
   }
 
   if (deletedNames.length === 0) {
+    if (totalBytes > RETENTION_CAP_BYTES) {
+      console.log("[CtxZipper][diag] Retention left referenced offload bodies in place; store remains above cap.");
+    }
     return undefined;
   }
 
   const removedNote = deletedNames.length <= 3 ? ` [${deletedNames.join(", ")}]` : "";
   console.log(
     `[CtxZipper][diag] Retention: offload store over the ${(RETENTION_CAP_BYTES / (1024 * 1024)).toFixed(0)} MiB cap — ` +
-      `removed ${deletedNames.length} file(s)${removedNote}, freed ~${Math.round(freedBytes / 1024)} KiB`,
+      `removed ${deletedNames.length} unreferenced file(s)${removedNote}, freed ~${Math.round(freedBytes / 1024)} KiB`,
   );
   return { deleted: deletedNames.length, freedBytes };
 }
@@ -149,6 +184,61 @@ function pointerText(relativeFile: string, bytes: number, hash: string, fullText
     "--- first " + preview.length + " characters ---",
     preview,
   ].join("\n");
+}
+
+function offloadHeader(hash: string, bytes: number): string {
+  return `# Offloaded tool output (content-hash ${hash}, ${bytes} bytes)\n# Written by ai-toolbox-ctx-zipper — verbatim, do not edit.\n\n`;
+}
+
+function offloadFileText(hash: string, bytes: number, body: string): string {
+  return offloadHeader(hash, bytes) + body;
+}
+
+interface VerifiedOffloadBody {
+  body: string;
+  bytes: number;
+}
+
+/** Validate the complete on-disk format before any existing body is reused or injected. */
+function verifiedOffloadBody(fileText: string, expectedHash: string): VerifiedOffloadBody | undefined {
+  const header = /^# Offloaded tool output \(content-hash ([0-9a-f]{16}), ([0-9]+) bytes\)\n# Written by ai-toolbox-ctx-zipper — verbatim, do not edit\.\n\n/.exec(fileText);
+  if (header === null || header[1] !== expectedHash) return undefined;
+  const bytes = Number(header[2]);
+  const body = fileText.slice(header[0].length);
+  // Canonical header text, byte count, and the complete body hash all have to agree.
+  if (header[0] !== offloadHeader(expectedHash, bytes)) return undefined;
+  if (!Number.isSafeInteger(bytes) || bytes !== Buffer.byteLength(body, "utf8")) return undefined;
+  if (hashOf(body) !== expectedHash) return undefined;
+  return { body, bytes };
+}
+
+/** Read and validate one complete offload body; foreign or corrupt files are never trusted. */
+async function readVerifiedOffloadBody(root: string, hash: string): Promise<VerifiedOffloadBody | undefined> {
+  try {
+    return verifiedOffloadBody(await fs.readFile(path.join(root, `${hash}.txt`), "utf8"), hash);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Count only complete, hash-valid bodies that recall can actually search. */
+export async function offloadArchiveStats(vaultPath: string): Promise<{ count: number; bytes: number }> {
+  const root = offloadRoot(vaultPath);
+  try {
+    const names = (await fs.readdir(root)).filter(name => /^[0-9a-f]{16}\.txt$/.test(name));
+    let count = 0;
+    let bytes = 0;
+    for (const name of names) {
+      const hash = name.slice(0, -4);
+      const verified = await readVerifiedOffloadBody(root, hash);
+      if (verified === undefined) continue;
+      count += 1;
+      bytes += Buffer.byteLength(offloadFileText(hash, verified.bytes, verified.body), "utf8");
+    }
+    return { count, bytes };
+  } catch {
+    return { count: 0, bytes: 0 };
+  }
 }
 
 /**
@@ -189,16 +279,20 @@ export async function offloadLargeToolResults(
           dirReady = true;
         }
         const file = path.join(root, fileName);
-        // Same content → same file: an existing copy is already exactly this text, so skip the write.
-        try {
-          await fs.access(file);
-        } catch {
-          await fs.writeFile(
-            file,
-            `# Offloaded tool output (content-hash ${hash}, ${bytes} bytes)\n# Written by ai-toolbox-ctx-zipper — verbatim, do not edit.\n\n${result.content}`,
-            "utf8",
-          );
-        }
+        const expectedText = offloadFileText(hash, bytes, result.content);
+        // Same content → same file, but existence is not proof. Read the complete file and validate
+        // its canonical header, byte count, body, and hash before reusing it; repair mismatches atomically.
+        await withFileLock(file, async () => {
+          let existingText: string | undefined;
+          try {
+            existingText = await fs.readFile(file, "utf8");
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+          }
+          const existing = existingText === undefined ? undefined : verifiedOffloadBody(existingText, hash);
+          if (existing !== undefined && existing.bytes === bytes && existing.body === result.content) return;
+          await writeTextAtomic(file, expectedText);
+        });
         const pointer = pointerText(`.context-zipper-offload\\${fileName}`, bytes, hash, result.content);
         parts.push({
           ...(result.toolCallId !== undefined ? { toolCallId: result.toolCallId } : {}),
@@ -232,7 +326,7 @@ export async function offloadLargeToolResults(
   // should not), the failure is logged, never propagated into the user's turn.
   if (stats.offloaded > 0) {
     try {
-      stats.pruned = await enforceRetention(offloadRoot(vaultPath));
+      stats.pruned = await enforceRetention(offloadRoot(vaultPath), out);
     } catch (error) {
       console.log("[CtxZipper][diag] Retention pass failed:", error instanceof Error ? (error.stack || String(error)) : String(error));
     }
@@ -272,19 +366,42 @@ function wordTokens(text: string): Set<string> {
   return tokens;
 }
 
-/**
- * Recovers the verbatim body from an offload file by stripping EXACTLY the three lines the writer puts
- * in front (two #-comment lines + one blank line). The generic "drop every leading #/blank line" variant
- * this replaces ate real content: a tool output that itself starts with Markdown headings or comments
- * lost its first lines on every rehydrate/recall, silently breaking the verbatim promise.
- */
-function stripOffloadHeader(fileText: string): string {
-  const lines = fileText.split("\n");
-  let start = 0;
-  if (lines[start] !== undefined && lines[start].startsWith("# Offloaded tool output")) start += 1;
-  if (lines[start] !== undefined && lines[start].startsWith("# Written by ai-toolbox-ctx-zipper")) start += 1;
-  if (lines[start] !== undefined && lines[start] === "") start += 1;
-  return lines.slice(start).join("\n");
+interface OffloadPointer {
+  hash: string;
+  bytes: number;
+}
+
+/** Accept only the complete pointer emitted by pointerText, not a marker embedded in ordinary output. */
+function parseOffloadPointer(content: string): OffloadPointer | undefined {
+  const lines = content.split("\n");
+  if (lines.length < 5) return undefined;
+  const heading = /^\[tool output offloaded — ([0-9]+) bytes, content-hash ([0-9a-f]{16})\]$/.exec(lines[0] ?? "");
+  const previewHeading = /^--- first ([0-9]+) characters ---$/.exec(lines[3] ?? "");
+  if (heading === null || previewHeading === null) return undefined;
+  const hash = heading[2];
+  if (hash === undefined) return undefined;
+  const bytes = Number(heading[1]);
+  const previewLength = Number(previewHeading[1]);
+  if (!Number.isSafeInteger(bytes) || !Number.isSafeInteger(previewLength)) return undefined;
+  if (lines[1] !== `Full text saved to: .context-zipper-offload\\${hash}.txt`) return undefined;
+  if (lines[2] !== "Read that file if this result is needed; do not guess its contents.") return undefined;
+  // The preview may contain newlines, so everything after the preview heading is the preview.
+  // Its declared length must account for the entire remainder; arbitrary trailing content is rejected.
+  if (lines.slice(4).join("\n").length !== previewLength) return undefined;
+  return { hash, bytes };
+}
+
+/** Build a page whose header, newline, and surrogate-safe body slice all fit the remaining budget. */
+function rehydratedPage(hash: string, body: string, budget: number): string | undefined {
+  let slice = safeSlice(body, budget);
+  while (true) {
+    const header = `[rehydrated from offload ${hash} — first ${slice.length} of ${body.length} chars, matched the current request]`;
+    const content = `${header}\n${slice}`;
+    if (content.length <= budget) return content;
+    if (slice.length === 0) return undefined;
+    const excess = content.length - budget;
+    slice = safeSlice(body, Math.max(0, slice.length - excess));
+  }
 }
 
 // --- BM25 ranking core (retrieval item A) -----------------------------------------------
@@ -348,9 +465,15 @@ export function meanDocumentLength(docs: Iterable<Bm25Document>): number {
 /** Per-root lazy corpus index: hashed .txt files → indexed documents. Maintained incrementally on each load. */
 interface Bm25Corpus {
   docs: Map<string, Bm25Document>;
+  /** File stat signatures detect replacement before a cached ranking entry is reused. */
+  signatures: Map<string, string>;
 }
 
 const bm25Cache = new Map<string, Bm25Corpus>();
+
+// A root can be requested by concurrent replies. Without this registry both callers build the
+// same corpus and increment the global document counter twice, even though the cache has one entry.
+const corpusLoads = new Map<string, Promise<Bm25Corpus>>();
 
 /**
  * Indexed documents across ALL cached corpora — the budget axis. Maintained exactly: +1 per newly
@@ -419,48 +542,76 @@ function evictOverBudget(keepRoot: string): void {
   }
 }
 
+/** Stats let an incremental load notice replacement without re-reading unchanged bodies. */
+function statSignature(stat: { size: number; mtimeMs: number; ctimeMs: number }): string {
+  return `${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+}
+
 /**
- * Loads (or reuses) the corpus for one offload root — INCREMENTALLY. The old build re-indexed EVERY file
- * whenever a single file appeared or vanished, so once offloading trickled in, each query paid O(archive).
- * Now the cache is maintained in place: only files not yet indexed are read and added; entries whose file
- * is gone (retention evictions) are dropped. A steady round costs one readdir plus set bookkeeping — the
- * archive itself is never re-read. Cached keys stay valid across eviction+re-offload because a name IS the
- * content hash: same name always means identical bytes, so tokenization can never go stale. An unreadable
- * file stays absent from scoring and is simply retried on the next load — never fatal.
+ * Loads (or reuses) the corpus for one offload root — INCREMENTALLY. Only new or changed files are read;
+ * every indexed body must pass the complete header, byte-count, and content-hash validation. File stat
+ * signatures detect replacement, while removals drop stale ranking entries. Unreadable or corrupt files
+ * stay absent from scoring and are retried on a later load, never fatal.
  */
-async function loadCorpus(root: string): Promise<Bm25Corpus> {
+function loadCorpus(root: string): Promise<Bm25Corpus> {
+  const pending = corpusLoads.get(root);
+  if (pending !== undefined) return pending;
+
+  const loading = loadCorpusInner(root);
+  corpusLoads.set(root, loading);
+  const cleanup = (): void => {
+    if (corpusLoads.get(root) === loading) corpusLoads.delete(root);
+  };
+  void loading.then(cleanup, cleanup);
+  return loading;
+}
+
+async function loadCorpusInner(root: string): Promise<Bm25Corpus> {
   const cached = bm25Cache.get(root);
   let names: string[];
   try {
-    names = (await fs.readdir(root)).filter(name => name.endsWith(".txt"));
+    names = (await fs.readdir(root)).filter(name => /^[0-9a-f]{16}\.txt$/.test(name));
   } catch {
     // Even a failed readdir used the cached corpus, so it counts as a recency touch.
     if (cached !== undefined) touchCorpus(root, cached);
-    return cached ?? { docs: new Map() };
+    return cached ?? { docs: new Map(), signatures: new Map() };
   }
 
   if (cached !== undefined) {
-    // Additions: index only what the cache has never seen.
     const present = new Set<string>();
     for (const name of names) {
       const key = name.slice(0, -4);
       present.add(key);
-      if (!cached.docs.has(key)) {
-        try {
-          cached.docs.set(key, bm25IndexDocument(stripOffloadHeader(await fs.readFile(path.join(root, name), "utf8"))));
-          bm25CacheDocs += 1;
-        } catch {
-          // Unreadable file: absent from the corpus — its pointer will fail the score gate anyway.
-        }
+      let signature: string;
+      try {
+        signature = statSignature(await fs.stat(path.join(root, name)));
+      } catch {
+        if (cached.docs.delete(key)) bm25CacheDocs -= 1;
+        cached.signatures.delete(key);
+        continue;
       }
+      if (cached.docs.has(key) && cached.signatures.get(key) === signature) continue;
+
+      const verified = await readVerifiedOffloadBody(root, key);
+      if (verified === undefined) {
+        if (cached.docs.delete(key)) bm25CacheDocs -= 1;
+        cached.signatures.delete(key);
+        continue;
+      }
+      if (!cached.docs.has(key)) bm25CacheDocs += 1;
+      cached.docs.set(key, bm25IndexDocument(verified.body));
+      cached.signatures.set(key, signature);
     }
-    // Removals: retention (or anything else) evicting files drops their entries in place. Checking every
-    // cached key covers simultaneous add+remove rounds too, where sizes alone would look unchanged.
+    // Retention (or anything else) evicting files drops their entries in place.
     for (const key of [...cached.docs.keys()]) {
       if (!present.has(key)) {
         cached.docs.delete(key);
+        cached.signatures.delete(key);
         bm25CacheDocs -= 1;
       }
+    }
+    for (const key of [...cached.signatures.keys()]) {
+      if (!present.has(key)) cached.signatures.delete(key);
     }
     touchCorpus(root, cached);
     evictOverBudget(root);
@@ -468,15 +619,21 @@ async function loadCorpus(root: string): Promise<Bm25Corpus> {
   }
 
   const docs = new Map<string, Bm25Document>();
+  const signatures = new Map<string, string>();
   for (const name of names) {
+    const key = name.slice(0, -4);
     try {
-      docs.set(name.slice(0, -4), bm25IndexDocument(stripOffloadHeader(await fs.readFile(path.join(root, name), "utf8"))));
+      const signature = statSignature(await fs.stat(path.join(root, name)));
+      const verified = await readVerifiedOffloadBody(root, key);
+      if (verified === undefined) continue;
+      docs.set(key, bm25IndexDocument(verified.body));
+      signatures.set(key, signature);
       bm25CacheDocs += 1;
     } catch {
-      // Unreadable file: absent from the corpus — its pointer will fail the score gate below anyway.
+      // Unreadable or corrupt file: absent from the corpus and retried on a later load.
     }
   }
-  const corpus: Bm25Corpus = { docs };
+  const corpus: Bm25Corpus = { docs, signatures };
   bm25Cache.set(root, corpus);
   evictOverBudget(root);
   return corpus;
@@ -518,22 +675,16 @@ export async function injectRelevantOffloads(
           parts.push({ ...(result.toolCallId !== undefined ? { toolCallId: result.toolCallId } : {}), type: "toolCallResult", content: result.content });
           continue;
         }
-        if (!result.content.includes(POINTER_MARKER)) {
+        const pointer = parseOffloadPointer(result.content);
+        if (pointer === undefined) {
           parts.push({ ...(result.toolCallId !== undefined ? { toolCallId: result.toolCallId } : {}), type: "toolCallResult", content: result.content });
           continue;
         }
-        const hashArr = result.content.match(/content-hash ([0-9a-f]{16})/);
-        if (!hashArr) {
-          parts.push({ ...(result.toolCallId !== undefined ? { toolCallId: result.toolCallId } : {}), type: "toolCallResult", content: result.content });
-          continue;
-        }
-        const hash = hashArr[1];
+        const hash = pointer.hash;
         // BM25 gate (retrieval item A): full-body scoring replaces head-overlap counting — a term deep
         // in the file now counts, and boilerplate commonality no longer qualifies on its own.
-        // The corpus is scored FIRST and the file is only read for actual matches: loadCorpus is
-        // maintained incrementally, so a corpus hit is exactly "the offload file exists and is
-        // readable". The old order hit the disk for EVERY pointer in the window on every post,
-        // including the ones that would score 0 and stay untouched.
+        // The corpus selects candidates first; the complete file is re-read and hash-validated below
+        // before any replacement, so a stale or corrupt index entry cannot authorize an injection.
         const doc = corpus.docs.get(hash);
         const score = doc !== undefined ? bm25Score(wanted, doc, avgLength) : 0;
         if (doc === undefined || score <= 0) {
@@ -542,23 +693,28 @@ export async function injectRelevantOffloads(
         }
         let body: string | undefined;
         try {
-          body = stripOffloadHeader(await fs.readFile(path.join(root, `${hash}.txt`), "utf8"));
+          const verified = await readVerifiedOffloadBody(root, hash);
+          body = verified !== undefined && verified.bytes === pointer.bytes ? verified.body : undefined;
         } catch {
-          // Evicted between index and read — the pointer stays exactly as it was.
+          // Evicted, unreadable, or changed between index and read — the pointer stays exactly as it was.
         }
         if (body === undefined) {
           parts.push({ ...(result.toolCallId !== undefined ? { toolCallId: result.toolCallId } : {}), type: "toolCallResult", content: result.content });
           continue;
         }
-        const slice = safeSlice(body, budget); // surrogate-safe page-in head; lengths below adapt to what survived the cut
+        const injected = rehydratedPage(hash, body, budget);
+        if (injected === undefined) {
+          parts.push({ ...(result.toolCallId !== undefined ? { toolCallId: result.toolCallId } : {}), type: "toolCallResult", content: result.content });
+          continue;
+        }
         parts.push({
           ...(result.toolCallId !== undefined ? { toolCallId: result.toolCallId } : {}),
           type: "toolCallResult",
-          content: `[rehydrated from offload ${hash} — first ${slice.length} of ${body.length} chars, matched the current request]\n` + slice,
+          content: injected,
         });
-        budget -= slice.length;
+        budget -= injected.length;
         stats.rehydrated += 1;
-        stats.injectedChars += slice.length;
+        stats.injectedChars += injected.length;
         stats.refetchedHashes.push(hash);
         touched = true;
       }
@@ -601,6 +757,8 @@ export async function recallOffloads(
   topK = 3,
 ): Promise<{ hits: RecallHit[]; bodies: Map<string, string>; scanned: number }> {
   const empty = { hits: [] as RecallHit[], bodies: new Map<string, string>(), scanned: 0 };
+  const limit = Number.isFinite(topK) ? Math.max(0, Math.floor(topK)) : 0;
+  if (limit === 0) return empty;
   try {
     const wanted = wordTokens(query);
     if (wanted.size === 0) return empty;
@@ -621,14 +779,12 @@ export async function recallOffloads(
     let budget = REHYDRATION_BUDGET_CHARS;
     const hits: RecallHit[] = [];
     const bodies = new Map<string, string>();
-    for (const entry of ranked.slice(0, Math.max(1, topK))) {
+    for (const entry of ranked.slice(0, limit)) {
       if (budget <= 0) break;
-      let body: string | undefined;
-      try {
-        body = stripOffloadHeader(await fs.readFile(path.join(root, `${entry.hash}.txt`), "utf8"));
-      } catch {
-        continue; // Evicted or unreadable between index and read — skip silently, ranking already done.
-      }
+      // Revalidate at the point of use too: a file can change after the corpus was indexed.
+      const verified = await readVerifiedOffloadBody(root, entry.hash);
+      if (verified === undefined) continue;
+      const body = verified.body;
       const sliceChars = Math.min(budget, body.length);
       const shown = safeSlice(body, sliceChars); // surrogate-safe: recall bodies ride back into the live prompt
       hits.push({ hash: entry.hash, score: entry.score, charsShown: shown.length, bodyChars: body.length });

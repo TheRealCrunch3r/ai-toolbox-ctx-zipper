@@ -14,8 +14,14 @@
  * dropped instead of shipped. The result is at most `max` chars and always valid UTF-16.
  */
 export function safeSlice(text: string, max: number): string {
-  if (text.length <= max) return text;
-  let end = max;
+  // Invalid limits must not accidentally become JavaScript slice indices (notably -1, which means
+  // "drop the last character"). Infinity is the explicit unlimited case; NaN and negative values
+  // produce an empty slice rather than surprising content.
+  if (max === Infinity) return text;
+  const limit = Number.isFinite(max) ? Math.max(0, Math.floor(max)) : 0;
+  if (text.length <= limit) return text;
+  if (limit === 0) return "";
+  let end = limit;
   const boundary = text.charCodeAt(end - 1);
   if (boundary >= 0xd800 && boundary <= 0xdbff) end -= 1; // boundary sits inside a pair — drop the dangling half
   return text.slice(0, end);

@@ -2,8 +2,10 @@ import { type ChatMessage } from "@lmstudio/sdk";
 import * as fs from "fs/promises";
 import * as os from "os";
 import * as path from "path";
-import { readJsonMemo, withFileLock, writeJsonAtomic } from "./fileStore";
-import { renderTranscript } from "./compaction";
+import { randomUUID } from "node:crypto";
+import { readJsonMemo, setBoundedMapEntry, withFileLock, writeJsonAtomic, writeTextAtomic } from "./fileStore";
+import { canonicalVaultPath } from "./compaction";
+import { messageSnapshot } from "./sdkPort";
 
 /**
  * Resolves the per-plugin data area LM Studio reserves under its extensions tree:
@@ -29,12 +31,12 @@ function pluginDataDir(): string {
  * disagree about where "no vault configured" means would split one conversation's memory across two places.
  */
 export function stateDir(vaultPath: string): string {
-  if (vaultPath !== "") return vaultPath;
+  if (vaultPath !== "") return canonicalVaultPath(vaultPath);
   // Dev-mode guard: run via `lms dev` straight from the source tree, __dirname is not under
   // .../extensions/plugins and deriving a path here would produce nonsense — fall back to plain home.
   const pluginsDir = path.basename(path.resolve(__dirname, "..", "..", ".."));
-  if (pluginsDir !== "plugins") return path.join(os.homedir(), ".lmstudio");
-  return pluginDataDir();
+  if (pluginsDir !== "plugins") return canonicalVaultPath(path.join(os.homedir(), ".lmstudio"));
+  return canonicalVaultPath(pluginDataDir());
 }
 
 const STATE_FILE_NAME = "ai-toolbox-ctx-zipper.json";
@@ -47,6 +49,19 @@ export interface CompactionRecord {
   splitIndex: number;
   summary: string;
   compactedAt: string;
+}
+
+function isCompactionRecord(value: unknown): value is CompactionRecord {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  return (
+    typeof record.splitIndex === "number" &&
+    Number.isFinite(record.splitIndex) &&
+    Number.isInteger(record.splitIndex) &&
+    record.splitIndex >= 0 &&
+    typeof record.summary === "string" &&
+    typeof record.compactedAt === "string"
+  );
 }
 
 /** One record per conversation key. Persisting it is what stops a restart from re-summarizing the next message's history. */
@@ -63,7 +78,7 @@ export async function loadState(dir: string): Promise<StateFile> {
   const state: StateFile = {};
   if (parsed !== undefined) {
     for (const [key, value] of Object.entries(parsed)) {
-      if (value !== null && typeof value === "object") state[key] = value as CompactionRecord;
+      if (isCompactionRecord(value)) state[key] = { ...value };
     }
   }
   return state;
@@ -83,12 +98,14 @@ export async function saveState(dir: string, key: string, record: CompactionReco
 // Module-level fallback map for the same reason as the summary cache exists: without it a chat that has
 // no archive folder configured would forget every compaction and re-summarize its entire history on each message.
 const memoryState = new Map<string, CompactionRecord>();
+const MAX_MEMORY_RECORDS = 512;
+const memoryKey = (dir: string, key: string): string => `${canonicalVaultPath(dir)}\0${key}`;
 
-/** Returns the last compaction of one conversation. Disk is always consulted — disk is the copy that survived whatever reload happened in between; within a single live run the map wins ties (its write may not have flushed yet). */
+/** Returns the last compaction of one conversation in this vault and conversation namespace. */
 export async function loadRecord(vaultPath: string, key: string): Promise<CompactionRecord | undefined> {
   const dir = stateDir(vaultPath);
   const fromDisk = (await loadState(dir))[key];
-  const fromMemory = memoryState.get(key);
+  const fromMemory = memoryState.get(memoryKey(dir, key));
   if (fromMemory !== undefined && (fromDisk === undefined || fromMemory.compactedAt >= fromDisk.compactedAt)) {
     return fromMemory;
   }
@@ -96,8 +113,8 @@ export async function loadRecord(vaultPath: string, key: string): Promise<Compac
 }
 
 export async function saveRecord(vaultPath: string, key: string, record: CompactionRecord): Promise<void> {
-  memoryState.set(key, record);
   const dir = stateDir(vaultPath);
+  setBoundedMapEntry(memoryState, memoryKey(dir, key), record, MAX_MEMORY_RECORDS);
   // Intentionally best-effort: a failing write (read-only profile, full disk) must never cost the user their message — in that case this run simply degrades to plain in-memory behavior.
   await saveState(dir, key, record).catch(() => {});
 }
@@ -116,8 +133,16 @@ export interface ArchiveResult {
   bytesWritten: number;
 }
 
+/** Preserve every SDK-exposed content part without pretending that file bytes were read. */
+function renderStructuredTranscript(messages: Array<ChatMessage>): string {
+  return messages.map((message, index) => {
+    const snapshot = messageSnapshot(message);
+    return `## Message ${index + 1}\n\n${JSON.stringify({ role: snapshot.role, content: snapshot.content }, null, 2)}`;
+  }).join("\n\n");
+}
+
 /**
- * Writes out the two halves of a conversation's memory: the verbatim transcript of everything that is about to leave context, and the consolidated state note. The transcript is what makes compaction non-destructive — nothing gets lost, it simply stops being part of the prompt.
+ * Writes out the two halves of a conversation's memory: structured snapshots of every SDK-exposed message part that is about to leave context, and the consolidated state note. File bytes require an SDK client and are explicitly not claimed as archived.
  *
  * Each conversation gets its own folder: starting a fresh chat is not a continuation of an old one, so its memory does not belong in a shared pile. Mixing several projects into flat Logs/ or Projects/ directories makes the vault unreadable and risks picking up the wrong state file. Resuming an earlier chat remains a deliberate act — the user points the model at that folder.
  */
@@ -128,10 +153,25 @@ export async function archive(
   compactedMessages: Array<ChatMessage>,
 ): Promise<ArchiveResult> {
   const at = new Date();
-  const chatFolder = path.join(vaultPath, folder);
+  if (
+    folder.length === 0 || folder === "." || folder === ".." || path.isAbsolute(folder) ||
+    folder.includes("/") || folder.includes("\\")
+  ) {
+    throw new Error("Archive folder must be one safe relative directory name");
+  }
+  const root = path.resolve(vaultPath);
+  const chatFolder = path.resolve(root, folder);
+  if (path.dirname(chatFolder) !== root) throw new Error("Archive folder escapes the vault");
   await fs.mkdir(chatFolder, { recursive: true });
+  const [rootReal, chatFolderReal] = await Promise.all([fs.realpath(root), fs.realpath(chatFolder)]);
+  const relative = path.relative(rootReal, chatFolderReal);
+  if (relative === "" || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+    throw new Error("Archive folder escapes the vault through a symbolic link");
+  }
 
-  const transcriptName = `transcript-${stamp(at)}`;
+  // A timestamp has only one-second resolution; two compactions in that second must not overwrite
+  // the first transcript. The UUID suffix makes each archive artifact address unique.
+  const transcriptName = `transcript-${stamp(at)}-${randomUUID()}`;
   const transcriptFile = path.join(chatFolder, `${transcriptName}.md`);
   const stateNoteFile = path.join(chatFolder, "state.md");
 
@@ -147,9 +187,10 @@ export async function archive(
     `# Compacted conversation — ${at.toLocaleString()}`,
     "",
     `The ${count} messages below left the model's context and were replaced by the consolidated`,
-    "state in [[state]]. Nothing was deleted — everything is preserved further down.",
+    "state in [[state]]. Their complete SDK-exposed message parts are preserved as structured JSON.",
+    "File bytes are not read without an SDK client; file parts are archived as metadata, not file contents.",
     "",
-    renderTranscript(compactedMessages),
+    renderStructuredTranscript(compactedMessages),
   ].join("\n");
 
   const stateText = [
@@ -171,8 +212,12 @@ export async function archive(
     summary,
   ].join("\n");
 
-  await fs.writeFile(transcriptFile, transcriptText, "utf8");
-  await fs.writeFile(stateNoteFile, stateText, "utf8");
+  // Lock the complete two-artifact update, not just each individual write. Otherwise concurrent
+  // compactions can interleave a state note that references another compaction's transcript.
+  await withFileLock(stateNoteFile, async () => {
+    await writeTextAtomic(transcriptFile, transcriptText);
+    await writeTextAtomic(stateNoteFile, stateText);
+  });
 
   const bytesWritten = Buffer.byteLength(transcriptText, "utf8") + Buffer.byteLength(stateText, "utf8");
   return { transcriptFile, stateFile: stateNoteFile, bytesWritten };

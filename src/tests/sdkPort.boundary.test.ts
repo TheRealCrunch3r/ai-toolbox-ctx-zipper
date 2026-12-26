@@ -96,6 +96,7 @@ interface FakeWorld {
   actCalls: number;
   /** Set by the active act implementation; lets a test drive onMessage/onPredictionFragment. */
   lastActOptions?: ActOptsPort;
+  abort: () => void;
 }
 
 interface WorldOpts {
@@ -146,6 +147,7 @@ function makeWorld(opts: WorldOpts = {}): FakeWorld {
   const counter = { disposeCalls: 0, actCalls: 0 };
   const world: FakeWorld = {
     ctl: undefined as unknown as LoopHandlerControllerPort,
+    abort: () => ac.abort(),
     statuses,
     toolStatuses,
     blocks,
@@ -341,7 +343,7 @@ describe("act() failure handling", () => {
     expect(world.statuses.filter(s => s.initial.status === "error")).toHaveLength(0);
   });
 
-  it("a second transport failure becomes user-facing phrasing, not a propagated crash", async () => {
+  it("routes a second transport failure through the existing outer phrasing", async () => {
     const world = makeWorld({
       tools: [fakeTool("alpha")],
       act: async () => {
@@ -352,7 +354,7 @@ describe("act() failure handling", () => {
     expect(world.actCalls).toBe(2); // first attempt + the one guarded retry, no more
     const errorStatuses = world.statuses.filter(s => s.initial.status === "error");
     expect(errorStatuses).toHaveLength(1);
-    expect(errorStatuses[0]?.initial.text).toMatch(/dropped twice/i);
+    expect(errorStatuses[0]?.initial.text).toMatch(/connection dropped mid-reply/i);
   });
 
   it("an overflow error is phrased for the user and swallowed", async () => {
@@ -461,6 +463,158 @@ describe("act() failure handling", () => {
     expect(errorStatuses).toHaveLength(1);
     expect(errorStatuses[0]?.initial.text).toMatch(/cut off mid-JSON/i);
   });
+
+  // Live regression (26.12 01:22:45): the SDK re-wrapped the parser failure
+  // as a plain Error (name=Error, no SyntaxError class/name) carrying only
+  // the parser message and a truncated rawContent. It matched no branch
+  // and fell through to `throw error` (raw Generation failed /
+  // ToolCallRequestError at the host). The message-shape / rawContent
+  // arms of isJsonParseError must catch it.
+  it("a plain Error with a JSON-parser message and truncated rawContent is phrased as truncation", async () => {
+    const world = makeWorld({
+      tools: [fakeTool("alpha")],
+      act: async opts => {
+        opts.onPredictionFragment?.(fragment("partial answer"));
+        const error = new Error(
+          "Expected ',' or '}' after property value in JSON at position 50 (line 1 column 51)",
+        );
+        (error as Error & { rawContent?: string }).rawContent =
+          '{"planId":"plan_1798244126543_zf79fas89","index":5';
+        throw error;
+      },
+    });
+    await expect(handlePredictionLoop(world.ctl)).resolves.toBeUndefined();
+    expect(world.actCalls).toBe(1);
+    const errorStatuses = world.statuses.filter(s => s.initial.status === "error");
+    expect(errorStatuses).toHaveLength(1);
+    expect(errorStatuses[0]?.initial.text).toMatch(/cut off mid-JSON/i);
+  });
+
+  it("a JSON-parser failure wrapped in an Error's cause takes the same phrasing", async () => {
+    const world = makeWorld({
+      tools: [fakeTool("alpha")],
+      act: async opts => {
+        opts.onPredictionFragment?.(fragment("partial answer"));
+        const wrapped = new Error("tool call generation failed");
+        (wrapped as Error & { cause?: unknown }).cause = new Error(
+          "Expected ',' or '}' after property value in JSON at position 50",
+        );
+        throw wrapped;
+      },
+    });
+    await expect(handlePredictionLoop(world.ctl)).resolves.toBeUndefined();
+    expect(world.actCalls).toBe(1);
+    const errorStatuses = world.statuses.filter(s => s.initial.status === "error");
+    expect(errorStatuses).toHaveLength(1);
+    expect(errorStatuses[0]?.initial.text).toMatch(/cut off mid-JSON/i);
+  });
+
+  it("a JSON truncation on the retry is phrased as cut-off, not as a dropped connection", async () => {
+    const world = makeWorld({
+      tools: [fakeTool("alpha")],
+      act: async () => {
+        throw new Error("Expected ',' or '}' after property value in JSON at position 50");
+      },
+    });
+    await expect(handlePredictionLoop(world.ctl)).resolves.toBeUndefined();
+    expect(world.actCalls).toBe(2);
+    const errorStatuses = world.statuses.filter(s => s.initial.status === "error");
+    expect(errorStatuses).toHaveLength(1);
+    expect(errorStatuses[0]?.initial.text).toMatch(/cut off mid-JSON/i);
+    expect(errorStatuses[0]?.initial.text).not.toMatch(/dropped twice/i);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// act() retry cancellation and activity boundaries
+// ---------------------------------------------------------------------------
+
+describe("act() retry hardening", () => {
+  it("uses fresh per-attempt signals and aborts the failed attempt before retry", async () => {
+    const signals: Array<AbortSignal | undefined> = [];
+    const world = makeWorld({
+      tools: [fakeTool("alpha")],
+      act: async (opts, callIndex) => {
+        signals.push(opts.signal);
+        if (callIndex === 1) {
+          throw new Error("Generation failed: socket closed while generating tool call");
+        }
+        return { content: "done" };
+      },
+    });
+
+    await expect(handlePredictionLoop(world.ctl)).resolves.toBeUndefined();
+    expect(signals).toHaveLength(2);
+    expect(signals[0]).not.toBe(world.ctl.abortSignal);
+    expect(signals[1]).not.toBe(world.ctl.abortSignal);
+    expect(signals[0]).not.toBe(signals[1]);
+    expect(signals[0]?.aborted).toBe(true);
+    expect(signals[1]?.aborted).toBe(false);
+  });
+
+  it("does not retry after round or message activity without visible output", async () => {
+    const world = makeWorld({
+      tools: [fakeTool("alpha")],
+      act: async opts => {
+        opts.onRoundStart?.(0);
+        opts.onMessage?.(
+          fakeMessage({ role: "assistant", text: "" }) as unknown as Parameters<NonNullable<ActOptsPort["onMessage"]>>[0],
+        );
+        throw new Error("Generation failed: socket closed while generating tool call");
+      },
+    });
+
+    await expect(handlePredictionLoop(world.ctl)).resolves.toBeUndefined();
+    expect(world.actCalls).toBe(1);
+  });
+
+  it("routes a second-attempt failure through the existing outer error handling", async () => {
+    const world = makeWorld({
+      tools: [fakeTool("alpha")],
+      act: async (_opts, callIndex) => {
+        if (callIndex === 1) {
+          throw new Error("Generation failed: socket closed while generating tool call");
+        }
+        throw new Error("second attempt exploded");
+      },
+    });
+
+    await expect(handlePredictionLoop(world.ctl)).rejects.toThrow("second attempt exploded");
+    expect(world.actCalls).toBe(2);
+    expect(world.disposeCalls).toBe(1);
+  });
+
+  it.each(["AbortError", "Operation aborted"])(
+    "does not retry an abnormal cancellation: %s",
+    async cancellationShape => {
+      const world = makeWorld({
+        tools: [fakeTool("alpha")],
+        act: async () => {
+          const error = new Error(cancellationShape);
+          if (cancellationShape === "AbortError") error.name = "AbortError";
+          throw error;
+        },
+      });
+
+      await expect(handlePredictionLoop(world.ctl)).rejects.toMatchObject({ name: "AbortError" });
+      expect(world.actCalls).toBe(1);
+      expect(world.disposeCalls).toBe(1);
+    },
+  );
+
+  it("cancels during the retry delay without starting another attempt", async () => {
+    const world = makeWorld({
+      tools: [fakeTool("alpha")],
+      act: async () => {
+        setTimeout(() => world.abort(), 25);
+        throw new Error("Generation failed: socket closed while generating tool call");
+      },
+    });
+
+    await expect(handlePredictionLoop(world.ctl)).rejects.toMatchObject({ name: "AbortError" });
+    expect(world.actCalls).toBe(1);
+    expect(world.disposeCalls).toBe(1);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -525,6 +679,19 @@ describe("tool-status lifecycle", () => {
     expect(allRequests[0]?.["name"]).toBe("alpha");
     expect(allResults).toHaveLength(1);
     expect(allResults[0]?.["toolCallRequestId"]).toBe("call_1");
+  });
+
+  it("disposes the tool session exactly once when preparation fails", async () => {
+    const world = makeWorld({ tools: [fakeTool("alpha")] });
+    const original = world.ctl.getGlobalPluginConfig.bind(world.ctl);
+    let configCalls = 0;
+    world.ctl.getGlobalPluginConfig = () => {
+      configCalls += 1;
+      if (configCalls === 2) throw new Error("preparation failed");
+      return original();
+    };
+    await expect(handlePredictionLoop(world.ctl)).rejects.toThrow("preparation failed");
+    expect(world.disposeCalls).toBe(1);
   });
 
   it("the happy path disposes the tool session exactly once", async () => {

@@ -7,6 +7,7 @@ import {
   shouldWarnSchemaBlind,
   getConsecutiveMeasureFailures,
   resetMeasureStreaks,
+  isMeasurementAvailable,
 } from "../compaction";
 
 /** Pins for schema-aware token accounting (accurate-count arc part 2, owner GO 13.12).
@@ -146,8 +147,39 @@ describe("measure — schema payload counted exactly (part 2)", () => {
 
     const m = await measure(engine as unknown as LLM, chatArg, defs);
 
-    expect(m).toEqual({ used: 0, limit: 0 }); // pre-13.12 degraded shape preserved
+    expect(m).toMatchObject({ used: 0, limit: 0, available: false });
+    expect(isMeasurementAvailable(m)).toBe(false);
     expect(getConsecutiveMeasureFailures(engine as unknown as LLM)).toBe(1);
     expect(getConsecutiveSchemaBlindFailures(engine as unknown as LLM)).toBe(0); // one loud warning channel, not two
+  });
+
+  it.each([
+    ["NaN used", Number.NaN, 100],
+    ["negative used", -1, 100],
+    ["NaN limit", 1, Number.NaN],
+    ["zero limit", 1, 0],
+    ["infinite used", Number.POSITIVE_INFINITY, 100],
+    ["infinite limit", 1, Number.POSITIVE_INFINITY],
+  ])("marks invalid numeric measurement unavailable: %s", async (_label, used, limit) => {
+    const engine = {
+      applyPromptTemplate: vi.fn(async () => "conversation"),
+      countTokens: vi.fn(async () => used),
+      getContextLength: vi.fn(async () => limit),
+    };
+
+    const m = await measure(engine as unknown as LLM, chatArg);
+    expect(m.available).toBe(false);
+    expect(isMeasurementAvailable(m)).toBe(false);
+  });
+
+  it("distinguishes a real empty context from an unavailable measurement", async () => {
+    const engine = {
+      applyPromptTemplate: vi.fn(async () => "conversation"),
+      countTokens: vi.fn(async () => 0),
+      getContextLength: vi.fn(async () => 100),
+    };
+
+    const m = await measure(engine as unknown as LLM, chatArg);
+    expect(isMeasurementAvailable(m)).toBe(true);
   });
 });

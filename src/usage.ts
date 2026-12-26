@@ -14,9 +14,7 @@
  */
 
 import { rawFunctionTool } from "@lmstudio/sdk";
-import * as fs from "fs/promises";
-import path from "path";
-import { offloadRoot } from "./toolOffload";
+import { offloadArchiveStats } from "./toolOffload";
 import { readCompactionLog } from "./compactionLog";
 import type { Measurement } from "./compaction";
 
@@ -38,24 +36,6 @@ function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `~${(bytes / 1024).toFixed(1)} KiB`;
   return `~${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
-}
-
-/** Scans the offload store: how many results are archived, and their total size. Absent dir = empty archive, never an error. */
-async function archiveStats(vaultPath: string): Promise<{ count: number; bytes: number }> {
-  try {
-    const names = (await fs.readdir(offloadRoot(vaultPath))).filter(name => name.endsWith(".txt"));
-    let bytes = 0;
-    for (const name of names) {
-      try {
-        bytes += (await fs.stat(path.join(offloadRoot(vaultPath), name))).size;
-      } catch {
-        // Vanished mid-scan: its absence only makes the count/size marginally stale, honest enough to report.
-      }
-    }
-    return { count: names.length, bytes };
-  } catch {
-    return { count: 0, bytes: 0 };
-  }
 }
 
 /**
@@ -94,7 +74,7 @@ export async function buildUsageReport(
     }
 
     // 2) Archive + recall availability: verbatim material that left context but stays searchable.
-    const archive = await archiveStats(vaultPath);
+    const archive = await offloadArchiveStats(vaultPath);
     if (archive.count > 0) {
       lines.push(`archive: ${archive.count} offloaded result(s), ${formatBytes(archive.bytes)} on disk — zipper_recall can search them.`);
     } else {

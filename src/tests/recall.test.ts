@@ -4,8 +4,9 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { recallOffloads, REHYDRATION_BUDGET_CHARS } from "../toolOffload";
 import { buildZipperRecallTool } from "../recall";
+import { hashOf } from "../compaction";
 
-/** Mirrors the offloader's file format so stripOffloadHeader behaves identically in tests. */
+/** Mirrors the offloader's complete, content-validated file format. */
 function offloadFile(hash: string, body: string): string {
   return `# Offloaded tool output (content-hash ${hash}, ${Buffer.byteLength(body)} bytes)\n# Written by ai-toolbox-ctx-zipper — verbatim, do not edit.\n\n${body}`;
 }
@@ -17,32 +18,38 @@ async function makeVault(): Promise<{ vaultPath: string; root: string }> {
   return { vaultPath, root };
 }
 
+async function writeBody(root: string, body: string): Promise<string> {
+  const hash = hashOf(body);
+  await fs.writeFile(path.join(root, `${hash}.txt`), offloadFile(hash, body));
+  return hash;
+}
+
 describe("recallOffloads (item 4B core)", () => {
   it("ranks matching docs by BM25 and honours topK", async () => {
     const { vaultPath, root } = await makeVault();
     // "compiler" appears most in doc-a, less in doc-b; doc-c has no query terms at all.
-    await fs.writeFile(path.join(root, "aaaa000000000001.txt"), offloadFile("aaaa000000000001", "compiler error compiler warning compiler link step"));
-    await fs.writeFile(path.join(root, "bbbb000000000002.txt"), offloadFile("bbbb000000000002", "the build failed once; retrying with different flags helped a little for the linker"));
-    await fs.writeFile(path.join(root, "cccc000000000003.txt"), offloadFile("cccc000000000003", "unrelated grocery list: eggs milk bread"));
+    const docA = await writeBody(root, "compiler error compiler warning compiler link step");
+    await writeBody(root, "the build failed once; retrying with different flags helped a little for the linker");
+    const docC = await writeBody(root, "unrelated grocery list: eggs milk bread");
 
     const result = await recallOffloads(vaultPath, "compiler errors", 2);
     expect(result.scanned).toBe(3);
-    expect(result.hits.map(h => h.hash)).toEqual(["aaaa000000000001"]); // only true matches pass score>0; c/b rank out on gate or topK
+    expect(result.hits.map(h => h.hash)).toEqual([docA]); // only true matches pass score>0; c/b rank out on gate or topK
     // Broaden: 'build linker flags' must surface doc-b above nothing else.
     const broad = await recallOffloads(vaultPath, "linker flags", 3);
     expect(broad.hits.length).toBeGreaterThanOrEqual(1);
-    expect(broad.hits[0].hash).not.toBe("cccc000000000003"); // non-term doc never ranks first when a real match exists
+    expect(broad.hits[0].hash).not.toBe(docC); // non-term doc never ranks first when a real match exists
   });
 
   it("never presents slices as whole files: charsShown reflects the shared budget", async () => {
     const { vaultPath, root } = await makeVault();
     const bigBody = "needle thread ".repeat(3000); // ~42k chars > REHYDRATION_BUDGET_CHARS
-    await fs.writeFile(path.join(root, "dddd000000000004.txt"), offloadFile("dddd000000000004", bigBody));
+    const bigHash = await writeBody(root, bigBody);
 
     const result = await recallOffloads(vaultPath, "needle thread", 3);
     expect(result.hits.length).toBe(1);
     expect(result.hits[0].charsShown).toBeLessThanOrEqual(REHYDRATION_BUDGET_CHARS);
-    expect((result.bodies.get("dddd000000000004") ?? "").length).toBeLessThanOrEqual(REHYDRATION_BUDGET_CHARS);
+    expect((result.bodies.get(bigHash) ?? "").length).toBeLessThanOrEqual(REHYDRATION_BUDGET_CHARS);
   });
 
   it("degrades honestly on empty corpus, missing root, or blank query — never throws", async () => {
@@ -54,10 +61,10 @@ describe("recallOffloads (item 4B core)", () => {
 
   it("skips files evicted between index and read without failing the whole call", async () => {
     const { vaultPath, root } = await makeVault();
-    await fs.writeFile(path.join(root, "eeee000000000005.txt"), offloadFile("eeee000000000005", "special keyword here"));
+    const specialHash = await writeBody(root, "special keyword here");
     // Warm the corpus cache first (readdir+read succeed), then delete before ranking reads bodies.
     await recallOffloads(vaultPath, "special", 1);
-    await fs.unlink(path.join(root, "eeee000000000005.txt"));
+    await fs.unlink(path.join(root, `${specialHash}.txt`));
     const after = await recallOffloads(vaultPath, "special", 3);
     // Rebuild pass sees the removal → empty corpus → honest zero hits, no throw.
     expect(after.hits).toHaveLength(0);

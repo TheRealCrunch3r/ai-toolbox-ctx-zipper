@@ -1,5 +1,26 @@
 import { createConfigSchematics } from "@lmstudio/sdk";
 
+/** Validate persisted values at the runtime boundary; schemas alone do not protect hand-edited state. */
+export function configNumber(
+  value: unknown,
+  fallback: number,
+  min: number,
+  max: number,
+  integer = false,
+): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  const clamped = Math.min(max, Math.max(min, value));
+  return integer ? Math.floor(clamped) : clamped;
+}
+
+export function configString(value: unknown, fallback = ""): string {
+  return typeof value === "string" ? value : fallback;
+}
+
+export function configBoolean(value: unknown, fallback: boolean): boolean {
+  return typeof value === "boolean" ? value : fallback;
+}
+
 // Schema for the settings panel LM Studio renders for ctx-zipper. The field keys below are a persisted
 // contract: users' saved values and every config.get() call in this plugin reference them by name — so
 // keys, ranges and defaults stay frozen here; only labels and help texts may ever be reworded without

@@ -1,4 +1,5 @@
-import { readJsonMemo, withFileLock, writeJsonAtomic } from "./fileStore";
+import * as path from "path";
+import { readJsonMemo, setBoundedMapEntry, withFileLock, writeJsonAtomic } from "./fileStore";
 
 /**
  * Never-refetched telemetry: the observability bridge from "compression happened" to "memory loss
@@ -33,24 +34,42 @@ export function emptyRecord(): TelemetryRecord {
   return { leftWindow: [], refetched: [] };
 }
 
+function isTelemetryRecord(value: unknown): value is TelemetryRecord {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  return (
+    Array.isArray(record.leftWindow) && record.leftWindow.every(hash => typeof hash === "string") &&
+    Array.isArray(record.refetched) && record.refetched.every(hash => typeof hash === "string")
+  );
+}
+
+/** Append each hash once, retaining the existing order for stable diagnostics and persistence. */
+function appendUnique(target: string[], values: Iterable<string>): void {
+  const present = new Set(target);
+  for (const value of values) {
+    if (!present.has(value)) {
+      target.push(value);
+      present.add(value);
+    }
+  }
+}
+
 const memoryTelemetry = new Map<string, TelemetryRecord>();
+const MAX_MEMORY_TELEMETRY_RECORDS = 512;
+const memoryKey = (dir: string, key: string): string => `${path.resolve(dir)}\0${key}`;
 
 async function loadFile(dir: string): Promise<Record<string, TelemetryRecord>> {
   // Stat-validated memo (fileStore.readJsonMemo): an unchanged telemetry file skips read+parse
   // entirely — every post records, and the file only changes when a merge writes. The fresh map below
   // keeps recordTelemetry's top-level `file[key] = record` away from the cached parse; a corrupt file
-  // (or one record whose leftWindow is not an array) still degrades to "no record" instead of throwing
+  // (or one record whose arrays are not string arrays) degrades to "no record" instead of throwing
   // later at `record.leftWindow.push(...)` inside the best-effort chain.
   const parsed = await readJsonMemo(`${dir}/${TELEMETRY_FILE_NAME}`);
   const file: Record<string, TelemetryRecord> = {};
   if (parsed !== undefined) {
     for (const [key, value] of Object.entries(parsed)) {
-      if (
-        value !== null && typeof value === "object" &&
-        Array.isArray((value as TelemetryRecord).leftWindow) &&
-        Array.isArray((value as TelemetryRecord).refetched)
-      ) {
-        file[key] = value as TelemetryRecord;
+      if (isTelemetryRecord(value)) {
+        file[key] = { leftWindow: [...value.leftWindow], refetched: [...value.refetched] };
       }
     }
   }
@@ -65,6 +84,43 @@ export interface TelemetryEvent {
   /** Facts currently in leftWindow but never seen again — the silently-dropped count. */
   neverRefetched: number;
   totalLeft: number;
+}
+
+/** Memory-only fallback when the cross-process lock cannot be acquired or the store cannot be read. */
+function memoryOnlyRecordTelemetry(
+  dir: string,
+  key: string,
+  hashesLeftWindow: Iterable<string>,
+  hashesRefetched: Iterable<string>,
+): TelemetryEvent {
+  const memoryKeyForRecord = memoryKey(dir, key);
+  const existing = memoryTelemetry.get(memoryKeyForRecord);
+  const record = emptyRecord();
+  if (existing !== undefined) {
+    record.leftWindow.push(...existing.leftWindow);
+    record.refetched.push(...existing.refetched);
+  }
+  const leftSet = new Set(record.leftWindow);
+  const refetchSet = new Set(record.refetched);
+  let added = 0;
+  for (const hash of hashesLeftWindow) {
+    if (!leftSet.has(hash)) {
+      leftSet.add(hash);
+      record.leftWindow.push(hash);
+      added += 1;
+    }
+  }
+  let refetchedNow = 0;
+  for (const hash of hashesRefetched) {
+    if (leftSet.has(hash) && !refetchSet.has(hash)) {
+      refetchSet.add(hash);
+      record.refetched.push(hash);
+      refetchedNow += 1;
+    }
+  }
+  const neverRefetched = record.leftWindow.filter(hash => !refetchSet.has(hash)).length;
+  setBoundedMapEntry(memoryTelemetry, memoryKeyForRecord, record, MAX_MEMORY_TELEMETRY_RECORDS);
+  return { added, refetchedNow, neverRefetched, totalLeft: record.leftWindow.length };
 }
 
 /**
@@ -83,22 +139,20 @@ export async function recordTelemetry(
   // the first chat's entry (lost update). Atomic write keeps a crash from leaving a corrupt file.
   return withFileLock(`${dir}/${TELEMETRY_FILE_NAME}`, async () => {
     const file = await loadFile(dir);
-    const fromMemory = memoryTelemetry.get(key);
-    // The disk record is copied before anything below pushes into it: loadFile's parse may be the
-    // stat-validated memo entry, and that cached object must stay exactly what the file said when it
-    // was cached — mutating it in place would corrupt the memo for every later hit.
-    const record = fromMemory ?? (file[key] !== undefined ? { ...file[key], leftWindow: [...file[key].leftWindow], refetched: [...file[key].refetched] } : emptyRecord());
-
-    // Entries that reached disk outside this process's memory must survive the write-back below.
+    const memoryKeyForRecord = memoryKey(dir, key);
+    const fromMemory = memoryTelemetry.get(memoryKeyForRecord);
     const onDisk = file[key];
-    if (memoryTelemetry.get(key) !== undefined && onDisk !== undefined && onDisk !== memoryTelemetry.get(key)) {
-      const leftPresent = new Set(record.leftWindow);
-      for (const hash of onDisk.leftWindow) {
-        if (!leftPresent.has(hash)) {
-          record.leftWindow.push(hash);
-          leftPresent.add(hash);
-        }
-      }
+    // Always build a private record: loadFile may return objects from the stat-validated memo, and
+    // neither those objects nor the in-memory record may be mutated in place. Merge BOTH arrays from
+    // the latest disk record so another process's refetches survive this process's write-back.
+    const record = emptyRecord();
+    if (fromMemory !== undefined) {
+      appendUnique(record.leftWindow, fromMemory.leftWindow);
+      appendUnique(record.refetched, fromMemory.refetched);
+    }
+    if (onDisk !== undefined) {
+      appendUnique(record.leftWindow, onDisk.leftWindow);
+      appendUnique(record.refetched, onDisk.refetched);
     }
 
     const leftSet = new Set(record.leftWindow);
@@ -121,8 +175,10 @@ export async function recordTelemetry(
       }
     }
 
-    const neverRefetched = record.leftWindow.length - record.refetched.length;
-    memoryTelemetry.set(key, record);
+    // A validated disk record can contain a refetch whose left-window entry is absent after a prune;
+    // count actual left-window hashes rather than subtracting two potentially different lengths.
+    const neverRefetched = record.leftWindow.filter(hash => !refetchSet.has(hash)).length;
+    setBoundedMapEntry(memoryTelemetry, memoryKeyForRecord, record, MAX_MEMORY_TELEMETRY_RECORDS);
     file[key] = record;
     await writeJsonAtomic(`${dir}/${TELEMETRY_FILE_NAME}`, file).catch(() => {});
 
@@ -134,12 +190,15 @@ export async function recordTelemetry(
       );
     }
     return { added, refetchedNow, neverRefetched, totalLeft: record.leftWindow.length };
+  }).catch(() => {
+    console.warn("[CtxZipper][diag] telemetry store unavailable; using memory-only telemetry");
+    return memoryOnlyRecordTelemetry(dir, key, hashesLeftWindow, hashesRefetched);
   });
 }
 
 /** Reads a conversation's standing counts without merging anything (footer/diag consumers). */
 export async function readTelemetry(dir: string, key: string): Promise<TelemetryRecord | undefined> {
-  const fromMemory = memoryTelemetry.get(key);
+  const fromMemory = memoryTelemetry.get(memoryKey(dir, key));
   if (fromMemory !== undefined) return fromMemory;
   const file = await loadFile(dir);
   return file[key];

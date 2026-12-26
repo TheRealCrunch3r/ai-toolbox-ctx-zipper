@@ -124,8 +124,10 @@ describe("boostMode reasoning best-effort (runPrompt via mergeStates)", () => {
     await expect(mergeStates({ respond } as never, STATES, SIGNAL, true)).rejects.toThrow("empty response");
   });
 
-  it("boost on + double truncation: the truncated summary is cached and the WARN is loud", async () => {
-    const warn = vi.spyOn(console, "error").mockImplementation(() => undefined);
+  it("boost on + double truncation: the truncated summary is cached and the WARN goes to stdout", async () => {
+    // Non-fatal WARN must use console.log: console.error/warn land on
+    // stderr, which LM Studio paints as [ERROR] (live 26.12 01:28:32).
+    const warn = vi.spyOn(console, "log").mockImplementation(() => undefined);
     const respond = vi.fn(async () => ({
       content: "cut off mid sentence",
       nonReasoningContent: "cut off mid sentence",
@@ -136,5 +138,45 @@ describe("boostMode reasoning best-effort (runPrompt via mergeStates)", () => {
     expect(respond).toHaveBeenCalledTimes(2);
     expect(warn).toHaveBeenCalledWith(expect.stringContaining("still truncated"));
     warn.mockRestore();
+  });
+
+  it("boost on + double truncation: a longer usable first attempt beats a shorter retry", async () => {
+    const respond = vi.fn(async (_chat: unknown, opts?: { maxTokens?: number }) => {
+      if (opts?.maxTokens !== undefined && opts.maxTokens <= 2400) {
+        return {
+          content: "## Objective\nfirst attempt, longer and usable",
+          nonReasoningContent: "## Objective\nfirst attempt, longer and usable",
+          stats: { stopReason: "maxPredictedTokensReached" },
+        };
+      }
+      return {
+        content: "cut",
+        nonReasoningContent: "cut",
+        stats: { stopReason: "maxPredictedTokensReached" },
+      };
+    });
+    const out = await mergeStates({ respond } as never, STATES, SIGNAL, true);
+    expect(out).toBe("## Objective\nfirst attempt, longer and usable");
+    expect(respond).toHaveBeenCalledTimes(2);
+  });
+
+  it("boost on + double truncation: falls back to the first attempt when the retry is deliberation-only", async () => {
+    const respond = vi.fn(async (_chat: unknown, opts?: { maxTokens?: number }) => {
+      if (opts?.maxTokens !== undefined && opts.maxTokens <= 2400) {
+        return {
+          content: "## Objective\nusable first attempt",
+          nonReasoningContent: "## Objective\nusable first attempt",
+          stats: { stopReason: "maxPredictedTokensReached" },
+        };
+      }
+      return {
+        content: "<thinking>only planning, no document</thinking>",
+        nonReasoningContent: "",
+        stats: { stopReason: "maxPredictedTokensReached" },
+      };
+    });
+    const out = await mergeStates({ respond } as never, STATES, SIGNAL, true);
+    expect(out).toBe("## Objective\nusable first attempt");
+    expect(respond).toHaveBeenCalledTimes(2);
   });
 });

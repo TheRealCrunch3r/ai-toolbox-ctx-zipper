@@ -39,18 +39,29 @@ function shortIdentity(content: string): string {
  * shared across the whole process, and LM Studio can serve several chats/models at once. Two models
  * with different tokenizers count the same text differently, so the identity rides into the key —
  * without it, a count taken for model A would be replayed as a hit for model B, corrupting every
- * figure that feeds splitIndex/delta decisions. Unreadable descriptors degrade to a shared "unknown"
- * bucket, which is exactly the pre-fix behaviour for such sources.
+ * figure that feeds splitIndex/delta decisions. Anonymous sources are isolated by source-object
+ * identity: two receivers can share one function while their `this` state (and therefore their
+ * counts) differs, so function identity alone is not a safe cache key.
  */
+const anonymousSources = new WeakMap<TokenCountPort, number>();
+let nextAnonymousSourceId = 1;
+
 function sourceIdentity(source: TokenCountPort): string {
   const probe = source as { descriptor?: { modelKey?: unknown }; id?: unknown };
   if (typeof probe.descriptor?.modelKey === "string" && probe.descriptor.modelKey !== "") {
-    return probe.descriptor.modelKey;
+    return `model:${probe.descriptor.modelKey}`;
   }
   if (typeof probe.id === "string" && probe.id !== "") {
-    return probe.id;
+    return `handle:${probe.id}`;
   }
-  return "unknown-source";
+  // A source object is the only generally safe identity when no stable model/handle ID exists.
+  let id = anonymousSources.get(source);
+  if (id === undefined) {
+    id = nextAnonymousSourceId;
+    nextAnonymousSourceId += 1;
+    anonymousSources.set(source, id);
+  }
+  return `anonymous:${id}`;
 }
 
 /** Cached token count for one rendered message text. A miss performs the engine call; a hit returns the

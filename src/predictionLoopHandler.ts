@@ -10,10 +10,12 @@ import {
   type ToolSessionPort,
   type ToolStatusControllerPort,
 } from "./sdkPort";
+import { fullMessageText } from "./sdkPort";
 import { archive, loadRecord, saveRecord, stateDir } from "./archive";
 import { appendMessages, MAX_STORE_BYTES, storePath } from "./archiveStore";
 import { collectAttachmentSheets } from "./attachmentSheets";
-import { createCache } from "./cache";
+import { createCache, createMemoryCache } from "./cache";
+import { resolveConversationKey } from "./conversationIdentity";
 import { buildCompactReport, detectCommand, type CompactionOutcome, type SlashCommand } from "./commands";
 import { ingestPins, renderPinnedSection } from "./pins";
 import { buildZipperRecallTool } from "./recall";
@@ -23,31 +25,31 @@ import { logCompactionOutcome, modelLabel } from "./compactionLog";
 import { extractOffloadHashes, recordTelemetry } from "./telemetry";
 import { injectRelevantOffloads, offloadLargeToolResults } from "./toolOffload";
 import { cachedCount } from "./tokenAccounting";
+import { diag, diagWarn } from "./diag";
 import {
   buildChat,
   consolidateState,
   countLeadingSystemMessages,
   findSplitIndex,
-  fingerprint,
   folderName,
   getConsecutiveSchemaBlindFailures,
   isBoostFutilityMemoized,
   isFutileUnderBoost,
   isLLM,
+  isMeasurementAvailable,
   markBoostFutility,
   measure,
   memoryNote,
   MIN_SUMMARY_RESERVE,
   pruneForSummary,
-  renderTranscript,
-  shouldWarnMeasureDegraded,
+  renderTranscriptForAccounting,
   shouldWarnSchemaBlind,
   summarize,
   type Measurement,
   type SummarizeResult,
   type TokenSource,
 } from "./compaction";
-import { configSchematics } from "./config";
+import { configBoolean, configNumber, configSchematics, configString } from "./config";
 import { buildToolDefinitions, type FunctionSchemaPort } from "./schemaAccounting";
 import { capTools } from "./toolCap";
 import { claimAnnouncement, getUpdateStatus, LOCAL_VERSION } from "./updateChecker";
@@ -107,6 +109,9 @@ export async function handlePredictionLoop(ctl: LoopHandlerControllerPort) {
   // already-cancelled task would only burn work the host has stopped wanting.
   if (signal.aborted) throw toAbortError(signal);
 
+  // Outer cleanup owns the session from acquisition through preparation and prediction. The
+  // preparation path is fallible too; without this outer try/finally it can leak a live session.
+  try {
   try {
     session = await ctl.startToolUseSession();
     tools = session.tools;
@@ -130,7 +135,7 @@ export async function handlePredictionLoop(ctl: LoopHandlerControllerPort) {
   // one hub fetch per machine per day (24h TTL inside getUpdateStatus, stamped on every attempt),
   // and exactly ONE status line per published version per install (dual latch: state file + process).
   // Nothing here may throw into the prediction loop; announceUpdateOnce swallows everything.
-  void announceUpdateOnce(ctl, globalConfig.get<string>("vaultPath").trim());
+  void announceUpdateOnce(ctl, configString(globalConfig.get<unknown>("vaultPath")).trim());
   const recallAttached = tools.length > 0;
 
   ctl.debug(`Tool use session: opened=${sessionOpened}, tools=${tools.length}`);
@@ -154,10 +159,23 @@ export async function handlePredictionLoop(ctl: LoopHandlerControllerPort) {
     });
   }
 
-  // Schema-aware measurement payload (accurate-count part 2): the definitions the session advertises,
-  // in the shape applyPromptTemplate accepts. A refused/zero-tool session yields [] — measure() then
-  // counts the bare conversation exactly as before, with no schema figure claimed.
-  const toolDefinitions = buildToolDefinitions(tools);
+  // Build the FINAL offer before any measurement. get_context_usage needs prepared.ctx, which is
+  // produced by prepareChat below, so its implementation reads a live measurement view instead of
+  // capturing an undefined/stale snapshot. The tool schemas themselves are already final here.
+  let contextForUsage: Measurement | undefined;
+  const usageContext: Measurement = {
+    get used() { return contextForUsage?.used ?? 0; },
+    get limit() { return contextForUsage?.limit ?? 0; },
+    get schema() { return contextForUsage?.schema; },
+    get available() { return contextForUsage?.available; },
+  };
+  const vaultPathForTools = configString(globalConfig.get<unknown>("vaultPath")).trim();
+  // Keep the existing gate: a refused/zero-tool session must remain genuinely tool-less.
+  const offeredTools = recallAttached
+    ? [...tools, buildZipperRecallTool(vaultPathForTools), buildContextUsageTool(vaultPathForTools, usageContext)]
+    : tools;
+  // Measure exactly the offer that will reach the SDK, including zipper_recall and get_context_usage.
+  const toolDefinitions = buildToolDefinitions(offeredTools);
 
   // Commands (#compact #compress #usage): answered LOCALLY — the report block is the answer,
   // no model call, no measurement relay, no stats footer. Detection runs here, after the session is
@@ -182,19 +200,9 @@ export async function handlePredictionLoop(ctl: LoopHandlerControllerPort) {
   // What actually goes to the window this round, decided and measured HERE (after the session is open)
   // so every measurement below can include the real schema payload where definitions exist.
   const prepared = await prepareChat(ctl, source, history, toolDefinitions, modeForCommand(command));
+  contextForUsage = prepared.ctx;
   if (command !== undefined) {
-    try {
-      await emitCommandReply(ctl, command, prepared, replyTag);
-    } finally {
-      // The command path returns before the main try/finally below, so dispose the session here too —
-      // otherwise every #compact/#compress/#usage turn leaks its tool-use session, and the host rejects
-      // the next startToolUseSession with "Processing stage ended. Did you forget to dispose...".
-      try {
-        session?.[Symbol.dispose]();
-      } catch (disposeError) {
-        console.log("[CtxZipper][diag] session dispose failed:", disposeError instanceof Error ? disposeError.message : String(disposeError));
-      }
-    }
+    await emitCommandReply(ctl, command, prepared, replyTag);
     return;
   }
 
@@ -204,23 +212,11 @@ export async function handlePredictionLoop(ctl: LoopHandlerControllerPort) {
   // path (no measurement travels) deliberately writes nothing: the consumer's freshness gate owns staleness.
   if (prepared.ctx !== undefined) void writeMeasurementRelay(prepared.ctx);
 
-  const maxToolResultTokens = globalConfig.get<number>("maxToolResultTokens");
-  const budget = await toolBudget(source, prepared.chat, prepared.ctx, globalConfig.get<number>("toolReservePercent"));
+  const maxToolResultTokens = configNumber(globalConfig.get<unknown>("maxToolResultTokens"), 4000, 500, 32000, true);
+  const reservePercent = configNumber(globalConfig.get<unknown>("toolReservePercent"), 25, 5, 50, true);
+  const budget = await toolBudget(source, prepared.chat, toolDefinitions, prepared.ctx, reservePercent);
 
-  // Item 4B: zipper_recall rides alongside whenever the session has tools at all — runPrediction branches
-  // on the tool list (L554 region), so attaching it to a refused/empty-tool session would flip that reply
-  // onto the act path and break the loud "tools are unavailable" degradation contracts. No vault required:
-  // offloads accumulate under the plugin's fallback state dir (archive.ts `stateDir`) even when vaultPath is
-  // unset — a live check at 17:45 showed offered=105 while real offloads existed on disk, which is exactly
-  // the stale-gate bug this replaced. It goes through capTools like everything else; empty archives degrade
-  // to honest guidance strings inside recallOffloads — never errors into the loop.
-  const vaultPathForTools = globalConfig.get<string>("vaultPath").trim();
-  // P1b: get_context_usage rides the SAME gate as zipper_recall — only when a real tool session exists, so a
-  // refused/zero-tool session stays genuinely tool-less (boundary contracts #2/#3). Its ctx is this round's
-  // post-compaction measurement; the tools are rebuilt every reply, so no figure can go stale between rounds.
-  const offeredTools = recallAttached
-    ? [...tools, buildZipperRecallTool(vaultPathForTools), buildContextUsageTool(vaultPathForTools, prepared.ctx)]
-    : tools;
+  // The final offer was built above so measurement, budgeting, and act() use the same tools.
 
   // P4 mitigation: round counter shared with runPrediction's onRoundStart — the catch below reads it to
   // tie an overflow status back to how marathon-shaped this reply actually was. Plain object, one owner.
@@ -249,6 +245,14 @@ export async function handlePredictionLoop(ctl: LoopHandlerControllerPort) {
     // Error("Operation aborted") would be reported as a crash. Normalizing it keeps the log clean
     // and lets LM Studio mark the reply as stopped instead of errored.
     if (signal.aborted) throw toAbortError(signal);
+    // An attempt-local abort is still a cancellation, not a transient retry candidate. Normalize the
+    // SDK's plain "Operation aborted" shape so the host sees an AbortError rather than a crash.
+    if (name === "AbortError" || message === "Operation aborted") {
+      if (error instanceof Error && name === "AbortError") throw error;
+      const abortError = new Error(message || "The prediction was aborted.");
+      abortError.name = "AbortError";
+      throw abortError;
+    }
 
     // A malformed tool call is not a plugin failure — it is the model, usually one running out of
     // room to finish the call and truncating it mid-JSON. LM Studio's own loop absorbs this and lets
@@ -304,14 +308,14 @@ export async function handlePredictionLoop(ctl: LoopHandlerControllerPort) {
 
     // The SDK parses streamed tool-call arguments as JSON; when the model is cut off mid-call
     // (output limit reached, or the stream severed underneath the parser) this surfaces as a
-    // SyntaxError — "Unterminated string in JSON at position N" (live 23.12 10:34, frags=28131).
-    // The name check mirrors the ToolCallRequest branch above: the SDK re-wraps transport errors
-    // and can lose the class, so instanceof alone is not enough (and errorNamed-style plain
-    // Errors with name="SyntaxError" must match too). Same family as the malformed-call case:
+    // SyntaxError — "Unterminated string in JSON at position N" (live 23.12 10:34, frags=28131) —
+    // or, after a re-wrap, as a plain Error carrying only the parser message and rawContent
+    // (live 26.12 01:22:45). isJsonParseError covers both shapes plus a cause chain; see it.
+    // Same family as the malformed-call case:
     // the model ran out of room, not a plugin or transport failure. Phrase it and swallow —
     // falling through to `throw error` would hand the raw stack trace to the host as "Failed to
     // send message" for what is a routine truncation.
-    if (error instanceof SyntaxError || name === "SyntaxError") {
+    if (isJsonParseError(error)) {
       ctl.debug("Tool-call JSON truncated mid-stream:", message);
       console.log("[CtxZipper][diag] TruncatedToolCallJSON: " + String(message).slice(0, 300));
       ctl.createStatus({
@@ -342,6 +346,7 @@ export async function handlePredictionLoop(ctl: LoopHandlerControllerPort) {
 
     // Anything else is unexpected: surface it rather than swallow it.
     throw error;
+  }
   } finally {
     // Disposal is cleanup only: if this experimental surface throws, the throw would REPLACE a
     // successful reply with a crash. Log it and move on.
@@ -355,12 +360,11 @@ export async function handlePredictionLoop(ctl: LoopHandlerControllerPort) {
 
 /**
  * How many tokens of tool output this reply can afford: whatever the window has left once the prompt
- * is in it, minus room for the model's own answer and for the tool definitions.
+ * is in it, minus room for the model's own answer and agentic tool output.
  *
- * Tool definitions are the awkward part. They are injected downstream of `applyPromptTemplate`, so
- * the measurement never sees them, and with several MCP servers loaded they are worth thousands of
- * tokens on every single request. The reserve below is a guess at their weight, and a deliberately
- * generous one: overestimating costs a little verbatim tool output, underestimating costs the reply.
+ * The final offered schemas ride in `measure()` through `toolDefinitions`. The reserve below remains
+ * a deliberate, generous allowance for the model's reply and agentic tool output; overestimating
+ * costs a little verbatim tool output, underestimating costs the reply.
  */
 // Floor for the tool budget reserve: even a tiny window needs room for an entire agentic reply
 // (many rounds of thinking plus tool calls), so the percentage alone can never drop it below this.
@@ -378,7 +382,13 @@ const UNMEASURED_TOOL_BUDGET_TOKENS = 4000;
  * knob can be calibrated from real outcomes later instead of from a hunch. Overestimating the reserve
  * only costs some verbatim tool output; underestimating it costs the reply (ToolCallRequestError).
  */
-async function toolBudget(source: TokenSource, chat: Chat, pre?: Measurement, reservePercent = 25): Promise<number> {
+async function toolBudget(
+  source: TokenSource,
+  chat: Chat,
+  toolDefinitions: readonly FunctionSchemaPort[],
+  pre?: Measurement,
+  reservePercent = 25,
+): Promise<number> {
   if (!isLLM(source)) {
     return UNMEASURED_TOOL_BUDGET_TOKENS;
   }
@@ -389,13 +399,14 @@ async function toolBudget(source: TokenSource, chat: Chat, pre?: Measurement, re
   // the no-compaction paths, its `after` once compaction ran); re-measuring here would be a second
   // full applyPromptTemplate + countTokens pass for identical numbers. Only the degraded path
   // (compaction threw, no ctx travels) pays for a fresh measurement.
-  const { used, limit } = pre ?? (await measure(source, chat));
-  // A degraded measurement {0,0} is not "an empty window": limit-used-reserve would be 0 and capTools
-  // would then replace EVERY tool result with its truncation notice over one transient engine wobble.
+  const measured = pre ?? (await measure(source, chat, toolDefinitions));
+  // A degraded measurement (including legacy/raw {0,0}) is not "an empty window": limit-used-reserve
+  // would be 0 and capTools would replace EVERY tool result over one transient engine wobble.
   // Unmeasurable means "unknown", so fall back to the same default a non-LLM source gets.
-  if (limit === 0 && used === 0) {
+  if (!isMeasurementAvailable(measured)) {
     return UNMEASURED_TOOL_BUDGET_TOKENS;
   }
+  const { used, limit } = measured;
   const share = Math.min(Math.max(reservePercent, 5), 50) / 100;
   const reserve = Math.max(RESERVE_FLOOR_TOKENS, Math.floor(limit * share));
   return Math.max(0, limit - used - reserve);
@@ -426,7 +437,7 @@ interface PreparedChat {
  *  #compact pass that runs the pipeline even below the trigger. */
 type PreparedMode = "reply" | "usage" | "force";
 
-/** `toolDefinitions` carries the session's schema payload (accurate-count part 2) into every
+/** `toolDefinitions` carries the final offered tools' schema payload (accurate-count part 2) into every
  *  measurement in this pass; undefined/[] counts the bare conversation as before. */
 async function prepareChat(
   ctl: LoopHandlerControllerPort,
@@ -436,12 +447,12 @@ async function prepareChat(
   mode: PreparedMode = "reply",
 ): Promise<PreparedChat> {
   const config = ctl.getGlobalPluginConfig(configSchematics);
-  const triggerPercent = config.get<number>("triggerPercent");
-  const keepRecentTokens = config.get<number>("keepRecentTokens");
-  const vaultPath = config.get<string>("vaultPath").trim();
-  const showStatus = config.get<boolean>("showStatus");
-  const maxPinChars = config.get<number>("maxPinChars");
-  const boostMode = config.get<boolean>("boostMode");
+  const triggerPercent = configNumber(config.get<unknown>("triggerPercent"), 0.6, 0.05, 0.95);
+  const keepRecentTokens = configNumber(config.get<unknown>("keepRecentTokens"), 6000, 500, 32000, true);
+  const vaultPath = configString(config.get<unknown>("vaultPath")).trim();
+  const showStatus = configBoolean(config.get<unknown>("showStatus"), true);
+  const maxPinChars = configNumber(config.get<unknown>("maxPinChars"), 4000, 500, 16000, true);
+  const boostMode = configBoolean(config.get<unknown>("boostMode"), false);
   const archiving = vaultPath !== "";
   // The outcome object exists ONLY for forced passes (#compact #compress): the command report is built
   // from it, never guessed. Reply and usage passes leave it undefined, so no normal round pays for it.
@@ -457,12 +468,14 @@ async function prepareChat(
 
   const messages = history.getMessagesArray();
   const systemCount = countLeadingSystemMessages(messages);
-  const key = fingerprint(messages);
-  const folder = folderName(messages);
+  const identityNamespace = stateDir(vaultPath);
+  const key = await resolveConversationKey(identityNamespace, messages);
+  const folder = folderName(messages, identityNamespace, key);
 
   // Announced on every turn, not just after a compaction: the model has to know its memory exists
   // before it has one, or it will never think to read anyone else's. The fingerprint rides along so the
-  // note can also point at this conversation's verbatim log (see archiveStore.ts).
+  // note can also point at this conversation's verbatim log (see archiveStore.ts). The key is a
+  // persisted random session id when the registry is available, not an opening-only fingerprint.
   const note = archiving ? memoryNote(vaultPath, folder, key) : undefined;
   const saved = await loadRecord(vaultPath, key);
 
@@ -497,7 +510,7 @@ async function prepareChat(
   // hashes paged back this post. Pointer-bearing text exists in BOTH arrays — history keeps earlier
   // posts' pointers, offloaded.messages carries today's — and hash dedup makes the merge idempotent.
   // Pure accounting: best-effort inside recordTelemetry, never throws into the loop.
-  const leftHashes = [...messages, ...offloaded.messages].flatMap(message => extractOffloadHashes(message.getText()));
+  const leftHashes = [...messages, ...offloaded.messages].flatMap(message => extractOffloadHashes(fullMessageText(message)));
   await recordTelemetry(stateDir(vaultPath), key, leftHashes, rehydrated.stats.refetchedHashes);
 
   // P5 attachment fact-sheets: every file part in context gets its first-encounter sheet cached
@@ -509,6 +522,7 @@ async function prepareChat(
     vaultPath,
     messages,
     saved !== undefined && saved.splitIndex < messages.length ? saved.splitIndex : undefined,
+    key,
   );
   if (sheets.stats.extracted > 0 || sheets.stats.degraded) {
     console.log(
@@ -533,20 +547,24 @@ async function prepareChat(
   // what the model actually receives, and a trigger evaluated without it fires far too late (the
   // corrected 13.12 diagnosis: ~43k unseen tokens under ai_toolbox's full offer).
   const before = await measure(source, candidate, toolDefinitions);
-  // Item 6: a persisted engine-side template failure disables the trigger silently — surface it every
-  // third consecutive failure so "compacting blind" is never invisible (noisy over silent).
-  // The degraded {0,0} measurement makes the trigger unevaluable (0 <= 0 is always true), so compaction
-  // is SKIPPED, not "running on the chunk budget only" — the warning has to say what actually happens,
-  // otherwise it promises a safety net that is not there. Compact-on-blind was deliberately rejected:
-  // with no fill figure every post would look like a full window and re-summarize endlessly.
-  if (shouldWarnMeasureDegraded(source)) {
-    const warn = showStatus
-      ? ctl.createContentBlock({ includeInContext: false, style: { type: "customLabel", label: "Context", color: "orange" } })
-      : undefined;
-    warn?.appendText(
-      "Measurement degraded — compaction is DISABLED until measurement recovers (context fill unknown; an overflow would still be reported)."
-    );
-    console.log("[CtxZipper][diag] measure() has failed consecutively; trigger heuristic disabled until it recovers.");
+  // A raw/legacy {0,0}, available:false, or any non-finite figure means UNKNOWN, never an empty
+  // context. Fail closed for both automatic and forced passes instead of trusting raw used/limit gates.
+  if (!isMeasurementAvailable(before)) {
+    const text = "Compaction skipped — measurement unavailable or invalid; sending the original history without compaction.";
+    ctl.debug(text, before);
+    console.log("[CtxZipper][diag] " + text);
+    if (mode === "reply" && showStatus) {
+      const warn = ctl.createContentBlock({
+        includeInContext: false,
+        style: { type: "customLabel", label: "Context", color: "orange" },
+      });
+      warn.appendText(text);
+    }
+    return {
+      chat: history,
+      ctx: undefined,
+      outcome: forced({ compacted: false, skipped: "measurement-unavailable" }),
+    };
   }
   // Accurate-count part 2: schema-blind streak — the template refused the tool definitions and the
   // figure under-reports what is really sent. Same cadence doctrine as the failure warning above:
@@ -573,7 +591,7 @@ async function prepareChat(
   // command IS the decision to compact now, so the economy gate yields to explicit intent. The
   // empty-delta guard below still holds (that one is a correctness invariant — re-summarizing nothing
   // is the self-merge bug); the delta floor does not, since the user explicitly asked for this pass.
-  if (mode !== "force" && before.used <= before.limit * triggerPercent) {
+  if (mode !== "force" && isMeasurementAvailable(before) && before.used <= before.limit * triggerPercent) {
     return { chat: candidate, ctx: before };
   }
 
@@ -583,14 +601,14 @@ async function prepareChat(
   // (#compact #compress), overflow recovery and a breached window (used >= limit) are never blocked. The WeakMap memo
   // remembers a futile window per engine handle, so an unchanged window on a later turn skips
   // without re-deriving anything. Inert unless boostMode is on - with it off this code never runs.
-  if (boostMode && mode !== "force" && before.used < before.limit) { // breach: run as recovery, never skip
+  if (boostMode && mode !== "force" && isMeasurementAvailable(before) && before.used < before.limit) { // breach: run as recovery, never skip
     if (isBoostFutilityMemoized(source, before) || isFutileUnderBoost(before, MIN_SUMMARY_RESERVE)) {
       markBoostFutility(source, before);
       ctl.debug(
         `Compaction skipped: boost futility guard - fixed portion ${before.used}/${before.limit} leaves ` +
           `less than ${MIN_SUMMARY_RESERVE} tokens of room for a summary.`,
       );
-      console.error(
+      diagWarn(
         "[CtxZipper][diag][WARN] Compaction SKIPPED (boost futility guard): used=" +
           before.used + "/" + before.limit + " reserve=" + MIN_SUMMARY_RESERVE,
       );
@@ -599,7 +617,7 @@ async function prepareChat(
   }
 
   const splitIndex = await findSplitIndex(messages, systemCount, keepRecentTokens, message =>
-    cachedCount(source, renderTranscript([message])),
+    cachedCount(source, renderTranscriptForAccounting([message])),
   );
   if (splitIndex < 0) {
     // Nothing can be cut without orphaning a tool exchange; let the backend deal with it.
@@ -632,7 +650,7 @@ async function prepareChat(
   let deltaTokens = 0;
   for (let start = 0; start < deltaMessages.length; start += 8) {
     const batch = deltaMessages.slice(start, start + 8);
-    const sizes = await Promise.all(batch.map(message => cachedCount(source, renderTranscript([message]))));
+    const sizes = await Promise.all(batch.map(message => cachedCount(source, renderTranscriptForAccounting([message]))));
     for (const size of sizes) {
       deltaTokens += size;
     }
@@ -694,7 +712,7 @@ async function prepareChat(
     // messages are empty or offload pointers whose content already lives in the vault.
     const toCompact = messages.slice(baseIndex, splitIndex);
     let summaryInput = toCompact;
-    if (config.get<boolean>("stagedCompaction") && toCompact.length > 0) {
+    if (configBoolean(config.get<unknown>("stagedCompaction"), true) && toCompact.length > 0) {
       const pruned = pruneForSummary(toCompact);
       console.log(
         `[CtxZipper][P3b] S1 prune: kept=${pruned.kept.length}/${toCompact.length}, dropped=${pruned.droppedCount}`,
@@ -721,8 +739,10 @@ async function prepareChat(
       renderAnnounce();
       result = await summarize(source, summaryInput, {
         signal: ctl.abortSignal,
-        cache: createCache(vaultPath),
-        chunkTokens: config.get<number>("chunkTokens"),
+        cache: modelLabel(source) === "unknown"
+          ? createMemoryCache()
+          : createCache(vaultPath, `${key}\0${modelLabel(source)}`),
+        chunkTokens: configNumber(config.get<unknown>("chunkTokens"), 16000, 2000, 32000, true),
         priorSummary,
         boostMode,
         onProgress: text => { progressText = text; renderAnnounce(); },
@@ -736,68 +756,78 @@ async function prepareChat(
     // the ORIGINAL compacted messages either way — consolidation compresses the summary, never the record.
     const summary = await consolidateState(source, mergedSummary, {
       signal: ctl.abortSignal,
-      budgetTokens: config.get<number>("foldSummaryTokens"),
+      budgetTokens: configNumber(config.get<unknown>("foldSummaryTokens"), 12000, 4000, 32000, true),
       boostMode,
     });
 
+    // Use the same window and attachment sections as the pre-compaction candidate. windowMessages
+    // omitted page-in results and sheets.section omitted attachment facts, so the post-compaction
+    // request could silently differ from the request that was measured and approved.
+    candidate = buildChat(history, preparedWindow, systemCount, {
+      memoryNote: note,
+      pinnedSection,
+      ...(sheets.section !== undefined ? { attachmentSheets: sheets.section } : {}),
+      splitIndex,
+      summary,
+    });
+    // Same schema payload as the `before` figure. Validate the marker as well as the numbers before
+    // any durable split claim; an unavailable post-measurement returns the ORIGINAL history.
+    const after = await measure(source, candidate, toolDefinitions);
+    if (!isMeasurementAvailable(after)) {
+      const text = "Compaction skipped — measurement unavailable or invalid; sending the original history without compaction.";
+      ctl.debug(text, after);
+      console.log("[CtxZipper][diag] " + text);
+      announce?.setStyle({ type: "customLabel", label: "Context", color: "red" });
+      announce?.replaceText(text);
+      return {
+        chat: history,
+        ctx: undefined,
+        outcome: forced({ compacted: false, skipped: "measurement-unavailable" }),
+      };
+    }
+    const reused = result.chunksTotal - result.chunksSummarized;
+
+    // INVARIANT — appendMessages must succeed and remain unpaused before archive(), the state note,
+    // or saveRecord() claims the split. The fallback store is used even without a configured vault.
+    const stored = await appendMessages(storePath(vaultPath, key), key, toCompact, baseIndex);
+    const storePaused = stored.ok && stored.paused === true;
+    if (!stored.ok || storePaused) {
+      const skipped = storePaused ? "archive-paused" : "archive-failed";
+      const text = storePaused
+        ? "Compaction skipped — archive is paused at its size cap; sending the original history without compaction."
+        : "Compaction skipped — archive append failed; sending the original history without compaction.";
+      ctl.debug(text, stored);
+      console.log(
+        storePaused
+          ? `[CtxZipper][diag] Retention: archive paused for ${key} at the ${Math.round(MAX_STORE_BYTES / (1024 * 1024))}-MiB cap`
+          : "[CtxZipper][diag] Archive store DEGRADED: " + (stored.reason ?? "unknown"),
+      );
+      announce?.setStyle({ type: "customLabel", label: "Context", color: "red" });
+      announce?.replaceText(text);
+      return {
+        chat: history,
+        ctx: undefined,
+        outcome: forced({ compacted: false, skipped, tokensBefore: before.used }),
+      };
+    }
+
+    // Only after the durable append: preserve the archive-before-state ordering, then advance the
+    // record's splitIndex so the next pass resumes from this cut.
     let archivedTo: string | undefined;
-    // P4a observability: remember the transcript's byte size so the status line can name it. Read
-    // before the await boundary below; `archive` returns the sum it just wrote — no re-stat, no TOCTOU.
     let archivedBytes = 0;
     if (archiving) {
       const written = await archive(vaultPath, folder, summary, toCompact);
       archivedTo = written.stateFile;
       archivedBytes = written.bytesWritten;
     }
-
-    // INVARIANT — the verbatim log must exist before state claims it does. saveRecord below advances
-    // splitIndex, i.e. marks these messages "already compacted"; a crash between the two would leave a
-    // conversation whose original wording reached no durable copy at all. So the store append runs first,
-    // and its failure is reported rather than thrown: losing the log costs reversibility, but it must
-    // never cost the user their reply (same best-effort rule as saveRecord's disk write).
-    let storeDegraded = false;
-    // P4b retention pause: once a conversation's verbatim log reaches the per-store cap, archiving for
-    // this chat pauses until records age out below it. Not an error — but never silent either: the flag
-    // rides into the status line so "archive paused" is visible in-chat.
-    let storePaused = false;
-    if (archiving) {
-      const stored = await appendMessages(storePath(vaultPath, key), key, toCompact, baseIndex);
-      storeDegraded = !stored.ok;
-      // A capped file still returns ok:true — it was an intentional pause, not a degradation.
-      storePaused = stored.paused === true && stored.ok;
-      if (storeDegraded) {
-        console.log("[CtxZipper][diag] Archive store DEGRADED: " + (stored.reason ?? "unknown"));
-      } else if (storePaused) {
-        console.log(`[CtxZipper][diag] Retention: archive paused for ${key} at the ${Math.round(MAX_STORE_BYTES / (1024 * 1024))}-MiB cap`);
-      }
-    }
-
-    // Remembered either way — with the ADVANCED split index — so the next message starts from this
-    // cut instead of re-walking everything that was already summarized.
     await saveRecord(vaultPath, key, {
       splitIndex,
       summary,
       compactedAt: new Date().toISOString(),
     });
 
-    // windowMessages again — same length and order as `messages`, so the split index still lines up;
-    // only oversized tool results inside the kept tail arrive as pointers instead of raw bytes.
-    candidate = buildChat(history, windowMessages, systemCount, {
-      memoryNote: note,
-      pinnedSection,
-      splitIndex,
-      summary,
-    });
-    // Same schema payload as the `before` figure: the post-compaction number IS what gets sent this
-    // round, schemas included where the template accepts them (honest footer + toolBudget headroom).
-    const after = await measure(source, candidate, toolDefinitions);
-    const reused = result.chunksTotal - result.chunksSummarized;
-
-    // Rolling cost accounting - one durable JSONL
-    // line per actual fire — model, window fill before/after, trigger share, message/chunk spend — so the
-    // fixed guesses (triggerPercent, DELTA_TOKEN_FLOOR) can be calibrated from evidence instead of feel.
-    // Best-effort by contract: a failing disk never costs the user their reply. Placed BEFORE both return
-    // paths below so "compacted but still too big" outcomes are recorded exactly like successful ones.
+    // Rolling cost accounting - one durable JSONL line per actual fire. Best-effort by contract:
+    // a failing disk never costs the user their reply.
     await logCompactionOutcome(vaultPath, {
       at: new Date().toISOString(),
       key,
@@ -825,7 +855,7 @@ async function prepareChat(
     // Compacting is pointless if the result still does not fit, and saying "compacted" while the
     // prediction is about to die of overflow is worse than pointless. The tail is the only thing
     // that can still be too big — everything before it is now a summary.
-    if (after.used >= after.limit) {
+    if (isMeasurementAvailable(after) && after.used >= after.limit) {
       announce?.setStyle({ type: "customLabel", label: "Context", color: "red" });
       announce?.replaceText(
         `Compacted to ${after.used} tokens, which still exceeds the ${after.limit} the model ` +
@@ -857,13 +887,7 @@ async function prepareChat(
         // window before summarizing"), so they join it instead of becoming a second number to find.
         (offloaded.stats.offloaded > 0
           ? ` · offloaded ${offloaded.stats.offloaded} tool result${offloaded.stats.offloaded === 1 ? "" : "s"} (~${Math.round(offloaded.stats.savedBytes / 1024)} KiB)`
-          : "") +
-        // P4b: a capped store pauses archiving instead of degrading — report it as its own, visible state.
-        (storePaused
-          ? ` · archive paused at the ${Math.round(MAX_STORE_BYTES / (1024 * 1024))}-MiB cap`
-          : storeDegraded
-            ? " · archive degraded"
-            : ""),
+          : ""),
     );
     // The post-compaction measurement is what the model actually receives — that is the number the
     // footer should show, not the pre-compaction prompt.
@@ -904,7 +928,7 @@ async function emitCommandReply(
   replyTag: string,
 ): Promise<void> {
   const config = ctl.getGlobalPluginConfig(configSchematics);
-  const vaultPath = config.get<string>("vaultPath").trim();
+  const vaultPath = configString(config.get<unknown>("vaultPath")).trim();
   const block = ctl.createContentBlock({
     includeInContext: false,
     style: { type: "customLabel", label: "Context", color: "blue" },
@@ -974,6 +998,9 @@ async function runPrediction(
   // duplicate reply to the same message, which reads as a glitch rather than a recovery.
   let emitted = false;
   let fragCount = 0;
+  // Round/message/tool activity also forbids a retry: an empty-looking SDK round may still have
+  // mutated tool cards or the SDK's internal message stream even when no text reached the screen.
+  let attemptActivity = false;
   let nonTextFragSamples: string[] = [];
   // One tracker across all rounds of this reply: tool executions between rounds show up as gaps
   // larger than the active threshold and are excluded from the speed denominator, so "gen" is the
@@ -1007,6 +1034,7 @@ async function runPrediction(
   const actOptions: ActOptsPort = {
     signal: ctl.abortSignal,
     onRoundStart: () => {
+      attemptActivity = true;
       console.log("[CtxZipper][diag] act.onRoundStart");
       // P4 mitigation one-shot: past the threshold this reply is marathon-shaped — window growth from here
       // rides to the next message boundary before compaction, so logs must be able to say so exactly once.
@@ -1054,6 +1082,7 @@ async function runPrediction(
       }
     },
     onMessage: message => {
+      attemptActivity = true;
       const diagTreqs = message.getToolCallRequests();
       const diagTres = message.getToolCallResults();
       console.log("[CtxZipper][diag] act.onMessage fired role=" + (message.getRole ? String(message.getRole()) : "?") + " toolReqs=" + diagTreqs.length + (diagTreqs.length ? " names=[" + diagTreqs.slice(0, 4).map(r => r.name).join(",") + "]" : "") + " toolResults=" + diagTres.length);
@@ -1117,34 +1146,54 @@ async function runPrediction(
   // dropped socket becomes the SDK's logged "Generation failed". One guarded retry covers the
   // transient case — first attempt died before anything reached the screen and nobody cancelled. A
   // second failure is no longer transient; visible output makes a retry a duplication (see emitted).
+  // Each attempt gets its own signal linked to the host cancellation. The failed attempt is aborted
+  // before retry, and every listener is disposed at the attempt boundary.
+  const runActAttempt = async (): Promise<void> => {
+    const attempt = linkedAttemptSignal(ctl.abortSignal);
+    try {
+      if (ctl.abortSignal.aborted) throw toAbortError(ctl.abortSignal);
+      // Boundary cast: the SDK's act() demands its own Tool[] (a union that includes the
+      // non-exported RemoteTool). The port shape is the structural minimum every real tool satisfies.
+      await source.act(chat, tools as unknown as Parameters<typeof source.act>[1], {
+        ...actOptions,
+        signal: attempt.signal,
+      });
+    } catch (error) {
+      // Abort the failed attempt itself before the outer handler decides whether a retry is safe.
+      attempt.abort();
+      throw error;
+    } finally {
+      attempt.dispose();
+    }
+  };
+
   try {
-    // Boundary cast: the SDK's act() demands its own Tool[] (a union that includes the
-    // non-exported RemoteTool). The port shape is the structural minimum every real tool
-    // satisfies, so the cast is audited rather than accidental — see sdkPort.ts ToolPort.
-    await source.act(chat, tools as unknown as Parameters<typeof source.act>[1], actOptions);
+    await runActAttempt();
   } catch (error) {
     if (ctl.abortSignal.aborted) throw toAbortError(ctl.abortSignal);
 
     const name = error instanceof Error ? error.name : "";
     const message = error instanceof Error ? error.message : String(error);
-    // frags = how many prediction fragments had already arrived when the connection died — 0 means a
-    // clean pre-first-token drop (retry candidate), anything higher narrows where it broke.
-    console.log("[CtxZipper][diag] act FAILED: name=" + name + " msg=" + String(message).slice(0, 300) + " emitted=" + String(emitted) + " frags=" + fragCount);
+    console.log("[CtxZipper][diag] act FAILED: name=" + name + " msg=" + String(message).slice(0, 300) + " emitted=" + String(emitted) + " frags=" + fragCount + " activity=" + String(attemptActivity));
 
-    if (emitted || isOverflowError(error)) {
-      // Visible output makes a retry duplication; an overflow will simply overflow again. Hand both
-      // to handlePredictionLoop, which phrases each case for the user.
+    if (
+      attemptActivity ||
+      fragCount > 0 ||
+      emitted ||
+      name === "AbortError" ||
+      message === "Operation aborted" ||
+      isOverflowError(error)
+    ) {
+      // Visible output, any round/message/tool activity, cancellation, and overflow all make a retry
+      // unsafe or pointless. The outer handler owns cancellation and user-facing error phrasing.
       throw error;
     }
 
     ctl.debug("Connection dropped before anything was shown — retrying once:", message);
     console.log("[CtxZipper][diag] act RETRY (1/1) after: " + String(message).slice(0, 300));
-    // Brief pause: a host wobble that drops the socket usually needs a moment to settle, and acting
-    // immediately would just hit it again while it is still down.
-    await new Promise(resolve => setTimeout(resolve, 750));
+    await waitForRetry(ctl.abortSignal, 750);
     // The first attempt may have opened tool-status cards before the drop. Close them out and forget
-    // them so the retry starts from clean card state instead of leaving orphaned "callingTool" cards
-    // that never receive a result.
+    // them so the retry starts from clean card state instead of leaving orphaned "callingTool" cards.
     for (const pending of toolStatuses.values()) {
       try {
         pending.status.addWarning("Connection dropped before the tool result arrived — retrying the reply.");
@@ -1154,19 +1203,16 @@ async function runPrediction(
     }
     toolStatuses.clear();
     try {
-      // Same audited boundary cast as the first attempt above (see ToolPort note).
-      await source.act(chat, tools as unknown as Parameters<typeof source.act>[1], actOptions);
+      await runActAttempt();
     } catch (retryError) {
       if (ctl.abortSignal.aborted) throw toAbortError(ctl.abortSignal);
-      const retryMessage = retryError instanceof Error ? retryError.message : String(retryError);
-      console.log("[CtxZipper][diag] act RETRY FAILED: " + String(retryMessage).slice(0, 300));
-      ctl.createStatus({
-        status: "error",
-        text:
-          "The model connection dropped twice in a row before this reply could start — it never " +
-          "reached the model. Check that LM Studio is running and try sending again.",
-      });
-      return;
+      console.log(
+        "[CtxZipper][diag] act RETRY FAILED: " +
+          String(retryError instanceof Error ? retryError.message : String(retryError)).slice(0, 300),
+      );
+      // Do not swallow a second failure here: the existing outer error handling phrases it and owns
+      // session disposal. In particular, abnormal cancellation must remain an AbortError.
+      throw retryError;
     }
   }
 
@@ -1213,6 +1259,37 @@ function isOverflowError(error: unknown): boolean {
 }
 
 /**
+ * A tool-call arguments string cut off mid-JSON by the SDK's streaming
+ * parser. The previous taxonomy only recognised `SyntaxError` by class
+ * or name, but the SDK also re-wraps this failure as a plain `Error`
+ * (name=Error) carrying only the parser's message — live 26.12 01:22:45,
+ * `Expected ',' or '}' after property value in JSON at position 50`, with
+ * the truncated arguments on `rawContent`. That shape matched no branch
+ * and fell through to `throw error`, so the host logged a raw
+ * `Generation failed. ToolCallRequestError` for what is a routine
+ * truncation. Match the parser's message shapes and an unparseable
+ * `rawContent`, walking a bounded `cause` chain for re-wrapped errors.
+ */
+const JSON_PARSE_MESSAGE_RE =
+  /in JSON at position|Unexpected end of JSON input|Unexpected token .* in JSON|Unterminated string in JSON|Expected ',' or '}' after property value|Expected ':' after property name|Expected property name enclosed in double quotes/i;
+
+function isJsonParseError(error: unknown, depth = 0): boolean {
+  if (depth > 5 || error === null || typeof error !== "object") return false;
+  if (error instanceof SyntaxError) return true;
+  const candidate = error as { name?: unknown; message?: unknown; rawContent?: unknown; cause?: unknown };
+  if (candidate.name === "SyntaxError") return true;
+  if (typeof candidate.message === "string" && JSON_PARSE_MESSAGE_RE.test(candidate.message)) return true;
+  if (typeof candidate.rawContent === "string" && candidate.rawContent.trim() !== "") {
+    try {
+      JSON.parse(candidate.rawContent);
+    } catch {
+      return true;
+    }
+  }
+  return isJsonParseError(candidate.cause, depth + 1);
+}
+
+/**
  * The undici Fetch.terminate surface: a predict request killed underneath the loop
  * (engine fault, channel error) comes back as a bare "terminated" — name Error or
  * TypeError depending on where the SDK re-wraps it, and sometimes inside a boxed,
@@ -1226,6 +1303,45 @@ function isOverflowError(error: unknown): boolean {
 function isTerminatedError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
   return /\bterminated\b/i.test(message);
+}
+
+/** Links one SDK attempt to the host signal without sharing an abort controller across attempts. */
+function linkedAttemptSignal(parent: AbortSignal): {
+  signal: AbortSignal;
+  abort: () => void;
+  dispose: () => void;
+} {
+  const controller = new AbortController();
+  const forward = () => controller.abort(parent.reason);
+  if (parent.aborted) forward();
+  else parent.addEventListener("abort", forward, { once: true });
+  return {
+    signal: controller.signal,
+    abort: () => controller.abort(),
+    dispose: () => parent.removeEventListener("abort", forward),
+  };
+}
+
+/** Retry delay that cannot outlive the host cancellation. */
+async function waitForRetry(signal: AbortSignal, delayMs: number): Promise<void> {
+  if (signal.aborted) throw toAbortError(signal);
+  await new Promise<void>((resolve, reject) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const cleanup = () => {
+      if (timer !== undefined) clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+    };
+    const onAbort = () => {
+      cleanup();
+      reject(toAbortError(signal));
+    };
+    timer = setTimeout(() => {
+      cleanup();
+      resolve();
+    }, delayMs);
+    signal.addEventListener("abort", onAbort, { once: true });
+    if (signal.aborted) onAbort();
+  });
 }
 
 /**
@@ -1253,11 +1369,11 @@ function emitStatsFooter(
   gen: GenStats,
 ): void {
   try {
-    if (!ctl.getGlobalPluginConfig(configSchematics).get("showStats")) return;
+    if (!configBoolean(ctl.getGlobalPluginConfig(configSchematics).get<unknown>("showStats"), true)) return;
 
     const parts: Array<string> = [];
     let pct: number | undefined;
-    if (ctx !== undefined && ctx.limit > 0) {
+    if (ctx !== undefined && isMeasurementAvailable(ctx)) {
       pct = Math.min(1, ctx.used / ctx.limit);
       // Tight form "8.5k/32k (27%)": one part per metric, parentheses keep the derived value with
       // its source so a single separator style (" · ") can join everything evenly.
@@ -1379,13 +1495,13 @@ async function announceUpdateOnce(ctl: LoopHandlerControllerPort, vaultPath: str
   try {
     const status = await getUpdateStatus(vaultPath);
     if (status === null) return; // quiet: fresh cache, same/older, or any degradation
-    if (!claimAnnouncement(vaultPath, status.version)) return; // already told this version
+    if (!(await claimAnnouncement(vaultPath, status.version))) return; // already told this version
     ctl.createStatus({
       status: "done",
       text: `📦 ctx-zipper ${status.version} is available (installed ${LOCAL_VERSION}) — update via LM Studio → Extensions, or ${status.url}`,
     });
     console.log(`[CtxZipper][UPDATE-CHECK] Update notice posted: ${status.version} (installed ${LOCAL_VERSION})`);
   } catch (err) {
-    console.warn("[CtxZipper][UPDATE-CHECK] Notice failed (non-fatal):", err instanceof Error ? err.message : String(err));
+    diag("[CtxZipper][UPDATE-CHECK] Notice failed (non-fatal):", err instanceof Error ? err.message : String(err));
   }
 }

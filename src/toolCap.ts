@@ -15,9 +15,6 @@ import { safeSlice } from "./textSafety";
 /** Deliberately coarse: a real per-call token count would cost more than it saves. */
 const CHARS_PER_TOKEN = 4;
 
-/** Strings shorter than this are assumed to be structure — type tags, names, paths — and pass through untouched. */
-const STRUCTURAL_STRING_MAX = 200;
-
 function notice(kept: number, total: number): string {
   if (kept === 0) {
     return (
@@ -34,75 +31,121 @@ function notice(kept: number, total: number): string {
 }
 
 /** Cuts one string to the budget and appends an honest notice about what was lost.
- *  The cut itself is surrogate-safe: an emoji straddling the boundary loses both halves rather than
- *  shipping a dangling one that would kill the engine's JSON parser downstream (see textSafety). */
+ *  The notice is part of the allowance: slicing first and appending afterward would exceed the cap. */
 function capText(text: string, maxChars: number): string {
-  if (text.length <= maxChars) return text;
-  const kept = safeSlice(text, maxChars);
-  return kept + notice(kept.length, text.length);
+  const limit = Number.isFinite(maxChars) ? Math.max(0, Math.floor(maxChars)) : 0;
+  if (text.length <= limit) return text;
+  if (limit === 0) return "";
+
+  // Find the longest surrogate-safe prefix whose complete notice also fits. The candidate length is
+  // monotonic for practical purposes; the final serialized check below is the hard guarantee.
+  let best = "";
+  let low = 0;
+  let high = Math.min(limit, text.length);
+  while (low <= high) {
+    const middle = Math.floor((low + high) / 2);
+    const kept = safeSlice(text, middle);
+    const candidate = kept + notice(kept.length, text.length);
+    if (candidate.length <= limit) {
+      best = candidate;
+      low = middle + 1;
+    } else {
+      high = middle - 1;
+    }
+  }
+  if (best !== "") return best;
+  // Very small allowances cannot hold the full explanatory notice. Use a compact notice when it fits;
+  // otherwise return no payload rather than silently shipping an over-budget result.
+  const compact = "[truncated]";
+  return compact.length <= limit ? compact : "";
 }
 
 /**
- * Shrinks the strings inside a value without altering its shape in any way.
- *
- * The shape is not ours to change: an MCP tool result looks like `{ content: [{ type: "text", text }] }`
- * and gets schema-validated on the way back — swapping an oversized object for a truncated JSON
- * rendering of itself puts a string where a structured value belongs, and the call is rejected outright,
- * although the tool worked perfectly. Truncating the text in place is the only variant that stays safe
- * against shapes we do not know.
- *
- * The budget is shared across the whole walk, so a result of many medium-sized strings gets bounded just
- * as hard as one containing a single monster string.
+ * Shrinks every string in a value while charging the shared allowance, including short structural
+ * strings. Container keys and punctuation are checked by the final serialized-size guard; if they
+ * cannot fit with the shape, capResult uses an explicit bounded fallback instead of overshooting.
  */
-function capDeep(value: unknown, budget: { left: number }): unknown {
-  // Strings are the only payload we ration here; everything else either keeps its shape or passes through.
+function capDeep(value: unknown, budget: { left: number }, seen = new Set<object>()): unknown {
   if (typeof value === "string") {
-    // Short strings are schema rather than payload: "text" is a discriminator, "image" an enum member and a
-    // mime type a contract — capping any of these down to the notice would rebuild exactly the bug this walk
-    // exists to prevent. Only genuinely long text earns rationing.
-    if (value.length > STRUCTURAL_STRING_MAX) {
-      const limit = Math.max(0, budget.left);
-      const capped = capText(value, limit);
-      // Account for what is actually returned (kept slice + truncation notice), not the input length:
-      // the notice is injected bytes too, and subtracting only the input under-counts the walk, letting
-      // later strings in the same result overspend the shared budget.
-      budget.left -= capped.length;
-      return capped;
-    }
-    return value;
+    const capped = capText(value, Math.max(0, budget.left));
+    budget.left = Math.max(0, budget.left - capped.length);
+    return capped;
   }
-
-  // Containers: walk one level deeper into each of them. The shape (which keys exist, in which order) must
-  // survive the pass untouched — see the schema-validation note above for why.
-  if (Array.isArray(value)) {
-    const items = value.map(item => capDeep(item, budget));
-    return items;
-  }
-
-  // Plain object: rebuilt entry by entry so that only its string values can shrink along the way.
   if (value !== null && typeof value === "object") {
-    const rebuilt: Record<string, unknown> = {};
-    for (const [key, item] of Object.entries(value)) {
-      rebuilt[key] = capDeep(item, budget);
+    if (seen.has(value)) return "[Circular]";
+    seen.add(value);
+    try {
+      if (Array.isArray(value)) {
+        return value.map(item => capDeep(item, budget, seen));
+      }
+      const rebuilt: Record<string, unknown> = {};
+      for (const [key, item] of Object.entries(value)) {
+        rebuilt[key] = capDeep(item, budget, seen);
+      }
+      return rebuilt;
+    } finally {
+      seen.delete(value);
     }
-    return rebuilt;
   }
-
-  // Everything else — number, boolean, symbol, null — passes through unchanged; there is nothing to cut.
   return value;
 }
 
-export function capResult(result: unknown, maxTokens: number): unknown {
-  return capDeep(result, { left: maxTokens * CHARS_PER_TOKEN });
+function serializedLength(value: unknown): number {
+  // The SDK turns undefined into the literal string "undefined" (nine characters), not a zero-byte result.
+  if (value === undefined) return "undefined".length;
+  try {
+    const serialized = JSON.stringify(value);
+    return serialized === undefined ? Number.MAX_SAFE_INTEGER : serialized.length;
+  } catch {
+    // Cyclic and BigInt results cannot be serialized by the SDK either. They take the bounded fallback.
+    return Number.MAX_SAFE_INTEGER;
+  }
 }
 
-/** Crude token estimate for one result — the same coarse rate as the capping itself. */
-function measureTokens(value: unknown): number {
-  if (value === null || value === undefined) {
-    return 0;
+function normalizeTokenBudget(maxTokens: number): number {
+  return Number.isFinite(maxTokens) && maxTokens > 0 ? Math.floor(maxTokens) : 0;
+}
+
+function tokenBudgetChars(maxTokens: number): number {
+  if (!Number.isFinite(maxTokens) || maxTokens <= 0) return 0;
+  // Preserve positive fractional budgets: flooring tokens first would turn 0.25 tokens into zero chars.
+  return Math.min(Number.MAX_SAFE_INTEGER, Math.floor(maxTokens * CHARS_PER_TOKEN));
+}
+
+export function capResult(result: unknown, maxTokens: number): unknown {
+  const maxChars = tokenBudgetChars(maxTokens);
+  // The SDK has no zero-byte JSON result: undefined becomes "undefined" (nine characters).
+  // At a zero character allowance, use an explicit empty JSON string instead. Its serialized form is
+  // two characters, so this fallback is documented as an unavoidable exception for zero, invalid, or
+  // positive budgets that round down to zero characters — not as a zero-cost result.
+  if (maxChars === 0) return "";
+  let capped: unknown;
+  try {
+    capped = capDeep(result, { left: maxChars });
+  } catch {
+    capped = undefined;
   }
-  const text = typeof value === "string" ? value : JSON.stringify(value) ?? "";
-  return Math.ceil(text.length / CHARS_PER_TOKEN);
+  // undefined is not a serializable result for a positive allowance, even though the SDK can render it.
+  if (capped !== undefined && serializedLength(capped) <= maxChars) return capped;
+
+  // Shape and a hard serialized ceiling can conflict (for example, a tiny budget with long keys).
+  // Use a bounded string fallback, then verify its serialized representation as well.
+  let source: string;
+  try {
+    source = typeof result === "string" ? result : JSON.stringify(result) ?? "";
+  } catch {
+    source = "Unserializable tool result";
+  }
+  const fallback = capText(source, maxChars);
+  if (serializedLength(fallback) <= maxChars) return fallback;
+  // An empty JSON string needs two characters; zero is the shortest JSON value for a one-character
+  // allowance. Both are serializable and bounded, unlike undefined.
+  return maxChars >= 2 ? "" : 0;
+}
+
+/** Crude token estimate for one result, measured on its actual serialized representation. */
+function measureTokens(value: unknown): number {
+  return Math.ceil(serializedLength(value) / CHARS_PER_TOKEN);
 }
 
 export interface ToolCapOpts {
@@ -131,14 +174,17 @@ export function capTools<T extends { implementation: (...args: never[]) => unkno
   opts: ToolCapOpts,
 ): Array<T> {
   let spent = 0;
+  const maxPerResult = normalizeTokenBudget(opts.maxPerResult);
+  const totalBudget = normalizeTokenBudget(opts.budget);
 
   return tools.map(tool => ({
     ...tool,
     implementation: async (...args: Array<unknown>) => {
       // The tool always runs, even if there is nothing left to spend. A call that exists to write a file
       // must still write the file — what we ration is the verbosity of its result, never the action itself.
-      // Capping down to zero hands back the tool's own shape containing only the notice: honest and valid.
-      // Inventing a refusal instead would mean inventing a result shape we do not know.
+      // At a zero allowance capResult returns an explicit empty JSON string. The action still runs; the
+      // fallback has a real serialized size and is charged below. A zero allowance cannot be a zero-byte
+      // SDK result, so this is the documented exception to the shared ceiling.
       // Cast rather than annotation: args is unknown[] (we must accept whatever the SDK hands over), while
       // T["implementation"] expects its own concrete parameter tuple. The runtime call stays untouched — the
       // assertion only tells TypeScript that these opaque arguments are exactly what the tool takes.
@@ -150,12 +196,18 @@ export function capTools<T extends { implementation: (...args: never[]) => unkno
       // read `spent` at entry, so without the reservation every concurrent call sees the same stale
       // stand and each takes the full remaining budget — the shared ceiling gets oversubscribed exactly
       // when the model fires its tools concurrently. The unused remainder is refunded afterwards.
-      const allowance = Math.min(opts.maxPerResult, Math.max(0, opts.budget - spent));
+      const allowance = Math.min(maxPerResult, Math.max(0, totalBudget - spent));
       spent += allowance;
-      const result = await invoke(...args);
-      const bounded = capResult(result, allowance);
-      spent = Math.max(0, spent - allowance + measureTokens(bounded));
-      return bounded;
+      try {
+        const result = await invoke(...args);
+        const bounded = capResult(result, allowance);
+        spent = Math.max(0, spent - allowance + measureTokens(bounded));
+        return bounded;
+      } catch (error) {
+        // A failed invocation did not consume result budget; do not let one error starve later tools.
+        spent = Math.max(0, spent - allowance);
+        throw error;
+      }
     },
   }));
 }

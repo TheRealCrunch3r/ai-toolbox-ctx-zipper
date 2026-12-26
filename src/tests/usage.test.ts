@@ -4,6 +4,7 @@ import * as os from "os";
 import * as path from "path";
 import { buildContextUsageTool, CONTEXT_USAGE_TOOL_NAME } from "../usage";
 import { logCompactionOutcome } from "../compactionLog";
+import { hashOf } from "../compaction";
 
 /** get_context_usage rides rawFunctionTool like zipper_recall; the implementation is what we pin here. */
 type Impl = (p: Record<string, unknown>) => Promise<string>;
@@ -14,6 +15,17 @@ function implOf(vaultPath: string, ctx?: { used: number; limit: number }): Impl 
 
 async function makeVault(): Promise<string> {
   return fs.mkdtemp(path.join(os.tmpdir(), "ctx-zipper-usage-"));
+}
+
+async function writeOffload(vaultPath: string, body: string): Promise<void> {
+  const root = path.join(vaultPath, ".context-zipper-offload");
+  const hash = hashOf(body);
+  await fs.mkdir(root, { recursive: true });
+  await fs.writeFile(
+    path.join(root, `${hash}.txt`),
+    `# Offloaded tool output (content-hash ${hash}, ${Buffer.byteLength(body, "utf8")} bytes)\n# Written by ai-toolbox-ctx-zipper — verbatim, do not edit.\n\n${body}`,
+    "utf8",
+  );
 }
 
 function outcome(at: string, before: number, after: number): Parameters<typeof logCompactionOutcome>[1] {
@@ -65,11 +77,11 @@ describe("get_context_usage figures", () => {
     const empty = await implOf(vaultPath)({});
     expect(empty).toContain("zipper_recall has nothing to search");
 
-    // Two real .txt bodies under the same rulebook offloadRoot resolves (vault configured → vault/.context-zipper-offload).
+    // Only complete, hash-valid bodies are searchable; a corrupt .txt file must not be advertised.
+    await writeOffload(vaultPath, "body one about compiler errors and linker flags");
+    await writeOffload(vaultPath, "body two about quarterly revenue figures");
     const root = path.join(vaultPath, ".context-zipper-offload");
-    await fs.mkdir(root, { recursive: true });
-    await fs.writeFile(path.join(root, "aaaa000000000001.txt"), "body one about compiler errors and linker flags", "utf8");
-    await fs.writeFile(path.join(root, "bbbb000000000002.txt"), "body two about quarterly revenue figures", "utf8");
+    await fs.writeFile(path.join(root, "cccc000000000003.txt"), "not a canonical offload body", "utf8");
 
     const filled = await implOf(vaultPath)({});
     expect(filled).toContain("2 offloaded result(s)");

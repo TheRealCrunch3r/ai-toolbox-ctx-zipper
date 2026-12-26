@@ -1,5 +1,5 @@
 import * as fs from "fs/promises";
-import { withFileLock } from "./fileStore";
+import { withFileLock, writeTextAtomic } from "./fileStore";
 import { stateDir } from "./archive";
 
 /**
@@ -53,14 +53,23 @@ export interface CompactionOutcome {
  */
 export function modelLabel(source: unknown): string {
   if (source === null || typeof source !== "object") return "unknown";
-  const probe = source as { descriptor?: { modelKey?: unknown; id?: unknown }; id?: unknown };
-  const candidate =
-    typeof probe.descriptor?.modelKey === "string" && probe.descriptor.modelKey !== ""
-      ? probe.descriptor.modelKey
-      : typeof probe.id === "string" && probe.id !== ""
-        ? probe.id
-        : "";
-  return candidate || "unknown";
+  const probe = source as {
+    descriptor?: { modelKey?: unknown; id?: unknown };
+    modelKey?: unknown;
+    path?: unknown;
+    identifier?: unknown;
+    id?: unknown;
+  };
+  const candidates = [
+    probe.descriptor?.modelKey,
+    probe.modelKey,
+    probe.path,
+    probe.identifier,
+    probe.descriptor?.id,
+    probe.id,
+  ];
+  const candidate = candidates.find(value => typeof value === "string" && value !== "");
+  return typeof candidate === "string" ? candidate : "unknown";
 }
 
 /** Reads the file's last byte positionally — O(1), used to honour the newline invariant without loading the log. */
@@ -117,7 +126,7 @@ export async function logCompactionOutcome(vaultPath: string, outcome: Compactio
         bytes -= Buffer.byteLength(lines[0] ?? "", "utf8") + 1;
         lines.shift();
       }
-      await fs.writeFile(file, `${lines.join("\n")}\n`, "utf8");
+      await writeTextAtomic(file, `${lines.join("\n")}\n`);
     });
   } catch (error) {
     console.log("[CtxZipper][diag] Compaction log write failed (best-effort, reply unaffected):", error instanceof Error ? error.message : String(error));

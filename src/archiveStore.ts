@@ -2,6 +2,8 @@ import { type ChatMessage } from "@lmstudio/sdk";
 import * as fs from "fs/promises";
 import * as path from "path";
 import { stateDir } from "./archive";
+import { fullMessageText, messageSnapshot } from "./sdkPort";
+import { setBoundedMapEntry, withFileLock, writeJsonAtomic, writeTextAtomic } from "./fileStore";
 
 /**
  * The append-only log of messages that left the model's context, one conversation per file. This is what
@@ -26,6 +28,11 @@ const STORE_VERSION = 1;
  * archiving (surfaced in-chat) instead of degrading into silent data loss. */
 export const MAX_STORE_BYTES = 50 * 1024 * 1024; // 50 MiB per conversation
 
+/** Projected UTF-8 byte size after a write; a rewrite replaces the old file instead of adding to it. */
+function projectedStoreSize(currentSize: number, content: string, rewrite: boolean): number {
+  return (rewrite ? 0 : currentSize) + Buffer.byteLength(content, "utf8");
+}
+
 /** First line of every store file. `type` lets a reader tell the header from records without guessing. */
 interface StoreHeader {
   type: "header";
@@ -35,9 +42,9 @@ interface StoreHeader {
 }
 
 /** One archived message. `seq` orders appends, `index` is the message's position in the live history —
- * both matter for dedup and for reading a stretch back out. Tool traffic rides along as metadata
- * (ids + names), not arguments/results bodies: the verbatim text of every message is already in `text`,
- * and duplicating payloads that can be megabytes would double the store's size for nothing. */
+ * both matter for dedup and for reading a stretch back out. `text` remains the readable text/result
+ * projection; `content` is the versioned canonical snapshot of every SDK part, including request
+ * arguments, result payloads, and file identity/metadata. File bytes themselves require an SDK client. */
 interface StoreRecord {
   type: "record";
   seq: number;
@@ -45,9 +52,53 @@ interface StoreRecord {
   role: string;
   text: string;
   calls?: Array<{ id?: string; name: string }>;
+  contentVersion?: 2;
+  content?: unknown;
 }
 
-type StoreLine = StoreHeader | StoreRecord;
+function isObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function isStoreHeader(value: unknown): value is StoreHeader {
+  return (
+    isObject(value) &&
+    value.type === "header" &&
+    typeof value.version === "number" &&
+    Number.isSafeInteger(value.version) &&
+    typeof value.fingerprint === "string" &&
+    typeof value.createdAt === "string"
+  );
+}
+
+function isStoreRecord(value: unknown): value is StoreRecord {
+  if (!isObject(value)) return false;
+  if (
+    value.type !== "record" ||
+    typeof value.seq !== "number" ||
+    !Number.isSafeInteger(value.seq) ||
+    value.seq < 0 ||
+    typeof value.index !== "number" ||
+    !Number.isSafeInteger(value.index) ||
+    value.index < 0 ||
+    typeof value.role !== "string" ||
+    typeof value.text !== "string"
+  ) {
+    return false;
+  }
+  if (value.calls !== undefined) {
+    const validCalls =
+      Array.isArray(value.calls) &&
+      value.calls.every((call: unknown) => {
+        if (!isObject(call)) return false;
+        return (call.id === undefined || typeof call.id === "string") && typeof call.name === "string";
+      });
+    if (!validCalls) return false;
+  }
+  const hasContent = Object.prototype.hasOwnProperty.call(value, "content");
+  if (value.contentVersion === undefined) return !hasContent;
+  return value.contentVersion === 2 && hasContent;
+}
 
 export interface ArchiveStoreResult {
   /** false only when the file could not be written at all — then compaction continues and the caller
@@ -56,7 +107,7 @@ export interface ArchiveStoreResult {
   file: string;
   appended: number;
   skipped: number;
-  /** True when the store already sits at MAX_STORE_BYTES and nothing was archived this pass —
+  /** True when the store is at MAX_STORE_BYTES or the next write would reach it, and nothing was archived this pass —
    * archiving is paused for this conversation until it ages out below the cap. Not an error, and never
    * surfaced as "archive degraded": the file simply stayed put while the log catches up to reality. */
   paused?: boolean;
@@ -66,13 +117,17 @@ export interface ArchiveStoreResult {
 /** Where one conversation's store lives: beside the vault archive when a vault is configured, otherwise
  * in this plugin's own data area (the same rulebook state records use — see stateDir). */
 export function storePath(vaultPath: string, fingerprintKey: string): string {
+  // Conversation keys become filenames; reject traversal, separators, drive syntax, and empty keys.
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.test(fingerprintKey)) {
+    throw new Error("unsafe archive store key: expected a safe filename");
+  }
   const dir = vaultPath !== "" ? path.join(vaultPath, STORE_DIR_NAME) : stateDir(vaultPath);
   return path.join(dir, `${fingerprintKey}.jsonl`);
 }
 
-/** Reads a store file back into its parts. A line that will not parse ends the scan there: everything
+/** Reads a store file back into its parts. A line that will not parse or has an invalid shape ends the scan there: everything
  * before it was written by completed appends and is good; the tail is either empty (nothing lost) or the
- * remnant of an append killed mid-write — recoverable up to this point, which beats failing wholesale. */
+ * remnant of an append killed mid-write or a malformed record — recoverable up to this point. */
 export async function readStore(
   file: string,
 ): Promise<{ header?: StoreHeader; records: Array<StoreRecord>; truncatedTail: boolean }> {
@@ -91,9 +146,13 @@ export async function readStore(
   for (const line of text.split("\n")) {
     if (line.trim() === "") continue;
     try {
-      const parsed = JSON.parse(line) as StoreLine;
-      if (parsed.type === "header") header = parsed;
-      else records.push(parsed);
+      const parsed: unknown = JSON.parse(line);
+      if (isStoreHeader(parsed)) header = parsed;
+      else if (isStoreRecord(parsed)) records.push(parsed);
+      else {
+        truncatedTail = true;
+        break;
+      }
     } catch {
       truncatedTail = true;
       break;
@@ -104,12 +163,38 @@ export async function readStore(
 
 /** One stored message record: `seq` orders appends, `index` is the message's live-history position. */
 function buildRecord(message: ChatMessage, seq: number, index: number): StoreRecord {
-  const record: StoreRecord = { type: "record", seq, index, role: message.getRole(), text: message.getText() };
+  const snapshot = messageSnapshot(message);
+  const record: StoreRecord = {
+    type: "record",
+    seq,
+    index,
+    role: snapshot.role,
+    text: fullMessageText(message),
+    contentVersion: 2,
+    content: snapshot.content,
+  };
   const calls = message.getToolCallRequests();
   if (calls.length > 0) {
     record.calls = calls.map(call => ({ ...(call.id !== undefined ? { id: call.id } : {}), name: call.name }));
   }
   return record;
+}
+
+function sameMessageContent(a: StoreRecord, b: StoreRecord): boolean {
+  if (a.role !== b.role || a.text !== b.text) return false;
+  const aCalls = a.calls ?? [];
+  const bCalls = b.calls ?? [];
+  const callsMatch =
+    aCalls.length === bCalls.length &&
+    aCalls.every((call, callIndex) => {
+      const other = bCalls[callIndex];
+      return other !== undefined && call.id === other.id && call.name === other.name;
+    });
+  if (!callsMatch) return false;
+  // Legacy records have no complete snapshot. Never use them to suppress a new version: doing so
+  // could hide changed request arguments or attachments that the old record never captured.
+  if (a.contentVersion !== 2 || b.contentVersion !== 2) return false;
+  return JSON.stringify(a.content) === JSON.stringify(b.content);
 }
 
 /**
@@ -122,7 +207,16 @@ function buildRecord(message: ChatMessage, seq: number, index: number): StoreRec
  * above everything stored. Any overlap, a restart (empty memo), or a missing file falls through to the
  * full read — correctness never depends on the memo.
  */
-const watermarks = new Map<string, { lastAppendedIndex: number; lastSeq: number }>();
+interface WatermarkMemo {
+  lastAppendedIndex: number;
+  lastSeq: number;
+  fingerprint: string;
+  storeSize: number;
+  storeMtimeMs: number;
+}
+
+const watermarks = new Map<string, WatermarkMemo>();
+const MAX_WATERMARK_ENTRIES = 512;
 
 /** On-disk twin of the in-memory watermark (P7): the memo dies with the process, so the first append
  * after a restart would otherwise re-read the whole store just to re-derive what the last process
@@ -153,10 +247,14 @@ async function readSidecar(file: string): Promise<WatermarkSidecar | undefined> 
     if (
       parsed.version === STORE_VERSION &&
       typeof parsed.fingerprint === "string" &&
-      Number.isInteger(parsed.lastAppendedIndex) &&
-      Number.isInteger(parsed.lastSeq) &&
-      typeof parsed.storeSize === "number" &&
-      typeof parsed.storeMtimeMs === "number"
+      Number.isSafeInteger(parsed.lastAppendedIndex) &&
+      parsed.lastAppendedIndex >= 0 &&
+      Number.isSafeInteger(parsed.lastSeq) &&
+      parsed.lastSeq >= 0 &&
+      Number.isSafeInteger(parsed.storeSize) &&
+      parsed.storeSize >= 0 &&
+      typeof parsed.storeMtimeMs === "number" &&
+      Number.isFinite(parsed.storeMtimeMs)
     ) {
       return parsed;
     }
@@ -164,6 +262,34 @@ async function readSidecar(file: string): Promise<WatermarkSidecar | undefined> 
     // Missing or unreadable — the full read path is the fallback anyway.
   }
   return undefined;
+}
+
+/**
+ * A sidecar is only a hint. Before it can authorize the scan-free path, re-read the store and require
+ * its compatible header, a readable tail, and maxima exactly equal to the claimed watermark. This
+ * rejects forged/negative watermarks and prevents duplicate sequence numbers after a restart.
+ */
+async function sidecarMatchesStore(
+  file: string,
+  fingerprintKey: string,
+  sidecar: WatermarkSidecar,
+): Promise<boolean> {
+  try {
+    const { header, records, truncatedTail } = await readStore(file);
+    if (truncatedTail || header === undefined || header.version !== STORE_VERSION || header.fingerprint !== fingerprintKey) {
+      return false;
+    }
+    if (records.length === 0) return false;
+    let maxSeq = -1;
+    let maxIndex = -1;
+    for (const record of records) {
+      maxSeq = Math.max(maxSeq, record.seq);
+      maxIndex = Math.max(maxIndex, record.index);
+    }
+    return maxSeq === sidecar.lastSeq && maxIndex === sidecar.lastAppendedIndex;
+  } catch {
+    return false;
+  }
 }
 
 /** Best-effort sidecar write after a completed append: records the file's stat at that moment, so a
@@ -180,9 +306,37 @@ async function writeSidecar(file: string, fingerprintKey: string, lastAppendedIn
       storeSize: stat.size,
       storeMtimeMs: stat.mtimeMs,
     };
-    await fs.writeFile(sidecarPath(file), JSON.stringify(sidecar), "utf8");
+    await writeJsonAtomic(sidecarPath(file), sidecar);
   } catch {
     // Best-effort by design — same rule as everything else in this module.
+  }
+}
+
+/** Refresh the process memo from the file's current stat after a completed write. If the stat cannot
+ * be obtained, drop the memo: the next append must use the full read rather than trust a stale mark. */
+async function updateWatermark(
+  file: string,
+  fingerprintKey: string,
+  lastAppendedIndex: number,
+  lastSeq: number,
+): Promise<void> {
+  try {
+    const stat = await fs.stat(file);
+    setBoundedMapEntry(
+      watermarks,
+      file,
+      {
+        lastAppendedIndex,
+        lastSeq,
+        fingerprint: fingerprintKey,
+        storeSize: stat.size,
+        storeMtimeMs: stat.mtimeMs,
+      },
+      MAX_WATERMARK_ENTRIES,
+    );
+    await writeSidecar(file, fingerprintKey, lastAppendedIndex, lastSeq);
+  } catch {
+    watermarks.delete(file);
   }
 }
 
@@ -198,10 +352,10 @@ export function resetWatermarksForTest(): void {
  * "already compacted" while the log had not caught up yet, a crash in between would silently delete the
  * only verbatim copy of those messages from every recovery path there are.
  *
- * Dedup runs on both keys: a message `index` already in the file is never appended twice (a repeated
- * compaction over overlapping ranges — e.g. after a failed saveRecord retry — converges instead of
- * duplicating), and new records take seq strictly above everything seen, so append order survives even
- * if indices were ever reused across stores.
+ * Dedup runs on index plus message content: an identical replay over overlapping ranges — e.g. after
+ * a failed saveRecord retry — converges instead of duplicating. A different message at an existing
+ * index is appended as a new version so both verbatim versions survive. New records take seq strictly
+ * above everything seen, so append order survives even if indices were ever reused across stores.
  */
 export async function appendMessages(
   file: string,
@@ -211,6 +365,9 @@ export async function appendMessages(
 ): Promise<ArchiveStoreResult> {
   const result: ArchiveStoreResult = { ok: false, file, appended: 0, skipped: 0 };
   try {
+    // The read, append/rewrite, watermark, and sidecar form one transaction. Locking only the final
+    // write would still allow two processes to choose the same sequence numbers or lose an append.
+    await withFileLock(file, async () => {
     await fs.mkdir(path.dirname(file), { recursive: true });
 
     // Retention cap (mirrors the offload store's ceiling): when this conversation's verbatim log has
@@ -230,42 +387,68 @@ export async function appendMessages(
     }
     if (storeSize >= MAX_STORE_BYTES && messages.length > 0) {
       result.paused = true;
-      return { ...result, ok: true };
+      result.ok = true;
+      return;
     }
 
     // Restart adoption (P7): with no in-memory memo yet, the sidecar can hand this process the last
     // process's watermark — but only while the file's stat still matches exactly what the sidecar
-    // recorded. Any drift (another writer, a restore, an edit) leaves the memo unset and the append
-    // falls to the full read below, which is always correct.
+    // recorded. The store is also re-read and its actual seq/index maxima must match before adoption;
+    // any drift or forged mark leaves the memo unset and falls to the full read below.
     if (fileExists && messages.length > 0 && watermarks.get(file) === undefined) {
       const sidecar = await readSidecar(file);
       if (
         sidecar !== undefined &&
         sidecar.fingerprint === fingerprintKey &&
         sidecar.storeSize === storeSize &&
-        sidecar.storeMtimeMs === storeMtimeMs
+        sidecar.storeMtimeMs === storeMtimeMs &&
+        await sidecarMatchesStore(file, fingerprintKey, sidecar)
       ) {
-        watermarks.set(file, { lastAppendedIndex: sidecar.lastAppendedIndex, lastSeq: sidecar.lastSeq });
+        setBoundedMapEntry(
+          watermarks,
+          file,
+          {
+            lastAppendedIndex: sidecar.lastAppendedIndex,
+            lastSeq: sidecar.lastSeq,
+            fingerprint: fingerprintKey,
+            storeSize: sidecar.storeSize,
+            storeMtimeMs: sidecar.storeMtimeMs,
+          },
+          MAX_WATERMARK_ENTRIES,
+        );
       }
     }
 
     // Watermark fast path: no overlap possible and the file's header already proven compatible —
     // append directly, skipping the whole-file read (see the watermark note above for the guarantees).
     const mark = watermarks.get(file);
-    if (fileExists && mark !== undefined && messages.length > 0 && baseIndex > mark.lastAppendedIndex) {
+    if (
+      fileExists &&
+      mark !== undefined &&
+      mark.fingerprint === fingerprintKey &&
+      mark.storeSize === storeSize &&
+      mark.storeMtimeMs === storeMtimeMs &&
+      messages.length > 0 &&
+      baseIndex > mark.lastAppendedIndex
+    ) {
       const fastLines: Array<string> = [];
       for (let offset = 0; offset < messages.length; offset += 1) {
         const message = messages[offset];
         fastLines.push(JSON.stringify(buildRecord(message, mark.lastSeq + 1 + offset, baseIndex + offset)));
       }
+      const content = `${fastLines.join("\n")}\n`;
+      if (projectedStoreSize(storeSize, content, false) >= MAX_STORE_BYTES) {
+        result.paused = true;
+        result.ok = true;
+        return;
+      }
       result.appended = messages.length;
-      await fs.appendFile(file, `${fastLines.join("\n")}\n`, "utf8");
+      await fs.appendFile(file, content, "utf8");
       const nextIndex = baseIndex + messages.length - 1;
       const nextSeq = mark.lastSeq + messages.length;
-      watermarks.set(file, { lastAppendedIndex: nextIndex, lastSeq: nextSeq });
-      await writeSidecar(file, fingerprintKey, nextIndex, nextSeq);
+      await updateWatermark(file, fingerprintKey, nextIndex, nextSeq);
       result.ok = true;
-      return result;
+      return;
     }
 
     let header: StoreHeader | undefined;
@@ -277,16 +460,28 @@ export async function appendMessages(
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
 
-    // A file this store cannot fully vouch for — missing, another version, another fingerprint, or a tail
-    // an append died mid-write on — is rewritten from whatever could be parsed. Appending onto any of those
-    // would strand fresh records behind the remnant, and a line-at-a-time reader stops at exactly that
-    // point: everything after it would be invisible forever.
+    // Never "repair" a non-empty archive by discarding unreadable or foreign bytes. A malformed tail
+    // makes later records unreachable to the line reader, and an incompatible header may belong to a
+    // different conversation. Fail closed and leave the original file byte-for-byte intact; the caller
+    // reports archive-failed instead of claiming that the new messages were preserved.
     const compatible =
       header !== undefined && header.version === STORE_VERSION && header.fingerprint === fingerprintKey;
-    const rewrite = !compatible || truncatedTail;
-
+    if (fileExists && storeSize > 0 && (!compatible || truncatedTail)) {
+      result.reason = truncatedTail
+        ? "archive contains malformed content; manual recovery required; original file preserved"
+        : "archive header is missing, incompatible, or belongs to another fingerprint; original file preserved";
+      return;
+    }
+    // Only a missing or zero-byte file is initialized from scratch. A valid existing store is appended
+    // to; no non-empty incompatible store is ever rewritten here.
+    const rewrite = !fileExists || storeSize === 0;
     const keptRecords = compatible ? records : [];
-    const seenIndexes = new Set(keptRecords.map(record => record.index));
+    const recordsByIndex = new Map<number, Array<StoreRecord>>();
+    for (const record of keptRecords) {
+      const atIndex = recordsByIndex.get(record.index);
+      if (atIndex === undefined) recordsByIndex.set(record.index, [record]);
+      else atIndex.push(record);
+    }
     let nextSeq = keptRecords.reduce((max, record) => Math.max(max, record.seq), 0) + 1;
 
     const lines: Array<string> = [];
@@ -299,10 +494,8 @@ export async function appendMessages(
           createdAt: new Date().toISOString(),
         } satisfies StoreHeader),
       );
-      // The rewrite replaces the file, so every record that survived the parse must be re-serialized
-      // here — dropping them would turn "recoverable up to the corrupt tail" into "everything before
-      // the tail is gone", the silent data loss this store exists to prevent. An incompatible store
-      // keeps nothing (keptRecords is empty), so a foreign file is still discarded wholesale.
+      // This branch is limited to a missing or zero-byte file. Non-empty malformed/foreign files were
+      // rejected above, so no readable or foreign record is discarded by a repair rewrite.
       for (const record of keptRecords) {
         lines.push(JSON.stringify(record));
       }
@@ -317,11 +510,14 @@ export async function appendMessages(
     let highestSeq = nextSeq - 1;
     messages.forEach((message, offset) => {
       const index = baseIndex + offset;
-      if (seenIndexes.has(index)) {
+      const record = buildRecord(message, nextSeq, index);
+      const existing = recordsByIndex.get(index) ?? [];
+      if (existing.some(stored => sameMessageContent(stored, record))) {
         result.skipped += 1;
         return;
       }
-      const record = buildRecord(message, nextSeq, index);
+      existing.push(record);
+      recordsByIndex.set(index, existing);
       nextSeq += 1;
       highestSeq = record.seq;
       lines.push(JSON.stringify(record));
@@ -332,7 +528,15 @@ export async function appendMessages(
 
     if (lines.length > 0) {
       const content = lines.join("\n") + "\n";
-      if (rewrite) await fs.writeFile(file, content, "utf8");
+      // Appends add to the current file; rewrites replace it, so only the new content counts.
+      if (projectedStoreSize(storeSize, content, rewrite) >= MAX_STORE_BYTES) {
+        result.paused = true;
+        result.ok = true;
+        result.appended = 0;
+        result.skipped = 0;
+        return;
+      }
+      if (rewrite) await writeTextAtomic(file, content);
       else await fs.appendFile(file, content, "utf8");
     }
     // Watermark update: every index in the range is now stored (appended or dedup-skipped because it
@@ -340,10 +544,10 @@ export async function appendMessages(
     // the same claim for the next process — written only after the file write succeeded above.
     if (messages.length > 0) {
       const nextIndex = baseIndex + messages.length - 1;
-      watermarks.set(file, { lastAppendedIndex: nextIndex, lastSeq: highestSeq });
-      await writeSidecar(file, fingerprintKey, nextIndex, highestSeq);
+      await updateWatermark(file, fingerprintKey, nextIndex, highestSeq);
     }
     result.ok = true;
+    });
   } catch (error) {
     // Best-effort by design: a read-only profile or full disk must not cost the user their message.
     // The caller surfaces this as "archive degraded" — visible, but survivable.
