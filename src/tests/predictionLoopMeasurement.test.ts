@@ -8,7 +8,7 @@ import type { ChatMessagePort, LoopHandlerControllerPort, ToolPort } from "../sd
 
 // Keep the handler's fire-and-forget update check out of these deterministic tests.
 vi.mock("../updateChecker", () => ({
-  LOCAL_VERSION: "v0.1.9",
+  LOCAL_VERSION: "v0.2.0",
   claimAnnouncement: async () => false,
   getUpdateStatus: async () => null,
 }));

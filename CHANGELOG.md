@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-26
+
+### Fixed
+- Hard tool-result budget enforcement: the truncation notice is now counted toward the budget, charging is per-string, and non-finite values are guarded.
+- Concurrency-safe locked + atomic writes in archiveStore / cache / telemetry / toolOffload.
+- Vault-scoped in-memory stores — no cross-vault contamination — plus stable conversation identity (new `src/conversationIdentity.ts`).
+- UUID-suffixed transcript filenames.
+- Prediction-loop session leak fixed (preparation wrapped in try/finally); post-compaction candidate rebuilt from prepared content incl. attachment sheets.
+- Selection runner raced against timeout/abort; shared ID limit; surrogate progress guard.
+- Compaction split-search keeps the last feasible open index; fallback catch rethrows AbortError.
+- tokenAccounting: per-source cache identity.
+
+### Added
+- New diag module (`src/diag.ts`) — `[INFO]` diagnostics to stdout.
+- 18 new regression test suites — suite now 374 tests / 45 files (was 278/28 at 0.1.9) — mistral5 external audit: 10 high + medium/low findings fixed.
+
+
 ## [0.1.9] - 2026-12-26
 
 ### Fixed
