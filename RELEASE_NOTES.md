@@ -4,6 +4,7 @@ Table view of the version history. The detailed, Keep-a-Changelog-format log liv
 
 | Version | Date | Highlights |
 |---|---|---|
+| **v0.1.9** | 2026-12-26 | Boost Mode bounded-summary retry is now doubled-bound (4800 tokens, never unbounded) with a loud WARN on double truncation; `[INFO]` diagnostics routed to stdout. Gates: 28 files / 278 tests. |
 | **v0.1.8** | 2026-12-23 | Boost Mode (`boostMode`, default off): verbatim batch selection (≤8 excerpt IDs/batch, 15 s timeout, designed fallback) + bounded summary with one unbounded retry — ~2–5× faster compaction, fidelity trade-off on old history; futility guard skips futile pressure passes only. Tool-use session leak on the `#compact`/`#compress`/`#usage` reply path fixed — exactly-one dispose pinned; the host no longer rejects the next `startToolUseSession`. Diagnostics carry explicit `[INFO]`/`[WARN]` tags; `package-lock.json` synced (was stale at 0.1.6). Suite **274/274 across 28 files**; manifest v0.1.8 rev 4; `.VERSION` updated. |
 | **v0.1.7** | 2026-12-23 | Truncated tool-call JSON (`SyntaxError: Unterminated string in JSON…`) phrased as truncation instead of an engine fault — `isTerminatedError`'s substring match hit "terminated" inside "Unterminated" (live 23.12 10:34); word-boundary regex + dedicated `SyntaxError` branch (instanceof-or-name) swallow it with honest wording. Suite **239/239 across 24 files**; manifest v0.1.7 rev 3; `.VERSION` updated. |
 | **v0.1.6** | 2026-12-22 | Update check with one-shot in-chat notice (new `src/updateChecker.ts`: hub `.VERSION`, ≤1 fetch per machine per 24h stamped on every attempt, dual-latched dedupe, corrupt-state tolerance — no dismiss tool needed by construction); surrogate-safe truncation (`safeSlice` across compaction, offload, sheets, toolCap — root cause of the 22.12 generation death: a lone high surrogate rode into countTokens → parse_error.101 → HTTP 400); command prefix `/` → `#` (LM Studio treats a leading `/` specially; near-miss diagnostic logged). Suite **237/237 across 24 files**; manifest v0.1.6; `.VERSION` updated. |
@@ -13,6 +14,11 @@ Table view of the version history. The detailed, Keep-a-Changelog-format log liv
 | **v0.1.2** | 2026-12-05 | Tighter state-document prompts — no process narrative (exploratory steps/dead ends dropped unless they explain a surviving decision or constraint); pinned SDK v1.5.0 contract + deliberate sequential S2 chunk loop as code comments; prompt-structure **contract tests** through the real SDK surface (`Chat.getMessagesArray()`) — eight state sections, final-version-wins, exact identifier reproduction all pinned. Suite 40/40. Manifest synced to `v0.1.2` revision 1 for LMS update detection. |
 | **v0.1.1** | 2026-12-05 | Perf: `toolBudget()` reuses the measurement `prepareChat` already took (one full template pass/turn saved); chunk-boundary detection via order-preserving `Promise.all`. Fix: retention-cap logs derive MiB from `MAX_STORE_BYTES` instead of a hardcoded literal. |
 | **v0.1.0** | — | Initial release: context-window compaction plugin for LM Studio — prediction-loop handler, conversation archive store, settings (`triggerPercent`, `keepRecentTokens`, `chunkTokens`). |
+
+## v0.1.9 release detail (26.12.2026) — everything below ships in this version
+
+- **Boost Mode doubled-bound retry (26.12)** — `src/compaction.ts`: the single retry after `maxPredictedTokensReached` at 2400 tokens now carries `maxTokens: 4800` instead of no bound; a second truncation logs `[CtxZipper][diag][WARN]` instead of silently caching a cut-off summary. `src/config.ts` Boost Mode subtitle updated. Pins in `src/tests/boostReasoning.test.ts` (exact 4800 bound; double-truncation WARN).
+- **`[INFO]` diag to stdout (26.12)** — INFO-level `[CtxZipper][diag]` lines go to stdout so LM Studio no longer paints them as ERROR.
 
 ## v0.1.8 release detail (23.12.2026) — everything below ships in this version
 

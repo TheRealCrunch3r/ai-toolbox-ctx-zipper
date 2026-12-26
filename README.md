@@ -2,14 +2,14 @@
 <b>English</b> · <a href="README.de.md">Deutsch</a> · <a href="README.es.md">Español</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.zh-TW.md">繁體中文</a><br/>
 <h1>Ctx-Zipper — In-Place Context Compaction for Local LLMs in LM Studio</h1><hr/>
 <b>The compaction half of the two-plugin setup.</b> `ai_toolbox` provides the tools (117); this plugin owns the prediction loop and compresses the context <b>in place</b>, so a chat keeps running past the context-limit wall.<br/>Reversible compaction · safe cuts that never split tool pairs · KV-cache-friendly summaries — fully local, no cloud required.
-<br/><a href="#"><img src="https://img.shields.io/badge/version-v0.1.8-2f80ed?style=plastic" alt="version v0.1.8"/></a> <a href="#solo-operation-this-plugin-only"><img src="https://img.shields.io/badge/tools-2%20offered-7c3aed?style=plastic" alt="tools 2 offered — recall + usage ride real sessions"/></a> <a href="#"><img src="https://img.shields.io/badge/tests-274%20green%20%C2%B7%2028%20suites-3fb950?style=plastic" alt="tests 274 green · 28 suites"/></a> <a href="#"><img src="https://img.shields.io/badge/LM%20Studio-plugin-e84393?style=plastic" alt="LM Studio plugin"/></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/TheRealCrunch3r/ai-toolbox-ctx-zipper?style=plastic" alt="license MIT (live-verified from LICENSE)"/></a> <a href="#"><img src="https://img.shields.io/badge/runtime-Node%20%E2%89%A5%2020-83cd29?style=plastic&logo=node.js" alt="runtime Node ≥ 20"/></a><br/>
+<br/><a href="#"><img src="https://img.shields.io/badge/version-v0.1.9-2f80ed?style=plastic" alt="version v0.1.9"/></a> <a href="#solo-operation-this-plugin-only"><img src="https://img.shields.io/badge/tools-2%20offered-7c3aed?style=plastic" alt="tools 2 offered — recall + usage ride real sessions"/></a> <a href="#"><img src="https://img.shields.io/badge/tests-274%20green%20%C2%B7%2028%20suites-3fb950?style=plastic" alt="tests 274 green · 28 suites"/></a> <a href="#"><img src="https://img.shields.io/badge/LM%20Studio-plugin-e84393?style=plastic" alt="LM Studio plugin"/></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/TheRealCrunch3r/ai-toolbox-ctx-zipper?style=plastic" alt="license MIT (live-verified from LICENSE)"/></a> <a href="#"><img src="https://img.shields.io/badge/runtime-Node%20%E2%89%A5%2020-83cd29?style=plastic&logo=node.js" alt="runtime Node ≥ 20"/></a><br/>
 <b>Docs:</b> <a href="DOCUMENTATION.md">Documentation</a> · <a href="QUICK_START.md">Quick Start</a> · <a href="ARCHITECTURE.md">Architecture</a> · <a href="SETTINGS_REFERENCE.md">Settings Reference</a> · <a href="CHANGELOG.md">Changelog</a><br/>
 <a href="CONTRIBUTING.md">Contributing</a> · <a href="SECURITY.md">Security</a> · <a href="GLOSSARY.md">Glossary</a><br/>
 <br>
 <b>🚀 Easy install:</b> <code>npm run install-plugin  (lms dev --install -y)</code> OR copy the <b>dist/</b> folder into your LM Studio plugins directory<br/>
 </div>
 
-`v0.1.8` · `277 tests green (28 files)` · `5 locales` · `MIT` · `Node 20+` · companion of [`ai_toolbox` v1.9.31](https://github.com/TheRealCrunch3r/ai-toolbox)
+`v0.1.9` · `278 tests green (28 files)` · `5 locales` · `MIT` · `Node 20+` · companion of [`ai_toolbox` v1.9.31](https://github.com/TheRealCrunch3r/ai-toolbox)
 
 ## Highlights
 
@@ -91,10 +91,10 @@ npm install
 npx lms dev            :: Dev mode / installation
 npm run typecheck      :: tsc --noEmit
 npm run lint           :: eslint src
-npm test               :: vitest — 28 files / 277 tests green
+npm test               :: vitest — 28 files / 278 tests green
 ```
 
-Gate discipline lives in this repo: typecheck · lint · build · vitest (28 files / 277 tests). The large cross-plugin regression canon stays with ai_toolbox.
+Gate discipline lives in this repo: typecheck · lint · build · vitest (28 files / 278 tests). The large cross-plugin regression canon stays with ai_toolbox.
 
 ## Verification checklist (before "GO for two-plugin operation")
 
@@ -111,4 +111,4 @@ Gate discipline lives in this repo: typecheck · lint · build · vitest (28 fil
 
 ## Release notes
 
-Version history → [RELEASE_NOTES.md](RELEASE_NOTES.md) · detailed log in Keep-a-Changelog format → [CHANGELOG.md](CHANGELOG.md). Latest: **v0.1.8** (23.12) — Boost Mode (`boostMode`, default off) makes compaction on large windows roughly 2–5× faster: old sealed chunks are kept as verbatim excerpt IDs (≤8 per batch, 15 s timeout, designed fallback to summarization) while the recent tail stays summarized, plus a bounded summary (2400 tokens, one unbounded retry) and a futility guard that never skips a breached window — at `used >= limit` compaction runs as recovery instead. The tool-use session leak on the `#compact`/`#compress`/`#usage` reply path is fixed (exactly-one dispose, pinned by tests), so the host no longer rejects the next `startToolUseSession`. Diagnostics now carry explicit `[INFO]`/`[WARN]` tags and `package-lock.json` is synced to 0.1.8. Full detail → CHANGELOG.md.
+Version history → [RELEASE_NOTES.md](RELEASE_NOTES.md) · detailed log in Keep-a-Changelog format → [CHANGELOG.md](CHANGELOG.md). Latest: **v0.1.9** (26.12) — Boost Mode: the bounded-summary retry is now capped at a doubled bound (4,800 tokens) instead of unbounded, with a loud warning if it truncates twice.

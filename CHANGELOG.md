@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.9] - 2026-12-26
+
+### Fixed
+
+- **Boost Mode bounded-summary retry is now doubled-bound, never unbounded** (`src/compaction.ts`): when a boost-mode summary hits `maxPredictedTokensReached` at `BOOST_SUMMARY_MAX_TOKENS = 2400`, the single retry previously ran with no bound, letting a deliberating summarizer generate until context/KV was exhausted. The retry now carries `maxTokens: BOOST_SUMMARY_MAX_TOKENS * 2` (4800). If the retry also truncates, a `[CtxZipper][diag][WARN]` is now logged instead of silently caching a cut-off summary. The `src/config.ts` Boost Mode subtitle and the cache-key comment in `summarize()` are updated to match. Pins: `src/tests/boostReasoning.test.ts` now asserts the retry bound is exactly 4800 (never unbounded) and adds a double-truncation test asserting the WARN is emitted.
+- **`[INFO]` diagnostics are routed to stdout** (`src/compaction.ts`, `src/predictionLoopHandler.ts`): LM Studio paints plugin stderr as ERROR, so INFO-level diag lines previously looked like failures. INFO lines now go to stdout; WARN stays loud.
+
+### Changed
+
+- Suite is now **278 tests / 28 files** (one new double-truncation pin); gates green 26.12.2026: typecheck / lint / build exit 0, vitest 278/28.
+
 ## [0.1.8] - 2026-12-23
 
 ### Added
