@@ -8,7 +8,7 @@
 <b>🚀 Easy install:</b> <code>npm run install-plugin  (lms dev --install -y)</code> OR copy the <b>dist/</b> folder into your LM Studio plugins directory<br/>
 </div>
 
-`v0.2.1` · `380 tests green (45 files)` · `5 locales` · `MIT` · `Node 20+` · companion of [`ai_toolbox` v1.9.31](https://github.com/TheRealCrunch3r/ai-toolbox)
+`v0.2.0` · `374 tests green (45 files)` · `5 locales` · `MIT` · `Node 20+` · companion of [`ai_toolbox` v1.9.31](https://github.com/TheRealCrunch3r/ai-toolbox)
 
 ## Highlights
 
@@ -90,10 +90,10 @@ npm install
 npx lms dev            :: Dev mode / installation
 npm run typecheck      :: tsc --noEmit
 npm run lint           :: eslint src
-npm test               :: vitest — 45 files / 380 tests green
+npm test               :: vitest — 45 files / 374 tests green
 ```
 
-Gate discipline lives in this repo: typecheck · lint · build · vitest (45 files / 380 tests). The large cross-plugin regression canon stays with ai_toolbox.
+Gate discipline lives in this repo: typecheck · lint · build · vitest (45 files / 374 tests). The large cross-plugin regression canon stays with ai_toolbox.
 
 ## Verification checklist (before "GO for two-plugin operation")
 
@@ -110,4 +110,4 @@ Gate discipline lives in this repo: typecheck · lint · build · vitest (45 fil
 
 ## Release notes
 
-Version history → [RELEASE_NOTES.md](RELEASE_NOTES.md) · detailed log in Keep-a-Changelog format → [CHANGELOG.md](CHANGELOG.md). Latest: **v0.2.1** (27.12) — reasoning-leak fix: summarization prefers the SDK reasoning-free channel in all boost modes, linear-time deliberation stripping (no quadratic regex backtracking); suite 380 tests / 45 files green.
+Version history → [RELEASE_NOTES.md](RELEASE_NOTES.md) · detailed log in Keep-a-Changelog format → [CHANGELOG.md](CHANGELOG.md). Latest: **v0.2.0** (26.12) — mistral5 external-audit hardening: hard tool-result budget caps, concurrency-safe locked+atomic writes, vault isolation, prediction-loop leak fix — 374 tests / 45 files green.
