@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { ChatMessage } from "@lmstudio/sdk";
 import { resolveConversationKey } from "../conversationIdentity";
+import { fingerprint } from "../compaction";
 
 function msg(role: "system" | "user" | "assistant", text: string): ChatMessage {
   return {
@@ -13,6 +14,22 @@ function msg(role: "system" | "user" | "assistant", text: string): ChatMessage {
     getToolCallResults: () => [],
   } as unknown as ChatMessage;
 }
+
+describe("relay history fingerprint", () => {
+  it("pins the snapshotVersion 2 SHA-256 prefix shared with ai_toolbox", () => {
+    expect(fingerprint([msg("user", "hello")])).toBe("fd09d117b5bf9bc0");
+  });
+
+  it("matches ai_toolbox for raw SDK text, tool, and file content", () => {
+    const content = [
+      { type: "text", text: "working" },
+      { type: "toolCallResult", toolCallResult: { toolCallId: "call-1", content: "first" } },
+      { type: "file", file: { identifier: "file-1", content: "abc" } },
+    ];
+    const sdkMessage = { getRaw: () => ({ role: "assistant", content }) } as unknown as ChatMessage;
+    expect(fingerprint([sdkMessage])).toBe("35cf8c90f892b41e");
+  });
+});
 
 describe("persistent conversation identity", () => {
   it("keeps append-only chats stable and separates identical openings after divergence", async () => {

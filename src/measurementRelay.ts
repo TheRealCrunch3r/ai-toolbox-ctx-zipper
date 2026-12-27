@@ -23,10 +23,22 @@ import * as fs from "fs/promises";
 import path from "path";
 import { stateDir } from "./archive";
 import type { Measurement } from "./compaction";
-import { writeTextAtomic } from "./fileStore";
+import { withFileLock, writeTextAtomic } from "./fileStore";
 
 /** The stable wire filename both sides pin — rename is a contract break for the installed pair. */
 export const MEASUREMENT_RELAY_FILE = "ai-toolbox-measurement-relay.json";
+
+/**
+ * Optional per-processing-context scope supplied by the installed SDK runtime.
+ * The public controller API has no stable chat id; when this internal field is absent,
+ * the caller uses the canonical history fingerprint instead. A missing/mismatched scope
+ * always makes the consumer fall back to estimation.
+ */
+export function relayProcessingScope(ctl: unknown): string | null {
+  const candidate = ctl as { connector?: { processingContextIdentifier?: unknown } } | null;
+  const id = candidate?.connector?.processingContextIdentifier;
+  return typeof id === "string" && id.trim() !== "" ? `pci:${id}` : null;
+}
 
 /** Test seam (house convention, cf. dataDir.ts setDataDirOverride): null = derive from stateDir(""). */
 let dirOverride: string | undefined;
@@ -43,6 +55,8 @@ const relayDirsReady = new Set<string>();
 export interface MeasurementRelayPayload {
   /** Wire-format version — readers must reject anything other than 1. */
   v: 1;
+  /** Processing-context scope or canonical history fingerprint; readers must match it before consuming. */
+  historyHash: string;
   /** Measured prompt tokens in use for this round (the figure that shaped the request). */
   measuredUsed: number;
   /** Model context window limit the measurement was taken against. */
@@ -72,31 +86,38 @@ export function setMeasurementRelayDirForTests(dir?: string): void {
  * swallowed — a bridge write must never cost the user their reply, and a missing file simply leaves
  * ai_toolbox on its estimation routine (its staleness gate decides what "missing" means).
  */
-export async function writeMeasurementRelay(ctx: Measurement): Promise<void> {
+export async function writeMeasurementRelay(ctx: Measurement, historyHash: string): Promise<void> {
   const file = measurementRelayPath();
   const dir = path.dirname(file);
   try {
-    const payload: MeasurementRelayPayload = {
-      v: 1,
-      measuredUsed: ctx.used,
-      limit: ctx.limit,
-      stampMs: Date.now(),
-      at: new Date().toISOString(),
-    };
-    if (ctx.schema !== undefined) {
-      payload.toolCount = ctx.schema.toolCount;
-      payload.schemaIncluded = ctx.schema.included;
-    }
-    const dirKnown = relayDirsReady.has(dir);
-    if (!dirKnown) {
-      await fs.mkdir(dir, { recursive: true });
-    }
-    await writeTextAtomic(file, JSON.stringify(payload));
-    // Marked ready only after a full write landed; any failure below clears the marking, so a folder
-    // deleted between rounds is recreated on the next one — the mkdir self-healing is preserved.
-    if (!dirKnown) {
-      relayDirsReady.add(dir);
-    }
+    if (historyHash.length === 0) throw new Error("Measurement-relay history scope must not be empty");
+    // Serialize both the in-process queue and other plugin processes sharing this state directory.
+    // The payload is created inside the lock so stamp order and write order cannot diverge.
+    await withFileLock(file, async () => {
+      const stampMs = Date.now();
+      const payload: MeasurementRelayPayload = {
+        v: 1,
+        historyHash,
+        measuredUsed: ctx.used,
+        limit: ctx.limit,
+        stampMs,
+        at: new Date(stampMs).toISOString(),
+      };
+      if (ctx.schema !== undefined) {
+        payload.toolCount = ctx.schema.toolCount;
+        payload.schemaIncluded = ctx.schema.included;
+      }
+      const dirKnown = relayDirsReady.has(dir);
+      if (!dirKnown) {
+        await fs.mkdir(dir, { recursive: true });
+      }
+      await writeTextAtomic(file, JSON.stringify(payload));
+      // Marked ready only after a full write landed; any failure below clears the marking, so a folder
+      // deleted between rounds is recreated on the next one — the mkdir self-healing is preserved.
+      if (!dirKnown) {
+        relayDirsReady.add(dir);
+      }
+    });
   } catch (error) {
     relayDirsReady.delete(dir);
     console.log(

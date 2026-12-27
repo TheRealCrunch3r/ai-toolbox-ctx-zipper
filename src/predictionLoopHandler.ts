@@ -19,7 +19,7 @@ import { resolveConversationKey } from "./conversationIdentity";
 import { buildCompactReport, detectCommand, type CompactionOutcome, type SlashCommand } from "./commands";
 import { ingestPins, renderPinnedSection } from "./pins";
 import { buildZipperRecallTool } from "./recall";
-import { writeMeasurementRelay } from "./measurementRelay";
+import { relayProcessingScope, writeMeasurementRelay } from "./measurementRelay";
 import { buildContextUsageTool, buildUsageReport } from "./usage";
 import { logCompactionOutcome, modelLabel } from "./compactionLog";
 import { extractOffloadHashes, recordTelemetry } from "./telemetry";
@@ -40,6 +40,7 @@ import {
   isMeasurementAvailable,
   markBoostFutility,
   measure,
+  fingerprint,
   memoryNote,
   MIN_SUMMARY_RESERVE,
   pruneForSummary,
@@ -207,11 +208,21 @@ export async function handlePredictionLoop(ctl: LoopHandlerControllerPort) {
     return;
   }
 
-  // Measurement-relay bridge (13.12 owner GO): publish this round's measured figures so companion plugin
-  // ai_toolbox can consume EXACT counts instead of char-density estimates. Fire-and-forget best-effort — a
-  // failed write degrades ai_toolbox to its estimation routine and never touches this loop. The degraded
-  // path (no measurement travels) deliberately writes nothing: the consumer's freshness gate owns staleness.
-  if (prepared.ctx !== undefined) void writeMeasurementRelay(prepared.ctx);
+  // Measurement-relay bridge (13.12 owner GO): publish this round's existing measurement so companion
+  // plugin ai_toolbox can consume EXACT counts instead of char-density estimates. No new measurement is
+  // paid for. The scope is the processing context when available, otherwise the history at the start of
+  // THIS turn; a failed write or mismatched scope degrades ai_toolbox to its estimation routine.
+  if (prepared.ctx !== undefined) {
+    try {
+      const relayScope = relayProcessingScope(ctl) ?? fingerprint(history.getMessagesArray());
+      // Publish before the first tool round: ai_toolbox reads this file synchronously when it builds
+      // the first ctx_footer. A fire-and-forget write could let that footer race the atomic rename.
+      await writeMeasurementRelay(prepared.ctx, relayScope);
+    } catch (error) {
+      // Scoping is best-effort too: a malformed history must not abort the prediction loop.
+      console.warn(`[CtxZipper][diag] measurement-relay scope failed:`, error);
+    }
+  }
 
   const maxToolResultTokens = configNumber(globalConfig.get<unknown>("maxToolResultTokens"), 4000, 500, 32000, true);
   const reservePercent = configNumber(globalConfig.get<unknown>("toolReservePercent"), 25, 5, 50, true);
@@ -410,7 +421,17 @@ async function toolBudget(
   const { used, limit } = measured;
   const share = Math.min(Math.max(reservePercent, 5), 50) / 100;
   const reserve = Math.max(RESERVE_FLOOR_TOKENS, Math.floor(limit * share));
-  return Math.max(0, limit - used - reserve);
+  const budget = Math.max(0, limit - used - reserve);
+  // Diagnostic for the 22%-window marker bug (BUGREPORT-toolcap-marker-at-22pct-window): name every
+  // component of the budget so the next occurrence is attributable without re-deriving it. Pure
+  // logging — no behavior change on any path.
+  console.log(
+    `[CtxZipper][diag] toolBudget: used=${used}/${limit} reserve=${reserve} budget=${budget}` +
+      (measured.schema
+        ? ` schema: ${measured.schema.toolCount} tool(s), included=${measured.schema.included}`
+        : " schema: not counted"),
+  );
+  return budget;
 }
 
 /**
