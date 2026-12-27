@@ -12,6 +12,8 @@ import {
   mergeStates,
   memoryNote,
   pruneForSummary,
+  stripDeliberationPreamble,
+  stripDeliberationTags,
   renderTranscript,
   SUMMARIZER_TRANSCRIPT_VERSION,
   summarize,
@@ -340,6 +342,32 @@ describe("summarize chunk stability", () => {
     const callsAfterSecond = respondMock.mock.calls.length;
     expect(callsAfterSecond).toBe(callsAfterFirst); // cache hit → no extra model call
   });
+
+  it("prefers and caches nonReasoningContent in non-boost mode", async () => {
+    const history = [msg({ role: "user", text: "u1" }), msg({ role: "assistant", text: "a1" })];
+    const cachedValues: Array<string> = [];
+    const cache = {
+      get: vi.fn(async () => undefined),
+      set: vi.fn(async (_key: string, value: string) => {
+        cachedValues.push(value);
+      }),
+    };
+    const engine = {
+      countTokens: vi.fn(async () => 10),
+      getContextLength: vi.fn(async () => 1000),
+      applyPromptTemplate: vi.fn(async (chat: unknown) => chat),
+      respond: vi.fn(async () => ({
+        content: "I should inspect the earlier states before merging.",
+        nonReasoningContent: "## Objective\nclean state",
+        stats: {},
+      })),
+    } as unknown as LLM;
+
+    const result = await summarize(engine, history, { signal, cache, chunkTokens: 25 });
+
+    expect(result.summary).toBe("## Objective\nclean state");
+    expect(cachedValues).toEqual(["## Objective\nclean state"]);
+  });
 });
 
 describe("prompt structure contract", () => {
@@ -478,7 +506,7 @@ describe("renderTranscript honesty marker (item 7)", () => {
     expect(rendered).toContain(`[tool result: ${"e".repeat(1999)} [truncated: 2108 chars total, first 1999 shown`);
     expect(rendered).not.toContain("\ud83e");
   });
-});import { stripDeliberationPreamble } from "../compaction";
+});
 
 describe("stripDeliberationPreamble", () => {
   it("cuts deliberation prose before the first known section heading", () => {
@@ -494,6 +522,17 @@ describe("stripDeliberationPreamble", () => {
   it("keeps text verbatim when no known heading appears", () => {
     const odd = "Wir müssen die Teilzustände zusammenführen. Keine Überschrift vorhanden.";
     expect(stripDeliberationPreamble(odd)).toBe(odd);
+  });
+});
+
+describe("stripDeliberationTags", () => {
+  it("does not let an overlapping opening tag hide a closing tag", () => {
+    expect(stripDeliberationTags("<thinking><thinking foo</thinking>")).toBe("");
+  });
+
+  it("keeps unclosed blocks and removes lone LSEP markers", () => {
+    expect(stripDeliberationTags("<thinking>unclosed")).toBe("<thinking>unclosed");
+    expect(stripDeliberationTags("LM_STUDIO_INTERNAL_LSEP_START")).toBe("");
   });
 });
 

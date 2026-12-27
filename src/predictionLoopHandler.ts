@@ -28,6 +28,7 @@ import { cachedCount } from "./tokenAccounting";
 import { diag, diagWarn } from "./diag";
 import {
   buildChat,
+  cleanPersistedSummary,
   consolidateState,
   countLeadingSystemMessages,
   findSplitIndex,
@@ -532,14 +533,15 @@ async function prepareChat(
     );
   }
 
-  // Reuse the previous compaction verbatim while it still fits: an identical prefix is what lets the
-  // KV cache survive between messages. Re-summarizing every turn would reprocess the whole prompt.
+  // Reuse the previous compaction while it still fits, with legacy deliberation removed at the
+  // injection edge: an identical cleaned prefix is what lets the KV cache survive between messages.
+  // Re-summarizing every turn would reprocess the whole prompt.
   let candidate = buildChat(history, preparedWindow, systemCount, {
     memoryNote: note,
     pinnedSection,
     ...(sheets.section !== undefined ? { attachmentSheets: sheets.section } : {}),
     ...(saved !== undefined && saved.splitIndex < messages.length
-      ? { splitIndex: saved.splitIndex, summary: saved.summary }
+      ? { splitIndex: saved.splitIndex, summary: cleanPersistedSummary(saved.summary) }
       : {}),
   });
 
@@ -731,8 +733,8 @@ async function prepareChat(
     // P2 (perf arc 20.12): the standing summary is handed to summarize and folded with this pass's
     // partials in ONE merge call — the old call-site fold spent a second generation re-densifying a
     // document that was already dense. When S1 leaves nothing to summarize, the standing summary
-    // passes through trimmed: the exact result the old mergeStates call produced for free.
-    const priorSummary = saved !== undefined ? saved.summary.trim() : "";
+    // is cleaned and trimmed: legacy deliberation cannot bypass the fresh-output guards.
+    const priorSummary = saved !== undefined ? cleanPersistedSummary(saved.summary).trim() : "";
     let result: SummarizeResult = { summary: priorSummary, chunksTotal: 0, chunksSummarized: 0 };
     if (summaryInput.length > 0) {
       progressText = "Compacting context…";
@@ -751,8 +753,8 @@ async function prepareChat(
 
     const mergedSummary = result.summary;
     // P3 consolidation (fold budget): the standing summary rides into every later prompt and only ever grows —
-    // past the configured budget one densifying call folds it back down. Below budget this is a free, byte-identical
-    // pass-through costing one token count; unmeasurable sources skip it. The verbatim archive below still receives
+    // past the configured budget one densifying call folds it back down. Below budget an already-clean document is a
+    // free pass-through costing one token count; unmeasurable sources skip it. The verbatim archive below still receives
     // the ORIGINAL compacted messages either way — consolidation compresses the summary, never the record.
     const summary = await consolidateState(source, mergedSummary, {
       signal: ctl.abortSignal,

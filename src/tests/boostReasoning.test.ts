@@ -20,17 +20,29 @@ function promptOf(call: unknown[]): string {
 }
 
 describe("boostMode reasoning best-effort (runPrompt via mergeStates)", () => {
-  it("boost off: inert — no maxTokens bound, no directive, content used", async () => {
+  it("boost off: prefers nonReasoningContent without adding bounds or directive", async () => {
     const respond = vi.fn(async () => ({
       content: "CONTENT",
       nonReasoningContent: "CLEAN",
       stats: {},
     }));
     const out = await mergeStates({ respond } as never, STATES, SIGNAL);
-    expect(out).toBe("CONTENT");
+    expect(out).toBe("CLEAN");
     const opts = (respond.mock.calls[0] as unknown[])[1] as { maxTokens?: number };
     expect(opts.maxTokens).toBeUndefined();
     expect(promptOf(respond.mock.calls[0] as unknown[])).not.toContain("think aloud");
+  });
+
+  it("boost on: missing nonReasoningContent falls back to content", async () => {
+    const respond = vi.fn(async () => ({ content: "CONTENT", stats: {} }));
+    const out = await mergeStates({ respond } as never, STATES, SIGNAL, true);
+    expect(out).toBe("CONTENT");
+  });
+
+  it("boost off: blank nonReasoningContent falls back to content", async () => {
+    const respond = vi.fn(async () => ({ content: "CONTENT", nonReasoningContent: "   ", stats: {} }));
+    const out = await mergeStates({ respond } as never, STATES, SIGNAL);
+    expect(out).toBe("CONTENT");
   });
 
   it("boost on: bounds maxTokens and prepends the no-deliberation directive", async () => {

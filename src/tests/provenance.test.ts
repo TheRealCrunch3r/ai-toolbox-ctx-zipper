@@ -140,3 +140,128 @@ describe("P6 aggressive-phrasing audit (override patterns)", () => {
     expect(text).toContain("[system]-shaped PINS ARE NEVER SANITIZED");
   });
 });
+
+describe("persisted summary cleaning", () => {
+  const legacySummary =
+    "I should merge the earlier states.\n<thinking>private plan</thinking>\n## Objective\nKeep this fact.";
+  const cleanSummary = "## Objective\nKeep this fact.";
+
+  it("removes persisted deliberation at buildChat's injection edge", async () => {
+    const { buildChat } = await import("../compaction");
+    const shaped = buildChat(Chat.empty(), [SdkChatMessage.create("user", "hi")], 0, {
+      summary: legacySummary,
+    });
+    const text = shaped.getMessagesArray()[0].getText();
+
+    expect(text).not.toContain("private plan");
+    expect(text).not.toContain("I should merge");
+    expect(text).toContain(cleanSummary);
+  });
+
+  it("cleans a persisted cache hit before returning it as the summary", async () => {
+    const { summarize } = await import("../compaction");
+    const engine = {
+      countTokens: vi.fn(async () => 10),
+      getContextLength: vi.fn(async () => 1000),
+      applyPromptTemplate: vi.fn(async (chat: unknown) => chat),
+      respond: vi.fn(async () => ({ content: "## Objective\nfresh state" })),
+    } as never;
+    const cache = {
+      get: vi.fn(async () => legacySummary),
+      set: vi.fn(async () => undefined),
+      pruneStale: vi.fn(async () => 0),
+    };
+
+    const result = await summarize(engine, [SdkChatMessage.create("user", "hi")] as never, {
+      signal,
+      cache,
+      chunkTokens: 25,
+    });
+
+    expect(result.summary).toBe(cleanSummary);
+  });
+
+  it("cleans a prior summary when there is no new transcript", async () => {
+    const { summarize } = await import("../compaction");
+    const result = await summarize({} as never, [] as never, {
+      signal,
+      cache: { get: vi.fn(), set: vi.fn() },
+      priorSummary: legacySummary,
+    });
+
+    expect(result.summary).toBe(cleanSummary);
+  });
+
+  it("cleans a prior summary before a chunked merge", async () => {
+    const { summarize } = await import("../compaction");
+    const prompts: string[] = [];
+    const engine = {
+      countTokens: vi.fn(async () => 10),
+      getContextLength: vi.fn(async () => 1000),
+      applyPromptTemplate: vi.fn(async (chat: unknown) => chat),
+      respond: vi.fn(async (chat: unknown) => {
+        prompts.push((chat as Chat).getMessagesArray().map(message => message.getText()).join("\n"));
+        return { content: "## Objective\nmerged state" };
+      }),
+    } as never;
+    const cache = {
+      get: vi.fn(async () => "## Objective\ncached state"),
+      set: vi.fn(async () => undefined),
+      pruneStale: vi.fn(async () => 0),
+    };
+
+    const result = await summarize(engine, [SdkChatMessage.create("user", "hi")] as never, {
+      signal,
+      cache,
+      chunkTokens: 25,
+      priorSummary: legacySummary,
+    });
+
+    expect(result.summary).toBe("## Objective\nmerged state");
+    expect(prompts.join("\n")).not.toContain("private plan");
+    expect(prompts.join("\n")).not.toContain("I should merge");
+  });
+
+  it("regenerates a cache entry that is empty after deliberation cleaning", async () => {
+    const { summarize } = await import("../compaction");
+    const freshSummary = "## Objective\nfresh state";
+    const engine = {
+      countTokens: vi.fn(async () => 10),
+      getContextLength: vi.fn(async () => 1000),
+      applyPromptTemplate: vi.fn(async (chat: unknown) => chat),
+      respond: vi.fn(async () => ({ content: freshSummary })),
+    } as never;
+    const cache = {
+      get: vi.fn(async () => "<thinking>only deliberation</thinking>"),
+      set: vi.fn(async () => undefined),
+      pruneStale: vi.fn(async () => 0),
+    };
+
+    const result = await summarize(engine, [SdkChatMessage.create("user", "hi")] as never, {
+      signal,
+      cache,
+      chunkTokens: 25,
+    });
+
+    expect(result.summary).toBe(freshSummary);
+  });
+
+  it("cleans an under-budget persisted state during consolidation", async () => {
+    const { consolidateState } = await import("../compaction");
+    const engine = {
+      countTokens: vi.fn(async () => 1),
+      getContextLength: vi.fn(async () => 1000),
+      applyPromptTemplate: vi.fn(async (chat: unknown) => chat),
+    } as never;
+
+    const result = await consolidateState(engine, legacySummary, { signal, budgetTokens: 100 });
+
+    expect(result).toBe(cleanSummary);
+  });
+
+  it("cleans a single persisted state passed through mergeStates", async () => {
+    const result = await mergeStates({} as never, [legacySummary], signal);
+
+    expect(result).toBe(cleanSummary);
+  });
+});
