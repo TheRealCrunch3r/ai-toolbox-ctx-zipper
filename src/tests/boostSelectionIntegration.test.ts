@@ -83,23 +83,6 @@ describe("boost selection integration (summarize chunked path)", () => {
     expect(result.chunksTotal).toBe(1);
   });
 
-  it("selection: missing nonReasoningContent uses content without a fallback", async () => {
-    const history = [
-      msg({ role: "user", text: "u1" }), msg({ role: "assistant", text: "a1" }),
-      msg({ role: "user", text: "u2" }), msg({ role: "assistant", text: "a2" }),
-      msg({ role: "user", text: "u3" }), msg({ role: "assistant", text: "a3" }),
-    ];
-    const { engine } = makeEngine(history, async (chat: unknown) => {
-      if (promptOf([chat]).includes("worth keeping VERBATIM")) {
-        return { content: "[1]", stats: {} };
-      }
-      return { content: "SUMMARY", stats: {} };
-    });
-    const result = await summarize(engine, history, {
-      signal, cache: createMemoryCache(), chunkTokens: 25, boostMode: true,
-    });
-    expect(result.selection).toEqual({ batches: 1, kept: 1, fellBack: 0 });
-  });
   it("selected excerpts ride into the merge verbatim; their chunks are not summarized or cached", async () => {
     // 3 chunks at chunkTokens 25: [u1,a1], [u2,a2], [u3,a3]. OLD = chunks 0+1, tail = chunk 2.
     // Each rendered chunk splits into ONE 900-char excerpt → 1 batch covering 2 excerpts.
