@@ -40,7 +40,7 @@ import { diag, diagWarn } from "./diag";
 // prompt template itself: either reshapes what a cached entry means, so old entries must be unreachable
 // by construction. Namespacing keys with this version keeps an intentional invalidation from being
 // mistaken for cache rot, and lands it as one clean refill instead of format-mixing inside a merge.
-export const SUMMARIZER_TRANSCRIPT_VERSION = 5; // v5 (12.27): prefer the clean channel and invalidate polluted cached partials
+export const SUMMARIZER_TRANSCRIPT_VERSION = 4; // v4 (12.12): forces one clean cache refill so pre-fix polluted partials can never be replayed via HIT
 const CHUNK_TOKENS = 16_000;
 
 export type TokenSource = TokenSourcePort;
@@ -525,140 +525,20 @@ const SECTION_HEADING_LINES = STATE_SECTIONS.split("\n").map(line => line.trim()
  * appear after a heading - or that make up the whole reply - survive into the cached state document when
  * the SDK did not parse reasoning out (nonReasoningContent empty) and runPrompt falls back to content.
  * The state document rides into every later turn, so leaked deliberation contaminates the context.
- * Paired blocks only: an unclosed open tag is left in place. Lone LSEP markers are delimiters, never
- * document content, and are dropped even without a pair. Tag tokenization is linear-time; closing-tag
- * lookup uses binary search rather than quadratic regex backtracking, including malformed input. LSEP
- * span removal is linear-time too. Idempotent; one diag per call that actually removed something, so the
- * removal is visible in main.log.
+ * Paired blocks only: an unclosed open tag is left in place, and a deliberation-only reply then trips
+ * the empty-output guard in runPrompt instead of being cached. Lone LSEP markers are delimiters, never
+ * document content, and are dropped even without a pair. Idempotent; one diag per call that
+ * actually removed something, so the removal is visible in main.log.
  */
-type ThinkingTagName = "thinking" | "think" | "reasoning";
-type ThinkingTag = {
-  start: number;
-  end: number;
-  name: ThinkingTagName;
-  opening: boolean;
-};
-
-const THINKING_TAG_NAMES: ReadonlyArray<ThinkingTagName> = ["thinking", "think", "reasoning"];
-const WHITESPACE_CHAR_RE = /\s/;
-const LSEP_START = "LM_STUDIO_INTERNAL_LSEP_START";
-const LSEP_END = "LM_STUDIO_INTERNAL_LSEP_END";
+const THINKING_TAG_BLOCK_RE = /<(thinking|think|reasoning)(?:\s[^>]*)?>[\s\S]*?<\/\1\s*>/gi;
+const LSEP_SPAN_RE = /LM_STUDIO_INTERNAL_LSEP_START[\s\S]*?LM_STUDIO_INTERNAL_LSEP_END/g;
 const LSEP_MARKER_RE = /LM_STUDIO_INTERNAL_LSEP_(?:START|END)/g;
 
-function tokenizeThinkingTags(text: string): Array<ThinkingTag> {
-  const tags: Array<ThinkingTag> = [];
-  if (!text.includes("<")) return tags;
-
-  // Lookups make malformed opening tags with attributes constant-time, while still retaining
-  // overlapping candidates that the old global regex could try after a failed match.
-  const nextGreaterThan = new Int32Array(text.length + 1);
-  const nextNonWhitespace = new Int32Array(text.length + 1);
-  nextGreaterThan.fill(-1);
-  nextNonWhitespace.fill(-1);
-  let greaterThan = -1;
-  let nonWhitespace = -1;
-  for (let index = text.length - 1; index >= 0; index -= 1) {
-    const char = text.charAt(index);
-    if (char === ">") greaterThan = index;
-    if (!WHITESPACE_CHAR_RE.test(char)) nonWhitespace = index;
-    nextGreaterThan[index] = greaterThan;
-    nextNonWhitespace[index] = nonWhitespace;
-  }
-
-  let index = 0;
-  while (index < text.length) {
-    const start = text.indexOf("<", index);
-    if (start === -1) break;
-    let cursor = start + 1;
-    let opening = true;
-    if (text.charAt(cursor) === "/") {
-      opening = false;
-      cursor += 1;
-    }
-    let name: ThinkingTagName | undefined;
-    for (const candidate of THINKING_TAG_NAMES) {
-      if (text.slice(cursor, cursor + candidate.length).toLowerCase() === candidate) {
-        name = candidate;
-        break;
-      }
-    }
-    if (name === undefined) {
-      index = start + 1;
-      continue;
-    }
-    cursor += name.length;
-    let end: number | undefined;
-    if (opening) {
-      if (text.charAt(cursor) === ">") {
-        end = cursor + 1;
-      } else if (WHITESPACE_CHAR_RE.test(text.charAt(cursor))) {
-        const greaterThanAt = nextGreaterThan[cursor];
-        if (greaterThanAt !== -1) end = greaterThanAt + 1;
-      }
-    } else {
-      const nonWhitespaceAt = nextNonWhitespace[cursor];
-      if (nonWhitespaceAt !== -1 && text.charAt(nonWhitespaceAt) === ">") end = nonWhitespaceAt + 1;
-    }
-    if (end !== undefined) tags.push({ start, end, name, opening });
-    // Keep scanning inside a tag: a later opening tag can be the next regex candidate after a failure.
-    index = start + 1;
-  }
-  return tags;
-}
-
-function stripThinkingTagBlocks(text: string): string {
-  const tags = tokenizeThinkingTags(text);
-  const closingByName: Record<ThinkingTagName, Array<ThinkingTag>> = {
-    thinking: [],
-    think: [],
-    reasoning: [],
-  };
-  for (const tag of tags) {
-    if (!tag.opening) closingByName[tag.name].push(tag);
-  }
-
-  const nextClosing = (tag: ThinkingTag): ThinkingTag | undefined => {
-    const closing = closingByName[tag.name];
-    let low = 0;
-    let high = closing.length;
-    while (low < high) {
-      const middle = (low + high) >> 1;
-      if (closing[middle].start < tag.end) low = middle + 1;
-      else high = middle;
-    }
-    return closing[low];
-  };
-
-  let stripped = "";
-  let cursor = 0;
-  for (const tag of tags) {
-    if (!tag.opening || tag.start < cursor) continue;
-    const close = nextClosing(tag);
-    if (close === undefined) continue;
-    stripped += text.slice(cursor, tag.start);
-    cursor = close.end;
-  }
-  return stripped + text.slice(cursor);
-}
-
-function stripLsepSpans(text: string): string {
-  let stripped = "";
-  let cursor = 0;
-  let searchFrom = 0;
-  while (searchFrom < text.length) {
-    const start = text.indexOf(LSEP_START, searchFrom);
-    if (start === -1) break;
-    const end = text.indexOf(LSEP_END, start + LSEP_START.length);
-    if (end === -1) break;
-    stripped += text.slice(cursor, start);
-    cursor = end + LSEP_END.length;
-    searchFrom = cursor;
-  }
-  return stripped + text.slice(cursor);
-}
-
 export function stripDeliberationTags(text: string): string {
-  const stripped = stripLsepSpans(stripThinkingTagBlocks(text)).replace(LSEP_MARKER_RE, "");
+  const stripped = text
+    .replace(THINKING_TAG_BLOCK_RE, "")
+    .replace(LSEP_SPAN_RE, "")
+    .replace(LSEP_MARKER_RE, "");
   if (stripped !== text) {
     diag(
       `[CtxZipper][diag] summarizer deliberation tags stripped: ${text.length - stripped.length} chars removed`,
@@ -674,14 +554,14 @@ export function stripDeliberationPreamble(text: string): string {
     if (SECTION_HEADING_LINES.some(heading => candidate.startsWith(heading))) {
       if (index === 0) return text;
       const droppedChars = lines.slice(0, index).join("\n").length;
-      diag(
+      console.log(
         `[CtxZipper][diag] summarizer preamble stripped: ${droppedChars} chars before first section heading`,
       );
       return lines.slice(index).join("\n");
     }
   }
   if (text.length > 0) {
-    diag("[CtxZipper][diag] no known section heading found in summary — kept verbatim, check model output format");
+    console.log("[CtxZipper][diag] no known section heading found in summary — kept verbatim, check model output format");
   }
   return text;
 }
@@ -721,7 +601,7 @@ export function demoteAuthorityLines(text: string): string {
     return `${DEMOTION_QUOTE} ${line.trim()}`;
   });
   if (demoted > 0) {
-    diag(`[CtxZipper][diag] authority demotion: ${demoted} system/role-style line(s) quoted in summary output`);
+    console.log(`[CtxZipper][diag] authority demotion: ${demoted} system/role-style line(s) quoted in summary output`);
   }
   return out.join("\n");
 }
@@ -756,15 +636,14 @@ async function runPrompt(
   // Cleaning is a pure function of one reply, so both the first and the
   // doubled-bound attempts can be cleaned and compared instead of the
   // first attempt being discarded unread on truncation.
-  // Prefer the SDK reasoning-free channel in both boost and normal modes. Missing or blank
-  // values fall back to content; never call trim() on an absent runtime field.
   const cleanSummarizerOutput = (candidate: {
     content: string;
-    nonReasoningContent?: string;
+    nonReasoningContent: string;
   }): string => {
-    const nonReasoningContent =
-      typeof candidate.nonReasoningContent === "string" ? candidate.nonReasoningContent : "";
-    const raw = nonReasoningContent.trim() !== "" ? nonReasoningContent : candidate.content;
+    const raw =
+      boostMode && candidate.nonReasoningContent.trim() !== ""
+        ? candidate.nonReasoningContent
+        : candidate.content;
     const text = stripDeliberationTags(raw).trim();
     // An empty summarizer output is a FAILURE, not a result: caching ""
     // and letting the caller advance splitIndex on it would strand the
@@ -783,7 +662,7 @@ async function runPrompt(
   const stopReason = (reply as { stats?: { stopReason?: string } }).stats?.stopReason;
   const firstReply = reply;
   if (boostMode && stopReason === "maxPredictedTokensReached") {
-    diag(`[CtxZipper][diag][INFO] boost summary hit maxTokens=${BOOST_SUMMARY_MAX_TOKENS} - retrying once with a doubled bound`);
+    console.log(`[CtxZipper][diag][INFO] boost summary hit maxTokens=${BOOST_SUMMARY_MAX_TOKENS} - retrying once with a doubled bound`);
     // Doubled bound, never unbounded: a deliberating summarizer must not be able to generate until
     // the context/KV is exhausted (the unbounded retry was the one engine-load path boost mode opened).
     reply = await source.respond(Chat.from([{ role: "user", content: prompt }]), { signal, maxTokens: BOOST_SUMMARY_MAX_TOKENS * 2 });
@@ -1005,11 +884,9 @@ export async function summarize(
         // Bounded like every other boost generation (BOOST_SELECTION_MAX_TOKENS): the JSON-array
         // answer is tiny, so the cap is pure runaway insurance. Prefer the reasoning-stripped text
         // when the SDK parsed reasoning out (same doctrine as runPrompt's Boost A), falling back
-        // to the full content when it is empty or missing.
+        // to the full content when it is empty.
         const reply = await engine.respond(Chat.from([{ role: "user", content: prompt }]), { signal, maxTokens: BOOST_SELECTION_MAX_TOKENS });
-        const nonReasoningContent =
-          typeof reply.nonReasoningContent === "string" ? reply.nonReasoningContent : "";
-        return nonReasoningContent.trim() !== "" ? nonReasoningContent : reply.content;
+        return reply.nonReasoningContent.trim() !== "" ? reply.nonReasoningContent : reply.content;
       },
       options.signal,
     );
@@ -1038,7 +915,7 @@ export async function summarize(
         selectionStats.fellBack += 1;
       }
     }
-    diag(
+    console.log(
       `[CtxZipper][diag][INFO] boost selection: ${selectionStats.kept}/${selectionStats.batches} batch(es) kept verbatim ` +
         `(${keptChunks} excerpt(s)), ${selectionStats.fellBack} fell back to summarization` +
         (plan.coveredChunks < plan.totalChunks ? `, ${plan.totalChunks - plan.coveredChunks} chunk(s) uncovered` : ""),
@@ -1076,7 +953,7 @@ export async function summarize(
       const rendered = renderTranscript(chunks[position]);
       const key = keyPrefix + hashOf(rendered);
       const hit = await options.cache.get(key);
-      diag(`[CtxZipper][diag] chunk-cache ${hit !== undefined ? "HIT" : "MISS"} part ${position + 1}/${chunks.length} key=${key.slice(0, 32)}…`);
+      console.log(`[CtxZipper][diag] chunk-cache ${hit !== undefined ? "HIT" : "MISS"} part ${position + 1}/${chunks.length} key=${key.slice(0, 32)}…`);
       if (hit !== undefined) {
         partials.push({ chunk: position, text: hit });
         continue;
@@ -1220,7 +1097,7 @@ export async function consolidateState(source: TokenSource, state: string, optio
   if (!isLLM(source) || options.budgetTokens <= 0) return state; // unmeasurable or disabled — never guess a size
   const tokens = await source.countTokens(state);
   if (tokens <= options.budgetTokens) return state;
-  diag(
+  console.log(
     `[CtxZipper][diag] consolidation: standing summary at ${tokens} tokens exceeds the ${options.budgetTokens}-token fold budget — densifying with one model call`,
   );
   // Rides runPrompt like every other summarizer output: preamble strip + authority demotion apply to folded docs too.
