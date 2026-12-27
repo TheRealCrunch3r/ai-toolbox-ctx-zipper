@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-27
+
+### Fixed
+- Reasoning leak in state summarization: the summarizer and the merge step now prefer the SDK's reasoning-free channel (`nonReasoningContent`) in every boost mode, guarded with `typeof === "string"` and falling back to `content` when it is missing or blank — deliberation no longer rides into the state document that travels into later turns.
+- Deliberation stripping rewritten from lazy regexes to a linear tokenizer + binary-search pairing — no more O(n^2) backtracking on failed tails; semantics unchanged (paired blocks only, lone LSEP markers dropped, idempotent, one diag per call that removed something).
+
+### Changed
+- `SUMMARIZER_TRANSCRIPT_VERSION` 4 -> 5: pre-fix polluted cached partials can never be replayed via cache HIT (accepted cost: one clean cache refill per conversation).
+- Suite is now **380 tests / 45 files** (was 374/45 at 0.2.0).
+
 ## [0.2.0] - 2026-12-26
 
 ### Fixed
