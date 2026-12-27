@@ -6,7 +6,7 @@ import { parseJsonObject, withFileLock, writeJsonAtomic } from "./fileStore";
 import { messageSnapshot, type EngineMessage } from "./sdkPort";
 
 /**
- * Persistent conversation/session identity for SDK 1.5, which has no stable chat id.
+ * Persistent conversation/session identity for an SDK surface with no stable chat id.
  *
  * The registry stores only a random id and a chain of SHA-256 hashes for each message prefix,
  * including system prompts so different personas cannot share state. A normal append-only chat

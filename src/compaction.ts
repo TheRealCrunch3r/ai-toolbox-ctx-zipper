@@ -102,7 +102,8 @@ function unavailableMeasurement(): Measurement {
 /**
  * Counts the history through the model's own prompt template — exact for the conversation, and since
  * accurate-count arc part 2 (13.12) EXACT FOR THE SCHEMA PAYLOAD TOO when definitions are offered:
- * SDK v1.5.0 applyPromptTemplate accepts `{ toolDefinitions }`, so the injected schemas ride into the
+ * SDK 2.1.0 applyPromptTemplate accepts `{ toolDefinitions }` (LLMApplyPromptTemplateOpts,
+ * re-verified 27.12.2026 against the installed dist/index.d.ts), so the injected schemas ride into the
  * same render the tokenizer sees. When a chat template refuses them, the bare figure is served instead
  * and `schema.included=false` marks it — never silently under-reported. Callers holding schema-blind
  * figures must keep headroom above what they see (the pre-13.12 doctrine).
@@ -168,7 +169,7 @@ export async function measure(
   const withSchemas = definitions.length > 0;
   try {
     // With definitions offered the engine folds them into this same render — which is what the real
-    // request carries (probe-verified against SDK v1.5.0 applyPromptTemplate opts). Copied defensively:
+    // request carries (probe-verified; still present in the SDK 2.1.0 d.ts). Copied defensively:
     // the caller's array must survive whatever the engine does to the options it receives.
     const rendered = await source.applyPromptTemplate(
       chat,
@@ -246,7 +247,7 @@ export function canonicalVaultPath(value: string): string {
  * safer than merging two chats. Unlike
  * the old opening-only fingerprint, this value rotates when a conversation grows; the prediction-loop
  * handler therefore resolves a persisted random session key instead of using this rotating value for
- * normal state. The SDK 1.5 surface exposes no stable conversation id, so an exact-history fallback is
+ * normal state. The SDK surface exposes no stable conversation id, so an exact-history fallback is
  * the only safe option when that registry cannot be locked or written.
  */
 export function fingerprint(messages: Array<EngineMessage>, namespace = ""): string {
@@ -499,7 +500,8 @@ function mergePrompt(partials: Array<string>): string {
 }
 
 /**
- * The only model call in this file. Verified against the installed @lmstudio/sdk v1.5.0 d.ts:
+ * The only model call in this file. Verified against the installed @lmstudio/sdk 2.1.0 d.ts
+ * (LLMGeneratorPredictionOpts: signal/pluginConfig/workingDirectory; LLMPredictionConfigInput#maxTokens):
  * `respond()`'s options object carries callbacks, an abort signal and generator-scoped fields
  * (pluginConfig / workingDirectory). Re-verified 23.12 against the installed d.ts: LLM.respond's
  * opts ALSO carry per-call generation parameters (LLMPredictionConfigInput#maxTokens) — Boost Mode A

@@ -58,12 +58,12 @@ export interface MessageTextPort {
   getToolCallResults?(): ReadonlyArray<{ content: unknown; toolCallId?: string }>;
   getToolCallRequests?(): ReadonlyArray<unknown>;
   hasFiles?(): boolean;
-  /** Runtime SDK 1.5 exposes this compatibility probe even though its public d.ts does not declare it. */
+  /** Runtime SDK exposes this compatibility probe; the 2.1.0 public d.ts does not declare it (verified 27.12.2026). */
   getRaw?(): unknown;
 }
 
 /**
- * SDK 1.5 `ChatMessage.getText()` returns only text parts; tool results are separate parts.
+ * `ChatMessage.getText()` returns only text parts; tool results are separate parts.
  * Include both so retention, telemetry, and verbatim archives do not silently lose tool payloads.
  * The optional getters keep lightweight structural test doubles and older adapters compatible.
  */

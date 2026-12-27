@@ -2,7 +2,8 @@
 // (accurate-count arc part 2, owner GO 13.12). WHY THIS EXISTS: measure() used to count only the
 // conversation through the chat template, while the engine injects the offered tools' schemas into
 // every real request further downstream — with a full toolbelt that gap was tens of thousands of
-// tokens (the corrected 13.12 diagnosis). The installed SDK v1.5.0 surface settles the strategy:
+// tokens (the corrected 13.12 diagnosis). The installed SDK 2.1.0 surface settles the strategy
+// (LLMApplyPromptTemplateOpts.toolDefinitions, re-verified 27.12.2026):
 // applyPromptTemplate accepts `{ toolDefinitions }` in its options, so the schema payload can be
 // COUNTED EXACTLY instead of estimated by a stamped constant. No calibration constant ships here —
 // probe-based measurement replaced it; the honest degraded marker lives in compaction.ts's measure().

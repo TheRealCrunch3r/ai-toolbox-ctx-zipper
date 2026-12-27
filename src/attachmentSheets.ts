@@ -12,7 +12,9 @@ import { writeTextAtomic } from "./fileStore";
  * the archive stores, and inject a compact sheet for attachments that have already left the window so their
  * facts survive compaction instead of vanishing with the raw content.
  *
- * What the SDK surface actually allows (verified against @lmstudio/sdk 1.5 dist):
+ * What the SDK surface actually allows (verified against the @lmstudio/sdk 1.5 dist at the time;
+ * the file-part shape below is unchanged in use on 2.1.0 — live re-check of file-part/vision
+ * runtime behaviour still pending):
  *  - File parts live in a message's raw data as {type:"file", identifier, name, fileType, sizeBytes}. The
  *    metadata is readable structurally; `data` is TS-protected but present at runtime, and this module reads
  *    it through one narrow structural accessor (filePartsOf) rather than the SDK's client-bound getFiles().
@@ -275,7 +277,7 @@ export function buildFactSheet(ref: AttachmentRef, access: AttachmentBytes): Fac
     };
   }
 
-  // Images: no vision path exists on the plugin surface in SDK 1.5 — metadata facts stand, description
+  // Images: no vision path is used on the plugin surface — metadata facts stand, description
   // is explicitly marked rather than invented (plan's fallback clause).
   if (ref.fileType === "image") {
     return {

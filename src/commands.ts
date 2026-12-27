@@ -1,5 +1,5 @@
 /**
- * Commands — the manual surface (#compress #compact #usage) that the SDK 1.5 act() blocker rules out
+ * Commands — the manual surface (#compress #compact #usage) that the act() blocker rules out
  * for AUTO compaction mid-task. A typed command is different: the USER decides, not the engine, so it
  * is always available regardless of rounds or templates. Only the "#" prefix is a command; a leading
  * "/" is ordinary prose and never fires anything.
