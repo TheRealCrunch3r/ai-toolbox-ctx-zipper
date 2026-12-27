@@ -24,13 +24,13 @@ describe("capResult hard budget", () => {
     if (typeof result === "string") expect(result.length).toBeLessThanOrEqual(400);
   });
 
-  it("uses an explicit empty-string fallback for zero, negative, and non-finite budgets", () => {
-    // The SDK renders undefined as the nine-character string "undefined". There is no zero-byte
-    // JSON result, so the zero/invalid contract is an explicit empty JSON string (two characters).
+  it("replaces zero, negative, and non-finite budgets with the spent-budget marker", () => {
+    // The silent "" contract is gone: a blanked result must be distinguishable from an empty one.
     for (const budget of [0, -1, Number.POSITIVE_INFINITY, Number.NaN]) {
       const result = capResult("payload", budget);
-      expect(result).toBe("");
-      expect(JSON.stringify(result)).toBe('""');
+      expect(typeof result).toBe("string");
+      expect(result).toContain("result budget was spent");
+      expect(result).toContain("did happen");
     }
   });
 
@@ -44,17 +44,21 @@ describe("capResult hard budget", () => {
     }
   });
 
-  it("preserves positive fractional character allowances", () => {
+  it("preserves positive fractional character allowances or marks when nothing fits", () => {
     for (const [budget, allowance] of [[0.5, 2], [0.25, 1]] as const) {
       const result = capResult("payload", budget);
       expect(result).not.toBeUndefined();
-      expect(serializedLength(result)).toBeLessThanOrEqual(allowance);
+      // Strict ceiling when any payload fits; the honest marker when even it cannot.
+      const fits = serializedLength(result) <= allowance;
+      const marked = typeof result === "string" && result.includes("result budget was spent");
+      expect(fits || marked).toBe(true);
     }
   });
 
-  it("documents the fallback when a positive budget rounds to zero characters", () => {
-    // No ordinary JSON value fits zero characters; this is the same explicit fallback as zero/invalid input.
-    expect(capResult("payload", 0.1)).toBe("");
+  it("marks results whose positive budget rounds to zero characters", () => {
+    // A sub-character budget carries no payload; the honest signal is the marker, never a silent blank.
+    const result = capResult("payload", 0.1);
+    expect(result).toContain("result budget was spent");
   });
 
   it("bounds cyclic, BigInt, and throwing values instead of throwing", () => {
@@ -68,7 +72,10 @@ describe("capResult hard budget", () => {
     for (const value of [cyclic, 1n, throwing, undefined]) {
       const result = capResult(value, 20);
       expect(result).not.toBeUndefined();
-      expect(serializedLength(result)).toBeLessThanOrEqual(80);
+      // Strict ceiling when anything fits; the honest marker (deliberate overshoot) otherwise.
+      const fits = serializedLength(result) <= 80;
+      const marked = typeof result === "string" && result.includes("result budget was spent");
+      expect(fits || marked).toBe(true);
     }
   });
 });
@@ -88,9 +95,16 @@ describe("capTools shared budget", () => {
     const results = await Promise.allSettled([first, second, third]);
     expect(calls).toBe(3);
     expect(results[1].status).toBe("rejected");
-    const used = results
+    // The drained sibling gets the honest marker (a deliberate overshoot of its zero allowance);
+    // the payload result still honors the 10-token ceiling; the failed invocation was refunded.
+    const fulfilled = results
       .filter(result => result.status === "fulfilled")
-      .reduce((sum, result) => sum + Math.ceil(serializedLength(result.value) / 4), 0);
+      .map(result => result.value);
+    const isMarker = (value: unknown) => typeof value === "string" && value.includes("result budget was spent");
+    expect(fulfilled.filter(isMarker).length).toBe(1);
+    const used = fulfilled
+      .filter(value => !isMarker(value))
+      .reduce((sum, value) => sum + Math.ceil(serializedLength(value) / 4), 0);
     expect(used).toBeLessThanOrEqual(10);
   });
 
@@ -111,9 +125,31 @@ describe("capTools shared budget", () => {
       { implementation: async () => { calls += 1; return "payload"; } },
     ], { maxPerResult: 0, budget: 0 });
     const result = await tools[0].implementation();
-    expect(result).toBe("");
-    // The explicit fallback is not free: the SDK receives a two-character JSON string.
-    expect(serializedLength(result)).toBe(2);
+    // The action-runs-anyway invariant is preserved; the silent "" is replaced by the honest marker.
+    expect(typeof result).toBe("string");
+    expect(result).toContain("result budget was spent");
     expect(calls).toBe(1);
+  });
+
+  it("never blanks an object envelope silently at zero allowance", () => {
+    // Regression for bug 1: a ~10 KB document envelope under a zero allowance must yield the
+    // marker, never "" — an empty result is indistinguishable from a tool that returned nothing.
+    const result = capResult({ success: true, data: { full_text: "x".repeat(10000) } }, 0);
+    expect(typeof result).toBe("string");
+    expect(result).toContain("result budget was spent");
+    expect(result).not.toBe("");
+  });
+
+  it("marks the second result when a shared budget is drained by a concurrent sibling", async () => {
+    // Regression for the shared-allowance drain: budget fits one ~25-token result; the sibling
+    // that reserved nothing gets the marker instead of a silent blank.
+    const tools = capTools([
+      { implementation: async () => "a".repeat(100) },
+      { implementation: async () => "b".repeat(100) },
+    ], { maxPerResult: 4000, budget: 30 });
+    const [first, second] = await Promise.all(tools.map(tool => tool.implementation()));
+    expect(typeof first).toBe("string");
+    expect(first).not.toContain("result budget was spent"); // the first call fits its slice
+    expect(second).toContain("result budget was spent");
   });
 });

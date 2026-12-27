@@ -30,6 +30,42 @@ function notice(kept: number, total: number): string {
   );
 }
 
+/** The honest "budget spent" signal. A capped result must never be indistinguishable from an empty
+ *  one: whenever the allowance cannot carry the result, this marker replaces it instead of a silent
+ *  "". The marker deliberately overshoots a zero/round-down-to-zero budget by ~25-30 tokens — an
+ *  honest signal beats cosmetic compliance, and capTools re-charges the marker's real size after
+ *  capping, so the shared budget accounting stays correct. */
+function spentBudgetMarker(droppedTokens: number): string {
+  return (
+    "[ctx-zipper: the result budget was spent, so all ~" + droppedTokens + " tokens of this tool's " +
+    "output were dropped. The action itself did happen — answer from what you know so far instead of " +
+    "calling further tools, or ask for a smaller piece (one section, a line range, a single record) " +
+    "or #compact the conversation.]"
+  );
+}
+
+/** True when a plain object's every string value came back empty — the shape capDeep produces when
+ *  the allowance ran out mid-envelope: structurally intact, semantically blank. Shipping it would
+ *  make a capped result look like a legitimately empty one, which is exactly what this module
+ *  forbids. Nested objects are checked too, but only when at least one string leaf exists. */
+function allStringsBlanked(value: unknown, seen = new Set<object>()): boolean {
+  if (typeof value === "string") return value === "";
+  if (value === null || typeof value !== "object") return false;
+  if (seen.has(value)) return false;
+  seen.add(value);
+  let strings = 0;
+  let blanked = 0;
+  for (const item of Object.values(value as Record<string, unknown>)) {
+    if (typeof item === "string") {
+      strings += 1;
+      if (item === "") blanked += 1;
+    } else if (!allStringsBlanked(item, seen)) {
+      return false; // a nested value still carries information
+    }
+  }
+  return strings > 0 && blanked === strings;
+}
+
 /** Cuts one string to the budget and appends an honest notice about what was lost.
  *  The notice is part of the allowance: slicing first and appending afterward would exceed the cap. */
 function capText(text: string, maxChars: number): string {
@@ -114,11 +150,12 @@ function tokenBudgetChars(maxTokens: number): number {
 
 export function capResult(result: unknown, maxTokens: number): unknown {
   const maxChars = tokenBudgetChars(maxTokens);
-  // The SDK has no zero-byte JSON result: undefined becomes "undefined" (nine characters).
-  // At a zero character allowance, use an explicit empty JSON string instead. Its serialized form is
-  // two characters, so this fallback is documented as an unavoidable exception for zero, invalid, or
-  // positive budgets that round down to zero characters — not as a zero-cost result.
-  if (maxChars === 0) return "";
+  const droppedTokens = measureTokens(result);
+  // Zero, invalid, or positive budgets that round down to zero characters all land here. The old
+  // silent "" fallback is gone: a blank result told the model nothing and looked like a tool that
+  // returned nothing. The marker costs ~25-30 tokens over a zero budget on purpose — capTools
+  // charges its real serialized size below, so the ceiling accounting stays honest.
+  if (maxChars === 0) return spentBudgetMarker(droppedTokens);
   let capped: unknown;
   try {
     capped = capDeep(result, { left: maxChars });
@@ -126,7 +163,14 @@ export function capResult(result: unknown, maxTokens: number): unknown {
     capped = undefined;
   }
   // undefined is not a serializable result for a positive allowance, even though the SDK can render it.
-  if (capped !== undefined && serializedLength(capped) <= maxChars) return capped;
+  if (capped !== undefined && serializedLength(capped) <= maxChars) {
+    // F3 guard: an envelope whose every string field was blanked mid-cap is indistinguishable from
+    // a legitimately empty result. The marker wins over shipping an all-blanked success envelope.
+    if (capped !== null && typeof capped === "object" && !Array.isArray(capped) && allStringsBlanked(capped)) {
+      return spentBudgetMarker(droppedTokens);
+    }
+    return capped;
+  }
 
   // Shape and a hard serialized ceiling can conflict (for example, a tiny budget with long keys).
   // Use a bounded string fallback, then verify its serialized representation as well.
@@ -138,9 +182,9 @@ export function capResult(result: unknown, maxTokens: number): unknown {
   }
   const fallback = capText(source, maxChars);
   if (serializedLength(fallback) <= maxChars) return fallback;
-  // An empty JSON string needs two characters; zero is the shortest JSON value for a one-character
-  // allowance. Both are serializable and bounded, unlike undefined.
-  return maxChars >= 2 ? "" : 0;
+  // Nothing bounded fit — shape and ceiling are irreconcilable. The old "" / 0 fallbacks were
+  // silent blanks; the marker is the honest signal here too, overshooting by design.
+  return spentBudgetMarker(droppedTokens);
 }
 
 /** Crude token estimate for one result, measured on its actual serialized representation. */
@@ -182,9 +226,9 @@ export function capTools<T extends { implementation: (...args: never[]) => unkno
     implementation: async (...args: Array<unknown>) => {
       // The tool always runs, even if there is nothing left to spend. A call that exists to write a file
       // must still write the file — what we ration is the verbosity of its result, never the action itself.
-      // At a zero allowance capResult returns an explicit empty JSON string. The action still runs; the
-      // fallback has a real serialized size and is charged below. A zero allowance cannot be a zero-byte
-      // SDK result, so this is the documented exception to the shared ceiling.
+      // At a zero allowance capResult returns the spent-budget marker instead of a silent blank. The
+      // action still runs; the marker has a real serialized size and is charged below, so the shared
+      // ceiling overshoots by ~25-30 tokens per blanked result — deliberate: honesty beats compliance.
       // Cast rather than annotation: args is unknown[] (we must accept whatever the SDK hands over), while
       // T["implementation"] expects its own concrete parameter tuple. The runtime call stays untouched — the
       // assertion only tells TypeScript that these opaque arguments are exactly what the tool takes.
