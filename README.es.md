@@ -2,14 +2,14 @@
 <a href="README.md">English</a> · <a href="README.de.md">Deutsch</a> · <b>Español</b> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.zh-TW.md">繁體中文</a><br/>
 <h1>Ctx-Zipper — Compactación de contexto in situ para LLMs locales en LM Studio</h1><hr/>
 <b>La mitad de compactación del setup de dos plugins.</b> `ai_toolbox` provee las herramientas (117); este plugin posee el bucle de predicción y compacta el contexto <b>in situ</b>, para que un chat siga funcionando más allá del muro del límite de contexto.<br/>Compactación reversible · cortes seguros que nunca separan pares de herramientas · resúmenes amigables con la KV-cache — todo local, sin nube.
-<br/><a href="#"><img src="https://img.shields.io/badge/version-v0.2.1-2f80ed?style=plastic" alt="version v0.2.1"/></a> <a href="#operación-solo-este-plugin-solo"><img src="https://img.shields.io/badge/tools-2%20offered-7c3aed?style=plastic" alt="tools 2 ofrecidos — recall y uso en sesiones reales"/></a> <a href="#"><img src="https://img.shields.io/badge/tests-374%20green%20%C2%B7%2024%20suites-3fb950?style=plastic" alt="tests 237 verdes · 24 suites"/></a> <a href="#"><img src="https://img.shields.io/badge/LM%20Studio-plugin-e84393?style=plastic" alt="plugin de LM Studio"/></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/TheRealCrunch3r/ai-toolbox-ctx-zipper?style=plastic" alt="licencia MIT (verificada en vivo desde LICENSE)"/></a> <a href="#"><img src="https://img.shields.io/badge/runtime-Node%20%E2%89%A5%2020-83cd29?style=plastic&logo=node.js" alt="runtime Node ≥ 20"/></a><br/>
+<br/><a href="#"><img src="https://img.shields.io/badge/version-v0.2.2-2f80ed?style=plastic" alt="version v0.2.2"/></a> <a href="#operación-solo-este-plugin-solo"><img src="https://img.shields.io/badge/tools-2%20offered-7c3aed?style=plastic" alt="tools 2 ofrecidos — recall y uso en sesiones reales"/></a> <a href="#"><img src="https://img.shields.io/badge/tests-374%20green%20%C2%B7%2024%20suites-3fb950?style=plastic" alt="tests 237 verdes · 24 suites"/></a> <a href="#"><img src="https://img.shields.io/badge/LM%20Studio-plugin-e84393?style=plastic" alt="plugin de LM Studio"/></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/TheRealCrunch3r/ai-toolbox-ctx-zipper?style=plastic" alt="licencia MIT (verificada en vivo desde LICENSE)"/></a> <a href="#"><img src="https://img.shields.io/badge/runtime-Node%20%E2%89%A5%2020-83cd29?style=plastic&logo=node.js" alt="runtime Node ≥ 20"/></a><br/>
 <b>Documentación:</b> <a href="DOCUMENTATION.md">Documentation</a> · <a href="QUICK_START.md">Quick Start</a> · <a href="ARCHITECTURE.md">Architecture</a> · <a href="SETTINGS_REFERENCE.md">Settings Reference</a> · <a href="CHANGELOG.md">Changelog</a><br/>
 <a href="CONTRIBUTING.md">Contributing</a> · <a href="SECURITY.md">Security</a> · <a href="GLOSSARY.md">Glossary</a><br/>
 <br>
 <b>🚀 Instalación fácil:</b> <code>npm run install-plugin  (lms dev --install -y)</code> O copia la carpeta <b>dist/</b> al directorio de plugins de LM Studio<br/>
 </div>
 
-`v0.2.1` · `374 tests verdes (45 archivos)` · `5 idiomas` · `MIT` · `Node 20+` · companion de [`ai_toolbox` v1.9.31](https://github.com/TheRealCrunch3r/ai-toolbox)
+`v0.2.2` · `403 tests verdes (45 archivos)` · `5 idiomas` · `MIT` · `Node 20+` · companion de [`ai_toolbox` v1.9.31](https://github.com/TheRealCrunch3r/ai-toolbox)
 
 ## Highlights
 
@@ -34,7 +34,7 @@ El núcleo de LM Studio prohíbe tools-provider y `predictionLoopHandler` dentro
 
 **ai_toolbox:** entrega los esquemas de herramientas (medido: 6 esquemas = +64.725 caracteres ≈ 17–18k tokens estimados de overhead puro), limita resultados gigantes individuales con un governor (preservación de forma, presupuesto de turno compartido) y proyecta la densidad exacta de overhead en su umbral de puerta (90 % en vez de 95 %). TIER-2 gobierna las rutas de respaldo.
 
-Desde el 13.12 el bucle además **publica sus cifras de tokens medidas** en un archivo relay sellado (puente de conteo exacto), para que los guardas de ai_toolbox operen con cifras MEDIDAS cuando este plugin está instalado — su rutina de estimación queda solo como respaldo standalone.
+Desde el 13.12 el bucle además **publica sus cifras de tokens medidas** en un archivo relay sellado (puente de conteo exacto), para que los guardas de ai_toolbox operen con cifras MEDIDAS cuando este plugin está instalado -- cada lectura está limitada al contexto de procesamiento (o a la huella del historial), por lo que una lectura de otra vuelta o historial no se consume — su rutina de estimación queda solo como respaldo standalone.
 
 ## Operación solo (este plugin solo)
 
@@ -72,7 +72,7 @@ npm install
 npx lms dev            :: modo dev / instalación
 npm run typecheck      :: tsc --noEmit
 npm run lint           :: eslint src
-npm test               :: vitest — 45 archivos / 374 tests verdes
+npm test               :: vitest — 45 archivos / 403 tests verdes
 ```
 
 La disciplina de puertas vive en este repo: typecheck · lint · build · vitest (24 archivos / 239 tests). El canon de regresión grande entre plugins se queda con ai_toolbox.
@@ -90,4 +90,4 @@ La disciplina de puertas vive en este repo: typecheck · lint · build · vitest
 
 ## Notas de versión
 
-Historial de versiones → [RELEASE_NOTES.md](RELEASE_NOTES.md) · registro detallado en formato Keep-a-Changelog → [CHANGELOG.md](CHANGELOG.md). Lo más reciente: **v0.2.1** (27.12) — release solo de bump de versión, sin cambios funcionales — 374 tests verdes (45 archivos).
+Historial de versiones → [RELEASE_NOTES.md](RELEASE_NOTES.md) · registro detallado en formato Keep-a-Changelog → [CHANGELOG.md](CHANGELOG.md). Lo más reciente: **v0.2.2** (27.12) — release con publicación de relay de medición con alcance (véase CHANGELOG) — 403 tests verdes (45 archivos).

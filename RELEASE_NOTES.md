@@ -4,6 +4,8 @@ Table view of the version history. The detailed, Keep-a-Changelog-format log liv
 
 | Version | Date | Highlights |
 |---|---|---|
+
+| **v0.2.2** | 2026-12-27 | Scoped measurement relay: required `historyHash` scope (SDK processing-context id, else canonical history fingerprint), locked + awaited publication before tool rounds -- ai_toolbox must match scope/window and reject pre-turn readings; `toolBudget` diagnostic line. Suite 403 tests / 45 files (was 374 / 45). |
 | **v0.2.1** | 2026-12-27 | Version bump only — no functional code changes; suite unchanged at 374 tests / 45 files. |
 | **v0.2.0** | 2026-12-26 | mistral5 external-audit hardening: hard tool-result budget caps, concurrency-safe locked+atomic writes, vault-isolated stores with stable conversation identity, prediction-loop leak fix — 374 tests / 45 files green (was 278/28). |
 | **v0.1.9** | 2026-12-26 | Boost Mode bounded-summary retry is now doubled-bound (4800 tokens, never unbounded) with a loud WARN on double truncation; `[INFO]` diagnostics routed to stdout. Gates: 28 files / 278 tests. |

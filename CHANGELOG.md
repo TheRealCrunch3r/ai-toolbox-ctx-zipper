@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+
+## [0.2.2] - 2026-12-27
+
+### Added
+- Scoped measurement-relay publication (src/measurementRelay.ts, src/predictionLoopHandler.ts): every relay payload now carries a required `historyHash` scope -- the SDK processing-context identifier when available (`pci:<id>`), otherwise the canonical raw-history fingerprint (`snapshotVersion: 2`, SHA-256 prefix shared with ai_toolbox). The consumer must match scope and model window and reject pre-turn readings; an unproven scope falls back to estimation.
+- Locked, awaited relay writes: payloads are built and written inside `withFileLock` (atomic replacement preserved), and the first write is awaited before tool rounds, so ai_toolbox's first footer read cannot race the initial publication.
+
+### Fixed
+- Unscoped relay readings could be consumed for the wrong turn or history, and a fire-and-forget write could race ai_toolbox's first footer read. Empty scopes are now rejected; scope computation is best-effort and never aborts the prediction loop.
+
+### Changed
+- `toolBudget` now logs a `[CtxZipper][diag]` line naming used/limit, reserve, budget, and schema inclusion (diagnostic only, no behavior change).
+- Version bump: `.VERSION`, `manifest.json`, `package.json`, `package-lock.json` and `LOCAL_VERSION` in `src/updateChecker.ts` now report v0.2.2; manifest revision unchanged (5). Suite now 403 tests / 45 files (was 374 / 45 at 0.2.1).
+
 ## [0.2.1] - 2026-12-27
 
 ### Changed

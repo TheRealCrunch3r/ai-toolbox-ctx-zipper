@@ -2,14 +2,14 @@
 <a href="README.md">English</a> · <a href="README.de.md">Deutsch</a> · <a href="README.es.md">Español</a> · <b>简体中文</b> · <a href="README.zh-TW.md">繁體中文</a><br/>
 <h1>Ctx-Zipper — 面向 LM Studio 本地 LLM 的就地上下文压缩插件</h1><hr/>
 <b>双插件方案中的压缩半边。</b>`ai_toolbox` 提供工具（117 个）；本插件接管预测循环，<b>就地</b>压缩上下文，让对话在触及上下文上限之后仍能继续。<br/>可逆压缩 · 安全切点绝不拆散工具对 · KV 缓存友好的分块摘要 —— 完全本地，无需云端。
-<br/><a href="#"><img src="https://img.shields.io/badge/version-v0.2.1-2f80ed?style=plastic" alt="version v0.2.1"/></a> <a href="#独立运行仅本插件"><img src="https://img.shields.io/badge/tools-2%20offered-7c3aed?style=plastic" alt="提供 2 个工具 —— recall 与 usage 随真实会话提供"/></a> <a href="#"><img src="https://img.shields.io/badge/tests-374%20green%20%C2%B7%2024%20suites-3fb950?style=plastic" alt="tests 239 green · 24 suites"/></a> <a href="#"><img src="https://img.shields.io/badge/LM%20Studio-plugin-e84393?style=plastic" alt="LM Studio 插件"/></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/TheRealCrunch3r/ai-toolbox-ctx-zipper?style=plastic" alt="license MIT (live-verified from LICENSE)"/></a> <a href="#"><img src="https://img.shields.io/badge/runtime-Node%20%E2%89%A5%2020-83cd29?style=plastic&logo=node.js" alt="runtime Node ≥ 20"/></a><br/>
+<br/><a href="#"><img src="https://img.shields.io/badge/version-v0.2.2-2f80ed?style=plastic" alt="version v0.2.2"/></a> <a href="#独立运行仅本插件"><img src="https://img.shields.io/badge/tools-2%20offered-7c3aed?style=plastic" alt="提供 2 个工具 —— recall 与 usage 随真实会话提供"/></a> <a href="#"><img src="https://img.shields.io/badge/tests-374%20green%20%C2%B7%2024%20suites-3fb950?style=plastic" alt="tests 239 green · 24 suites"/></a> <a href="#"><img src="https://img.shields.io/badge/LM%20Studio-plugin-e84393?style=plastic" alt="LM Studio 插件"/></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/TheRealCrunch3r/ai-toolbox-ctx-zipper?style=plastic" alt="license MIT (live-verified from LICENSE)"/></a> <a href="#"><img src="https://img.shields.io/badge/runtime-Node%20%E2%89%A5%2020-83cd29?style=plastic&logo=node.js" alt="runtime Node ≥ 20"/></a><br/>
 <b>文档：</b><a href="DOCUMENTATION.md">Documentation</a> · <a href="QUICK_START.md">Quick Start</a> · <a href="ARCHITECTURE.md">Architecture</a> · <a href="SETTINGS_REFERENCE.md">Settings Reference</a> · <a href="CHANGELOG.md">Changelog</a><br/>
 <a href="CONTRIBUTING.md">Contributing</a> · <a href="SECURITY.md">Security</a> · <a href="GLOSSARY.md">Glossary</a><br/>
 <br>
 <b>🚀 轻松安装：</b><code>npm run install-plugin  (lms dev --install -y)</code> 或将 <b>dist/</b> 文件夹复制到 LM Studio 插件目录<br/>
 </div>
 
-`v0.2.1` · `374 项测试全绿（45 个文件）` · `5 种语言` · `MIT` · `Node 20+` · [`ai_toolbox` v1.9.31](https://github.com/TheRealCrunch3r/ai-toolbox) 的伴侣插件
+`v0.2.2` · `403 项测试全绿（45 个文件）` · `5 种语言` · `MIT` · `Node 20+` · [`ai_toolbox` v1.9.31](https://github.com/TheRealCrunch3r/ai-toolbox) 的伴侣插件
 
 ## 亮点
 
@@ -34,7 +34,7 @@ LM Studio 核心禁止在同一插件内同时存在 tools-provider 与 `predict
 
 **ai_toolbox：**提供工具 schema（实测：6 个 schema = +64,725 字符 ≈ 17–18k 估计令牌的纯开销），用 governor 限制单个超大工具结果（形状保持、共享轮次预算），并将精确的开销密度投影进其门槛阈值（90% 而非 95%）。TIER-2 管理回退路径。
 
-自 13.12 起，循环还会将**实测令牌数**发布到带时间戳的中继文件（精确计数桥），因此只要安装了本插件，ai_toolbox 的守卫就运行在实测数字上——其估算流程仅作为独立运行时的回退方案。
+自 13.12 起，循环还会将**实测令牌数**发布到带时间戳的中继文件（精确计数桥），因此只要安装了本插件，ai_toolbox 的守卫就运行在实测数字上——每个读数都限定于处理上下文（或历史指纹），因此其他轮次或历史的读数不会被消费——其估算流程仅作为独立运行时的回退方案。
 
 ## 独立运行（仅本插件）
 
@@ -72,10 +72,10 @@ npm install
 npx lms dev            :: 开发模式 / 安装
 npm run typecheck      :: tsc --noEmit
 npm run lint           :: eslint src
-npm test               :: vitest — 45 个文件 / 374 项测试全绿
+npm test               :: vitest — 45 个文件 / 403 项测试全绿
 ```
 
-门禁纪律在本仓库：typecheck · lint · build · vitest（45 个文件 / 374 项测试）。大型跨插件回归正典仍由 ai_toolbox 承担。
+门禁纪律在本仓库：typecheck · lint · build · vitest（45 个文件 / 403 项测试）。大型跨插件回归正典仍由 ai_toolbox 承担。
 
 ## 验证清单（双插件运行"GO"之前）
 
@@ -90,4 +90,4 @@ npm test               :: vitest — 45 个文件 / 374 项测试全绿
 
 ## 发布说明
 
-版本历史 → [RELEASE_NOTES.md](RELEASE_NOTES.md) · Keep-a-Changelog 格式的详细日志 → [CHANGELOG.md](CHANGELOG.md)。最新：**v0.2.1**（27.12）—— 仅版本号提升发布，无功能变更 —— 374 项测试 / 45 个文件全绿。
+版本历史 → [RELEASE_NOTES.md](RELEASE_NOTES.md) · Keep-a-Changelog 格式的详细日志 → [CHANGELOG.md](CHANGELOG.md)。最新：**v0.2.2**（27.12）—— 带范围的测量中继发布（见 CHANGELOG） —— 403 项测试 / 45 个文件全绿。
