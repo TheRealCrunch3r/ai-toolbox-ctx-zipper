@@ -43,7 +43,7 @@ Ohne ai_toolbox ist dies ein vollwertiger eigenständiger Kontextkompressor: sic
 Mit Tools (aus beliebiger Quelle) bleiben zwei Einschränkungen gegenüber dem Zwei-Plugin-Betrieb:
 
 1. **Kein feinmaschiger Governor:** `maxToolResultTokens` deckt nur grob einzelne riesige Ergebnisse ab; Formterhaltung mit geteiltem Rundengesamtbudget kommt von ai_toolbox.
-2. **Ehrliche Schwelle eingebaut:** Seit Teil 2 der präzisen Zählung (13.12) zählt die Messung die angebotenen Tool-Schemas exakt über die SDK-Template-Oberfläche (`applyPromptTemplate({ toolDefinitions })`, verifiziert gegen SDK 1.5.0) — keine Projektionskonstante und kein `toolSchemaReserveTokens` nötig. Verweigert ein Chat-Template die Definitionen, werden die Zahlen als schema-blind gekennzeichnet (lauter orange Warnung bei jedem dritten Auftreten in Folge), und dann gilt der konservative Reserve — niemals stillschweigend unterberichtet.
+2. **Ehrliche Schwelle eingebaut:** Seit Teil 2 der präzisen Zählung (13.12) zählt die Messung die angebotenen Tool-Schemas exakt über die SDK-Template-Oberfläche (`applyPromptTemplate({ toolDefinitions })`, verifiziert gegen SDK 2.1.0) — keine Projektionskonstante und kein `toolSchemaReserveTokens` nötig. Verweigert ein Chat-Template die Definitionen, werden die Zahlen als schema-blind gekennzeichnet (lauter orange Warnung bei jedem dritten Auftreten in Folge), und dann gilt der konservative Reserve — niemals stillschweigend unterberichtet.
 
 ## Empfohlene Einstellungen (qwen3.8-27b@q4_k_m, 128k-Fenster)
 
@@ -81,7 +81,7 @@ Gate-Disziplin liegt in diesem Repo: typecheck · lint · build · vitest (24 Da
 
 1. `Tool use session: opened=true tools=N` im Server-Log, **N > 0** und N ≈ Anzahl aktiver ai_toolbox-Tools (beweist, dass `startToolUseSession` fremde Tools durchgibt — experimentelle API).
 2. Eine kleine agentische Schleife übersteht eine Kompaktierung ohne Tool-Paarungs-Fehler (`isSafeCut`).
-3. SDK ^1.5.0 (dieses Plugin) und ai_toolbox (^1.5.0) booten nebeneinander ohne Konflikt.
+3. SDK ^2.1.0 (dieses Plugin); ai_toolbox verwendet eine eigene SDK-Version (^1.5.0) — die beiden Plugins werden unabhängig versioniert.
 
 ## Phase 2 (nach Live-Verifizierung, nur falls nötig)
 

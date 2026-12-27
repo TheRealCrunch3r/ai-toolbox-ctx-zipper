@@ -77,7 +77,7 @@ Both answers arrive as one Context-labelled block that never reaches the model (
 1. Server log shows `Tool use session: opened=true tools=N` with **N > 0** and N ≈ number of active
    ai_toolbox tools — proves foreign-tool pass-through works (experimental SDK API).
 2. A small agentic loop survives a compaction without tool-pairing errors (`isSafeCut`).
-3. SDK ^1.5.0 on both sides boots side by side without conflict.
+3. SDK ^2.1.0 for this plugin; ai_toolbox pins its own SDK line (^1.5.0) — the plugins are versioned independently.
 4. `[CtxZipper][diag]` lines in `%USERPROFILE%/.lmstudio/server-logs/…` confirm offload events, retention
    messages and — if a measure ever fails — the observable degradation fallback.
 

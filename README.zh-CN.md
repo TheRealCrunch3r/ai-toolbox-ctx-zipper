@@ -43,7 +43,7 @@ LM Studio 核心禁止在同一插件内同时存在 tools-provider 与 `predict
 搭配任意来源的工具时，相对双插件方案仍有两点限制：
 
 1. **没有精细 governor：**`maxToolResultTokens` 只能粗略覆盖单个超大结果；形状保持与共享轮次预算来自 ai_toolbox。
-2. **阈值诚实内置：**自精确计数二期（13.12）起，测量通过 SDK 模板接口（`applyPromptTemplate({ toolDefinitions })`，已对照 SDK 1.5.0 验证）精确计入所提供的工具 schema——无需投影常数，也无需 `toolSchemaReserveTokens`。若聊天模板拒绝定义，数字会被标记为 schema-blind（连续第三次拒绝时发出醒目的橙色警告），此时采用保守预留——绝不静默少报。
+2. **阈值诚实内置：**自精确计数二期（13.12）起，测量通过 SDK 模板接口（`applyPromptTemplate({ toolDefinitions })`，已对照 SDK 2.1.0 验证）精确计入所提供的工具 schema——无需投影常数，也无需 `toolSchemaReserveTokens`。若聊天模板拒绝定义，数字会被标记为 schema-blind（连续第三次拒绝时发出醒目的橙色警告），此时采用保守预留——绝不静默少报。
 
 ## 推荐设置（qwen3.8-27b@q4_k_m，128k 窗口）
 
@@ -81,7 +81,7 @@ npm test               :: vitest — 45 个文件 / 403 项测试全绿
 
 1. 服务器日志出现 `Tool use session: opened=true tools=N`，**N > 0** 且 N ≈ ai_toolbox 活动工具数（证明 `startToolUseSession` 透传外部工具——实验性 API）。
 2. 小型 agent 循环在压缩后存活，无工具配对错误（`isSafeCut`）。
-3. SDK ^1.5.0（本插件）与 ai_toolbox（^1.5.0）并存启动不冲突。
+3. SDK ^2.1.0（本插件）；ai_toolbox 使用其自身的 SDK 版本（^1.5.0）——两个插件独立版本化。
 
 ## 二期（在线验证之后，仅在必要时）
 

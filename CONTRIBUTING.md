@@ -7,7 +7,7 @@ Dev workflow for the compaction half of the two-plugin setup. Docs map: [README.
 - TypeScript 5.x (strict), ESM-era Node ≥ 20
 - ESLint 9 flat config (`eslint.config.mjs`), typescript-eslint 8
 - Vitest for tests — no Jest, no canon of its own
-- `@lmstudio/sdk` ^1.5.0 + zod 3.x as the only runtime dependencies
+- `@lmstudio/sdk` ^2.1.0 + zod 3.x as the only runtime dependencies
 
 ## Gates (all must be green before any commit)
 

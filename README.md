@@ -60,7 +60,7 @@ With tools (from any source) two limitations remain compared to two-plugin opera
    shape preservation with a shared turn budget comes from ai_toolbox.
 2. **Threshold honesty is built in:** since accurate-count part 2 (13.12) the measurement counts the
    offered tool schemas exactly through the SDK template surface (`applyPromptTemplate({ toolDefinitions })`,
-   probe-verified against SDK 1.5.0), so no projection constant and no `toolSchemaReserveTokens` are needed.
+   verified against the installed SDK 2.1.0 d.ts), so no projection constant and no `toolSchemaReserveTokens` are needed.
    If a chat template refuses definitions, figures are marked schema-blind (loud orange warning every third
    consecutive refusal) and the conservative reserve applies then — never silently under-reported.
 
@@ -101,7 +101,7 @@ Gate discipline lives in this repo: typecheck · lint · build · vitest (45 fil
 1. `Tool use session: opened=true tools=N` in the server log, **N > 0** and N ≈ number of active
    ai_toolbox tools (proves `startToolUseSession` passes foreign tools through — experimental API).
 2. A small agentic loop survives a compaction without tool-pairing errors (`isSafeCut`).
-3. SDK ^1.5.0 (this plugin) and ai_toolbox (^1.5.0) boot side by side without conflict.
+3. SDK ^2.1.0 (this plugin); ai_toolbox pins its own SDK line (^1.5.0) — the plugins are versioned independently.
 
 ## Phase 2 (after live verification, only if necessary)
 

@@ -43,7 +43,7 @@ Sin ai_toolbox esto es un compresor de contexto independiente de pleno derecho: 
 Con herramientas (de cualquier fuente) quedan dos limitaciones frente a la operación de dos plugins:
 
 1. **Sin governor fino:** `maxToolResultTokens` solo cubre de forma aproximada resultados gigantes individuales; la preservación de forma con presupuesto de turno compartido viene de ai_toolbox.
-2. **Umbral honesto integrado:** desde la parte 2 de la contabilidad exacta (13.12), la medición cuenta los esquemas de herramientas ofrecidos exactamente mediante la superficie de plantilla del SDK (`applyPromptTemplate({ toolDefinitions })`, verificado contra el SDK 1.5.0) — no hacen falta una constante de proyección ni `toolSchemaReserveTokens`. Si una plantilla rechaza las definiciones, las cifras se marcan como schema-blind (aviso naranja audible en el tercer rechazo consecutivo) y la reserva conservadora aplica entonces — nunca infrareportado en silencio.
+2. **Umbral honesto integrado:** desde la parte 2 de la contabilidad exacta (13.12), la medición cuenta los esquemas de herramientas ofrecidos exactamente mediante la superficie de plantilla del SDK (`applyPromptTemplate({ toolDefinitions })`, verificado contra el SDK 2.1.0) — no hacen falta una constante de proyección ni `toolSchemaReserveTokens`. Si una plantilla rechaza las definiciones, las cifras se marcan como schema-blind (aviso naranja audible en el tercer rechazo consecutivo) y la reserva conservadora aplica entonces — nunca infrareportado en silencio.
 
 ## Ajustes recomendados (qwen3.8-27b@q4_k_m, ventana 128k)
 
@@ -81,7 +81,7 @@ La disciplina de puertas vive en este repo: typecheck · lint · build · vitest
 
 1. `Tool use session: opened=true tools=N` en el log del servidor, **N > 0** y N ≈ número de herramientas activas de ai_toolbox (prueba que `startToolUseSession` deja pasar herramientas ajenas — API experimental).
 2. Un bucle agéntico pequeño sobrevive una compactación sin errores de emparejamiento (`isSafeCut`).
-3. SDK ^1.5.0 (este plugin) y ai_toolbox (^1.5.0) arrancan lado a lado sin conflicto.
+3. SDK ^2.1.0 (este plugin); ai_toolbox usa su propia versión del SDK (^1.5.0) — los dos plugins se versionan de forma independiente.
 
 ## Fase 2 (tras verificación en vivo, solo si es necesario)
 

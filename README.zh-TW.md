@@ -43,7 +43,7 @@ LM Studio 核心禁止在同一外掛內同時存在 tools-provider 與 `predict
 搭配任意來源的工具時，相對雙外掛方案仍有兩點限制：
 
 1. **沒有精細 governor：**`maxToolResultTokens` 只能粗略覆蓋單個超大結果；形狀保持與共享輪次預算來自 ai_toolbox。
-2. **閾值誠實內建：**自精確計數二期（13.12）起，測量透過 SDK 模板介面（`applyPromptTemplate({ toolDefinitions })`，已對照 SDK 1.5.0 驗證）精確計入所提供的工具 schema——無需投影常數，也無需 `toolSchemaReserveTokens`。若聊天範本拒絕定義，數字會被標記為 schema-blind（連續第三次拒絕時發出醒目的橘色警告），此時採用保守預留——絕不靜默少報。
+2. **閾值誠實內建：**自精確計數二期（13.12）起，測量透過 SDK 模板介面（`applyPromptTemplate({ toolDefinitions })`，已對照 SDK 2.1.0 驗證）精確計入所提供的工具 schema——無需投影常數，也無需 `toolSchemaReserveTokens`。若聊天範本拒絕定義，數字會被標記為 schema-blind（連續第三次拒絕時發出醒目的橘色警告），此時採用保守預留——絕不靜默少報。
 
 ## 建議設定（qwen3.8-27b@q4_k_m，128k 視窗）
 
@@ -81,7 +81,7 @@ npm test               :: vitest — 45 個檔案 / 403 項測試全綠
 
 1. 伺服器日誌出現 `Tool use session: opened=true tools=N`，**N > 0** 且 N ≈ ai_toolbox 活動工具數（證明 `startToolUseSession` 透傳外部工具——實驗性 API）。
 2. 小型 agent 循環在壓縮後存活，無工具配對錯誤（`isSafeCut`）。
-3. SDK ^1.5.0（本外掛）與 ai_toolbox（^1.5.0）並存啟動不衝突。
+3. SDK ^2.1.0（本外掛）；ai_toolbox 使用其自身的 SDK 版本（^1.5.0）——兩個外掛獨立版本化。
 
 ## 二期（線上驗證之後，僅在必要時）
 

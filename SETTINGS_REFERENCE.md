@@ -10,7 +10,7 @@ everything else passes through unchanged.)
 
 Every field is registered via `context.withGlobalConfigSchematics` — the ai_toolbox Option-A pattern:
 **one shared value per field across all chats and restarts**, read through
-`BaseController#getGlobalPluginConfig` (`ctl.getGlobalPluginConfig(configSchematics)`, SDK 1.5.0).
+`BaseController#getGlobalPluginConfig` (`ctl.getGlobalPluginConfig(configSchematics)`, SDK 2.1.0).
 
 > ⚠️ **Migration note:** values saved under the old per-chat registration do NOT carry over. Fields
 > start from the defaults below until touched again in the settings menu.

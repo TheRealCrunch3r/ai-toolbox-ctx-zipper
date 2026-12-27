@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [Unreleased]
+
+### Changed
+- Upgraded `@lmstudio/sdk` 1.5.0 to 2.1.0 (`^2.1.0`; lockfile pins exactly 2.1.0). No source changes were needed: the used SDK surface is unchanged (zero removed top-level exports in the d.ts diff, typecheck clean).
+- Documentation and code comments refreshed from SDK 1.5 to 2.1.0 where re-verified against the installed 2.1.0 `dist/index.d.ts`; unverified claims were made version-neutral or marked pending. No version bump (still v0.2.2).
+- Live LM Studio behaviour on SDK 2.1.0 remains unverified; the test suite runs against the `src/sdkPort.ts` fake seam.
+
 ## [0.2.2] - 2026-12-27
 
 ### Added
