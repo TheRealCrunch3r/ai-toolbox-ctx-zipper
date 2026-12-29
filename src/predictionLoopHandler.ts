@@ -57,6 +57,49 @@ import { buildToolDefinitions, type FunctionSchemaPort } from "./schemaAccountin
 import { capTools } from "./toolCap";
 import { claimAnnouncement, getUpdateStatus, LOCAL_VERSION } from "./updateChecker";
 
+/**
+ * Arc B (29.12 audit): in-flight guard for the compaction pipeline. When a pass fails, the
+ * window still sits above the trigger, so the NEXT turn re-fires the whole pipeline —
+ * minutes of doomed model calls per message, no progress. One pass runs per engine handle at
+ * a time; after a FAILURE the handle is quarantined for COOLDOWN_MS so the user's message
+ * still goes through (the degraded path above) while the window cools down. Success, skips,
+ * and forced (#compact/#compress) passes are never quarantined: the user explicitly asked,
+ * and a succeeded pass moves the window under the trigger anyway.
+ */
+const COMPACTION_FAILURE_COOLDOWN_MS = 60_000;
+const compactionInFlight = new WeakMap<object, Promise<void>>();
+const compactionFailedAt = new WeakMap<object, number>();
+
+/** True while a compaction pass is running for this engine handle, or one failed within the
+ *  cooldown window. Only consulted for automatic passes; forced passes bypass it. */
+export function isCompactionQuarantined(source: object): boolean {
+  if (compactionInFlight.has(source)) return true;
+  const failedAt = compactionFailedAt.get(source);
+  if (failedAt === undefined) return false;
+  if (Date.now() - failedAt >= COMPACTION_FAILURE_COOLDOWN_MS) {
+    compactionFailedAt.delete(source);
+    return false;
+  }
+  return true;
+}
+
+/** Marks a failure for the cooldown window and records the live pass promise so concurrent
+ *  turns for the same handle do not stack a second pipeline behind it. */
+export function markCompactionQuarantine(
+  source: object,
+  pass: Promise<void> | undefined,
+): void {
+  compactionFailedAt.set(source, Date.now());
+  if (pass !== undefined) compactionInFlight.set(source, pass);
+}
+
+/** Clears the quarantine bookkeeping for this handle: called when a pass SUCCEEDS (the
+ *  window moved under the trigger) and when a forced pass starts (explicit user intent). */
+export function clearCompactionQuarantine(source: object): void {
+  compactionFailedAt.delete(source);
+  compactionInFlight.delete(source);
+}
+
 // Phase 4: these came from deriving the SDK's unexported controller types; the ports in
 // ./sdkPort name them directly, so no Awaited<ReturnType<...>> gymnastics are needed.
 type ToolUseSession = ToolSessionPort;
@@ -648,6 +691,19 @@ async function prepareChat(
     }
   }
 
+  // Arc B in-flight guard: a pass already running (or one that just failed within the
+  // cooldown window) for this engine handle means this turn sends the full history instead
+  // of stacking another doomed pipeline behind it. Forced passes bypass: explicit user intent.
+  if (mode !== "force" && isCompactionQuarantined(source)) {
+    ctl.debug(
+      "Compaction skipped: a pass is in flight or failed within the cooldown window for this model.",
+    );
+    diagWarn(
+      "[CtxZipper][diag][WARN] Compaction SKIPPED (in-flight/quarantine guard): pass running or recent failure on this handle.",
+    );
+    return { chat: candidate, ctx: before, outcome: forced({ compacted: false, skipped: "in-flight" }) };
+  }
+
   const splitIndex = await findSplitIndex(messages, systemCount, keepRecentTokens, message =>
     cachedCount(source, renderTranscriptForAccounting([message])),
   );
@@ -894,7 +950,8 @@ async function prepareChat(
           'holds. The recent messages kept verbatim are too large on their own — lower "Recent ' +
           'context kept verbatim", or ask the tools for less output.',
       );
-      return { chat: candidate, ctx: after, outcome: forced({ compacted: true, stillTooBig: true, tokensBefore: before.used, tokensAfter: after.used }) };
+      clearCompactionQuarantine(source);
+    return { chat: candidate, ctx: after, outcome: forced({ compacted: true, stillTooBig: true, tokensBefore: before.used, tokensAfter: after.used }) };
     }
 
     // P3c announce: when S1 actually removed something, the line says so — "24 messages summarized"
@@ -923,10 +980,14 @@ async function prepareChat(
     );
     // The post-compaction measurement is what the model actually receives — that is the number the
     // footer should show, not the pre-compaction prompt.
+    clearCompactionQuarantine(source);
     return { chat: candidate, ctx: after, outcome: forced({ compacted: true, tokensBefore: before.used, tokensAfter: after.used }) };
   } catch (error) {
     // A failed compaction must not cost the user their message. Sending the full history may
     // overflow, but that is the behaviour they had before this plugin existed.
+    // Arc B: quarantine this handle so the next turns do not re-fire a pipeline that just
+    // failed against an unchanged window. The user's message still goes through below.
+    markCompactionQuarantine(source, undefined);
     ctl.debug("Compaction failed:", error);
     console.log("[CtxZipper][diag] Compaction FAILED:", error instanceof Error ? (error.stack || String(error)) : String(error));
     announce?.setStyle({ type: "customLabel", label: "Context", color: "red" });

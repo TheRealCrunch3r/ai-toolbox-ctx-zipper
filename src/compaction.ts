@@ -792,7 +792,11 @@ export async function settleOnAbort(
   const cancelOnce = () => {
     if (cancelled) return;
     cancelled = true;
-    void prediction.cancel().catch(() => undefined);
+    // Duck-typed: the real engine classes always carry cancel(), but test doubles and
+    // older fakes may not — a missing cancel() must not become an unhandled TypeError.
+    if (typeof prediction?.cancel === "function") {
+      void Promise.resolve(prediction.cancel()).catch(() => undefined);
+    }
   };
   if (signal.aborted) cancelOnce();
   else signal.addEventListener("abort", cancelOnce, { once: true });

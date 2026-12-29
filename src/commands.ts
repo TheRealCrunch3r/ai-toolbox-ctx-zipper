@@ -68,7 +68,8 @@ export interface CompactionOutcome {
     | "archive-failed"
     | "archive-paused"
     | "failed"
-    | "no-tokenizer";
+    | "no-tokenizer"
+    | "in-flight";
   /** Measured window fill before/after — present whenever a measurement existed. */
   tokensBefore?: number;
   tokensAfter?: number;
