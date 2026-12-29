@@ -124,12 +124,12 @@ describe("over-budget simulation (128k window, ~400% usage, boost on, prior comp
 
     // Bounded generations (the crash-resilience invariant): EVERY respond carries maxTokens,
     // selection calls are capped at BOOST_SELECTION_MAX_TOKENS (512), everything else at the
-    // Boost-A summarizer bound (2400 — the doubled-bound retry ceiling stays below 4800 only on
+    // Boost-A summarizer bound (4800 — the doubled-bound retry ceiling stays below 9600 only on
     // retry, and this fake never triggers it).
     expect(calls.length).toBeGreaterThan(0);
     for (const call of calls) {
       expect(call.opts?.maxTokens).toBeDefined();
-      expect(call.opts?.maxTokens).toBeLessThanOrEqual(2400);
+      expect(call.opts?.maxTokens).toBeLessThanOrEqual(4800);
       expect(call.opts?.signal).toBeInstanceOf(AbortSignal);
     }
     const selectionCalls = calls.filter(call => call.kind === "selection");
@@ -177,7 +177,7 @@ describe("over-budget simulation (128k window, ~400% usage, boost on, prior comp
     expect(secondSelections.length).toBe(24);
     for (const call of secondCalls) {
       expect(call.opts?.maxTokens).toBeDefined();
-      expect(call.opts?.maxTokens).toBeLessThanOrEqual(2400);
+      expect(call.opts?.maxTokens).toBeLessThanOrEqual(4800);
     }
   });
 });

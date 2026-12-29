@@ -7,6 +7,7 @@
  */
 import { describe, expect, it, vi } from "vitest";
 import { mergeStates } from "../compaction";
+import { createPredictPassGuard } from "../predictLock";
 
 const SIGNAL = new AbortController().signal;
 const STATES = ["state one", "state two"];
@@ -46,21 +47,33 @@ describe("boostMode reasoning best-effort (runPrompt via mergeStates)", () => {
   });
 
   it("boost on: bounds maxTokens and prepends the no-deliberation directive", async () => {
-    const respond = vi.fn(async () => ({
-      content: "DOC",
-      nonReasoningContent: "DOC",
-      stats: {},
-    }));
-    await mergeStates({ respond } as never, STATES, SIGNAL, true);
+    const parent = new AbortController();
+    let childAbortedOnParentAbort: boolean | undefined;
+    const respond = vi.fn(async (_chat: unknown, opts?: { signal?: AbortSignal }) => {
+      // Abort the parent while the call is in flight (listener still live):
+      // runPrompt must forward it to the linked child signal it passes on.
+      if (opts?.signal) {
+        parent.abort();
+        childAbortedOnParentAbort = opts.signal.aborted;
+      }
+      return {
+        content: "DOC",
+        nonReasoningContent: "DOC",
+        stats: {},
+      };
+    });
+    await mergeStates({ respond } as never, STATES, parent.signal, true);
     const opts = (respond.mock.calls[0] as unknown[])[1] as { maxTokens?: number; signal?: AbortSignal };
-    expect(opts.maxTokens).toBe(2400);
-    expect(opts.signal).toBe(SIGNAL);
+    expect(opts.maxTokens).toBe(4800);
+    // Child signal, not the caller's by identity (timeout bound) — but linked.
+    expect(opts.signal).not.toBe(parent.signal);
+    expect(childAbortedOnParentAbort).toBe(true);
     expect(promptOf(respond.mock.calls[0] as unknown[])).toContain("do not think aloud");
   });
 
   it("boost on + truncation: exactly one retry, retry carries a doubled bound (never unbounded)", async () => {
     const respond = vi.fn(async (_chat: unknown, opts?: { maxTokens?: number }) => {
-      if (opts?.maxTokens !== undefined && opts.maxTokens <= 2400) {
+      if (opts?.maxTokens !== undefined && opts.maxTokens <= 4800) {
         return {
           content: "cut off mid sentence",
           nonReasoningContent: "cut off mid sentence",
@@ -73,7 +86,7 @@ describe("boostMode reasoning best-effort (runPrompt via mergeStates)", () => {
     expect(out).toBe("full summary");
     expect(respond).toHaveBeenCalledTimes(2);
     const retryOpts = (respond.mock.calls[1] as unknown[])[1] as { maxTokens?: number };
-    expect(retryOpts.maxTokens).toBe(4800);
+    expect(retryOpts.maxTokens).toBe(9600);
   });
 
   it("boost on: prefers nonReasoningContent when present", async () => {
@@ -154,7 +167,7 @@ describe("boostMode reasoning best-effort (runPrompt via mergeStates)", () => {
 
   it("boost on + double truncation: a longer usable first attempt beats a shorter retry", async () => {
     const respond = vi.fn(async (_chat: unknown, opts?: { maxTokens?: number }) => {
-      if (opts?.maxTokens !== undefined && opts.maxTokens <= 2400) {
+      if (opts?.maxTokens !== undefined && opts.maxTokens <= 4800) {
         return {
           content: "## Objective\nfirst attempt, longer and usable",
           nonReasoningContent: "## Objective\nfirst attempt, longer and usable",
@@ -174,7 +187,7 @@ describe("boostMode reasoning best-effort (runPrompt via mergeStates)", () => {
 
   it("boost on + double truncation: falls back to the first attempt when the retry is deliberation-only", async () => {
     const respond = vi.fn(async (_chat: unknown, opts?: { maxTokens?: number }) => {
-      if (opts?.maxTokens !== undefined && opts.maxTokens <= 2400) {
+      if (opts?.maxTokens !== undefined && opts.maxTokens <= 4800) {
         return {
           content: "## Objective\nusable first attempt",
           nonReasoningContent: "## Objective\nusable first attempt",
@@ -187,8 +200,53 @@ describe("boostMode reasoning best-effort (runPrompt via mergeStates)", () => {
         stats: { stopReason: "maxPredictedTokensReached" },
       };
     });
-    const out = await mergeStates({ respond } as never, STATES, SIGNAL, true);
-    expect(out).toBe("## Objective\nusable first attempt");
+    const deliberationOut = await mergeStates({ respond } as never, STATES, SIGNAL, true);
+    expect(deliberationOut).toBe("## Objective\nusable first attempt");
     expect(respond).toHaveBeenCalledTimes(2);
   });
 });
+
+describe("runPrompt timeout + transport quarantine (via mergeStates)", () => {
+  it("aborts a stalled summarizer after the timeout bound", async () => {
+    const respond = vi.fn((_chat: unknown, opts?: { signal?: AbortSignal }) => {
+      const signal = opts?.signal;
+      return new Promise<never>((_resolve, reject) => {
+        if (signal?.aborted) {
+          reject(signal.reason instanceof Error ? signal.reason : new Error("aborted"));
+          return;
+        }
+        signal?.addEventListener("abort", () => reject(signal.reason instanceof Error ? signal.reason : new Error("aborted")), { once: true });
+      });
+    });
+    await expect(mergeStates({ respond } as never, STATES, SIGNAL, false, undefined, 20)).rejects.toThrow(
+      /Summarizer timed out after 20 ms/,
+    );
+    expect(respond).toHaveBeenCalledTimes(1);
+  });
+
+  it("quarantines the rest of the pass after a transport failure, without new engine calls", async () => {
+    const respond = vi.fn(async () => {
+      throw new Error("Engine protocol predict request failed: fetch failed");
+    });
+    const guard = createPredictPassGuard();
+    await expect(mergeStates({ respond } as never, STATES, SIGNAL, false, guard)).rejects.toThrow(/fetch failed/);
+    await expect(mergeStates({ respond } as never, STATES, SIGNAL, false, guard)).rejects.toThrow(/fetch failed/);
+    expect(respond).toHaveBeenCalledTimes(1);
+    // A fresh pass (fresh guard) is allowed to call the engine again.
+    await expect(mergeStates({ respond } as never, STATES, SIGNAL, false, createPredictPassGuard())).rejects.toThrow(
+      /fetch failed/,
+    );
+    expect(respond).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not quarantine on non-transport errors", async () => {
+    const respond = vi.fn(async () => {
+      throw new Error("Context size has been exceeded.");
+    });
+    const guard = createPredictPassGuard();
+    await expect(mergeStates({ respond } as never, STATES, SIGNAL, false, guard)).rejects.toThrow(/Context size/);
+    await expect(mergeStates({ respond } as never, STATES, SIGNAL, false, guard)).rejects.toThrow(/Context size/);
+    expect(respond).toHaveBeenCalledTimes(2);
+  });
+});
+

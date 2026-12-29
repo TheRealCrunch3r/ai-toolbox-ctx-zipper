@@ -9,6 +9,13 @@ import { type FunctionSchemaPort } from "./schemaAccounting";
 import { safeSlice } from "./textSafety";
 import { chunkText, planSelection, runSelection } from "./selection";
 import { diag, diagWarn } from "./diag";
+import {
+  createPredictPassGuard,
+  isTransportError,
+  noteTransportFailure,
+  runPredictExclusive,
+  type PredictPassGuard,
+} from "./predictLock";
 
 /**
  * The compaction core: decides where the live history gets cut, what the model still sees verbatim,
@@ -735,8 +742,8 @@ export function cleanPersistedSummary(text: string): string {
 }
 
 // Boost Mode A (reasoning best-effort): bound the generation so a thinking summarizer cannot burn
-// its window on deliberation. 2400 tokens is generous for the fixed-section state documents.
-const BOOST_SUMMARY_MAX_TOKENS = 2400;
+// its window on deliberation. 4800 tokens is generous for the fixed-section state documents.
+const BOOST_SUMMARY_MAX_TOKENS = 4800;
 const BOOST_NO_DELIBERATION_DIRECTIVE =
   "Formatting rule: do not think aloud. No planning prose and no thinking/reasoning tags - reply with the requested document only.";
 // Boost Mode C (selection): the same bounded-generation doctrine as Boost A. The answer is a tiny
@@ -747,12 +754,59 @@ const BOOST_NO_DELIBERATION_DIRECTIVE =
 // without maxTokens support ignore the field (same doctrine as runPrompt).
 const BOOST_SELECTION_MAX_TOKENS = 512;
 
+/** Hard bound for one summarizer call. Previously runPrompt had no timeout of its own
+ *  (only the caller's signal), so a deliberating model could hold the engine — and
+ *  block every later predict — indefinitely. The bound is cooperative: it aborts the
+ *  child signal passed to respond(); the per-handle mutex still serializes started calls. */
+const SUMMARIZER_TIMEOUT_MS = 120_000;
+
+async function respondWithTimeout(
+  source: TokenSource,
+  chat: Chat,
+  opts: { maxTokens?: number },
+  parentSignal: AbortSignal,
+  timeoutMs: number = SUMMARIZER_TIMEOUT_MS,
+) {
+  const controller = new AbortController();
+  const onParentAbort = () => controller.abort();
+  if (parentSignal.aborted) controller.abort();
+  else parentSignal.addEventListener("abort", onParentAbort, { once: true });
+  const timer = setTimeout(
+    () => controller.abort(new Error(`Summarizer timed out after ${timeoutMs} ms`)),
+    timeoutMs,
+  );
+  try {
+    return await runPredictExclusive(source, async () =>
+      source.respond(chat, { ...opts, signal: controller.signal }),
+    );
+  } finally {
+    clearTimeout(timer);
+    parentSignal.removeEventListener("abort", onParentAbort);
+  }
+}
+
 async function runPrompt(
   source: TokenSource,
   prompt: string,
   signal: AbortSignal,
   boostMode = false,
+  guard?: PredictPassGuard,
+  timeoutMs: number = SUMMARIZER_TIMEOUT_MS,
 ): Promise<string> {
+  // Transport quarantine: once any call in this pass died at the transport
+  // level, do not open another channel on the dead transport — fail fast
+  // with the original error so the pass aborts instead of hammering it.
+  if (guard?.transportFailed) {
+    throw guard.transportError instanceof Error ? guard.transportError : new Error("predict transport failed earlier in this pass — quarantined");
+  }
+  const attempt = async (callOpts: { maxTokens?: number }) => {
+    try {
+      return await respondWithTimeout(source, Chat.from([{ role: "user", content: prompt }]), callOpts, signal, timeoutMs);
+    } catch (error) {
+      if (guard !== undefined && isTransportError(error)) noteTransportFailure(guard, error);
+      throw error;
+    }
+  };
   // One choke point for every summarizer output in the plugin (summarize non-LLM path, chunked summarize, mergeStates).
   // The bound rides in as a plain (non-fresh) opts object: LLM.respond honours maxTokens;
   // LLMGeneratorHandle.respond has no such field and simply ignores it - degradation, never failure.
@@ -787,14 +841,14 @@ async function runPrompt(
     return cleaned;
   };
 
-  let reply = await source.respond(Chat.from([{ role: "user", content: prompt }]), opts);
+  let reply = await attempt(opts);
   const stopReason = (reply as { stats?: { stopReason?: string } }).stats?.stopReason;
   const firstReply = reply;
   if (boostMode && stopReason === "maxPredictedTokensReached") {
     diag(`[CtxZipper][diag][INFO] boost summary hit maxTokens=${BOOST_SUMMARY_MAX_TOKENS} - retrying once with a doubled bound`);
     // Doubled bound, never unbounded: a deliberating summarizer must not be able to generate until
     // the context/KV is exhausted (the unbounded retry was the one engine-load path boost mode opened).
-    reply = await source.respond(Chat.from([{ role: "user", content: prompt }]), { signal, maxTokens: BOOST_SUMMARY_MAX_TOKENS * 2 });
+    reply = await attempt({ maxTokens: BOOST_SUMMARY_MAX_TOKENS * 2 });
     const retryStop = (reply as { stats?: { stopReason?: string } }).stats?.stopReason;
     if (retryStop === "maxPredictedTokensReached") {
       // Loud degradation (invariant 5): a retry that ALSO truncates is
@@ -935,13 +989,16 @@ export async function summarize(
     return { summary: cleanPersistedSummary(options.priorSummary ?? "").trim(), chunksTotal: 0, chunksSummarized: 0 };
   }
 
+  // One fresh guard per pass: a transport failure anywhere in this pass
+  // quarantines every later predict call in it (see runPrompt).
+  const guard = createPredictPassGuard();
   if (!isLLM(engine)) {
-    const summary = await runPrompt(engine, summarizePrompt(renderTranscript(transcript)), options.signal, options.boostMode);
+    const summary = await runPrompt(engine, summarizePrompt(renderTranscript(transcript)), options.signal, options.boostMode, guard);
     // Same single-call fold as the chunked path (P2): the standing summary, when present, rides along
     // in one mergeStates call instead of a second generation at the call site.
     const prior = cleanPersistedSummary(options.priorSummary ?? "");
     const states = prior.trim() !== "" ? [prior, summary] : [summary];
-    return { summary: await mergeStates(engine, states, options.signal, options.boostMode), chunksTotal: 1, chunksSummarized: 1 };
+    return { summary: await mergeStates(engine, states, options.signal, options.boostMode, guard), chunksTotal: 1, chunksSummarized: 1 };
   }
 
   // Namespaced cache key: the budget is part of what shaped each rendered chunk, so changing
@@ -1014,13 +1071,26 @@ export async function summarize(
         // answer is tiny, so the cap is pure runaway insurance. Prefer the reasoning-stripped text
         // when the SDK parsed reasoning out (same doctrine as runPrompt's Boost A), falling back
         // to the full content when it is empty or missing.
-        const reply = await engine.respond(Chat.from([{ role: "user", content: prompt }]), { signal, maxTokens: BOOST_SELECTION_MAX_TOKENS });
+        let reply;
+        try {
+          reply = await runPredictExclusive(engine, () => engine.respond(Chat.from([{ role: "user", content: prompt }]), { signal, maxTokens: BOOST_SELECTION_MAX_TOKENS }));
+        } catch (error) {
+          // Selection's own batch quarantine stops further BATCHES, but the
+          // pass would still fall through to fallback summarization below —
+          // latch the guard so that path fails fast instead of opening a
+          // new channel on the dead transport.
+          if (isTransportError(error)) noteTransportFailure(guard, error);
+          throw error;
+        }
         const nonReasoningContent =
           typeof reply.nonReasoningContent === "string" ? reply.nonReasoningContent : "";
         return nonReasoningContent.trim() !== "" ? nonReasoningContent : reply.content;
       },
       options.signal,
     );
+    if (guard.transportFailed) {
+      throw guard.transportError instanceof Error ? guard.transportError : new Error("predict transport failed during selection — quarantined");
+    }
     let keptChunks = 0;
     for (let i = 0; i < plan.groups.length; i += 1) {
       const outcome = outcomes[i];
@@ -1094,7 +1164,7 @@ export async function summarize(
         diag(`[CtxZipper][diag] chunk-cache entry was empty after deliberation cleaning — regenerating part ${position + 1}/${chunks.length}`);
       }
       options.onProgress?.(`Compacting context… (part ${position + 1}/${chunks.length})`);
-      const partial = await runPrompt(engine, summarizePrompt(rendered), options.signal, options.boostMode);
+      const partial = await runPrompt(engine, summarizePrompt(rendered), options.signal, options.boostMode, guard);
       if (options.cache.setMany !== undefined) {
         pending.push([key, partial]);
       } else {
@@ -1130,7 +1200,7 @@ export async function summarize(
   if (states.filter(state => state.trim() !== "").length >= 2) {
     options.onProgress?.("Merging partial states…");
   }
-  const summary = await mergeStates(engine, states, options.signal, options.boostMode);
+  const summary = await mergeStates(engine, states, options.signal, options.boostMode, guard);
   return {
     summary,
     chunksTotal: chunks.length,
@@ -1196,6 +1266,8 @@ export async function mergeStates(
   states: Array<string>,
   signal: AbortSignal,
   boostMode = false,
+  guard?: PredictPassGuard,
+  timeoutMs?: number,
 ): Promise<string> {
   const present = states.map(state => state.trim()).filter(state => state !== "");
   if (present.length === 0) {
@@ -1204,7 +1276,7 @@ export async function mergeStates(
   if (present.length === 1) {
     return cleanPersistedSummary(present[0]).trim();
   }
-  return runPrompt(source, mergePrompt(present), signal, boostMode);
+  return runPrompt(source, mergePrompt(present), signal, boostMode, guard, timeoutMs);
 }
 
 /**
@@ -1237,7 +1309,7 @@ export async function consolidateState(source: TokenSource, state: string, optio
     `[CtxZipper][diag] consolidation: standing summary at ${tokens} tokens exceeds the ${options.budgetTokens}-token fold budget — densifying with one model call`,
   );
   // Rides runPrompt like every other summarizer output: preamble strip + authority demotion apply to folded docs too.
-  return runPrompt(source, foldPrompt(cleaned), options.signal, options.boostMode);
+  return runPrompt(source, foldPrompt(cleaned), options.signal, options.boostMode, createPredictPassGuard());
 }
 
 /**

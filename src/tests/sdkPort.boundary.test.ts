@@ -389,6 +389,29 @@ describe("act() failure handling", () => {
     expect(errorStatuses[0]?.initial.text).toMatch(/malformed tool call/i);
   });
 
+  // Live regression (28.12 12:38): peg-native grammar rejected the model's
+  // tool-call output -> EngineProtocolStreamError wrapping a 500. The host
+  // cancelled predicting on the channel; without the peg-native branch this
+  // fell through every taxonomy branch to `throw error` (raw stack trace).
+  // Now it must be phrased and swallowed, with no retry over visible output.
+  it("a peg-native predict-stream error after visible output is phrased and swallowed", async () => {
+    const world = makeWorld({
+      tools: [fakeTool("alpha")],
+      act: async opts => {
+        opts.onPredictionFragment?.(fragment("partial answer"));
+        throw errorNamed(
+          "EngineProtocolStreamError",
+          'Engine protocol predict stream returned an error: {"code":500,"message":"The model produced output that does not match the expected peg-native format","type":"server_error"}',
+        );
+      },
+    });
+    await expect(handlePredictionLoop(world.ctl)).resolves.toBeUndefined();
+    expect(world.actCalls).toBe(1);
+    const errorStatuses = world.statuses.filter(s => s.initial.status === "error");
+    expect(errorStatuses).toHaveLength(1);
+    expect(errorStatuses[0]?.initial.text).toMatch(/could not parse as a tool call/i);
+  });
+
   // Live regression (20.12 09:30): engine CUDA fault -> predict fetch "terminated"
   // (name=Error, no "Generation failed:" prefix) after 3856 fragments were emitted.
   // runPrediction correctly rethrows (retry would duplicate visible output); before the

@@ -1,3 +1,5 @@
+import { isTransportError } from "./predictLock";
+
 /**
  * Boost Mode C (Strata-style selection) — constants from STRATA_COMPACTION_ANALYSIS.md.
  *
@@ -144,32 +146,48 @@ export interface SelectionOutcome {
  * run — the caller summarizes that batch instead. An external abort also short-circuits the loop:
  * batches after the abort are marked fallen back WITHOUT touching the engine at all.
  */
+/** Upper bound on waiting for a race loser after abort/timeout. Draining is
+ *  the point — starting the next batch while the loser still generates opens
+ *  a second channel — but an unbounded wait lets a signal-ignoring runner
+ *  hang the whole pass forever. After the bound the loop proceeds; the
+ *  per-handle predict mutex in compaction still serializes real calls. */
+const DEFAULT_DRAIN_TIMEOUT_MS = 30_000;
+
 export async function runSelection(
   plan: SelectionPlan,
   run: SelectionRunner,
   signal: AbortSignal,
   timeoutMs = 15000,
+  drainTimeoutMs = DEFAULT_DRAIN_TIMEOUT_MS,
 ): Promise<SelectionOutcome[]> {
   const outcomes: SelectionOutcome[] = [];
   const timeout = Number.isFinite(timeoutMs) ? Math.max(0, timeoutMs) : 15000;
+  const drainTimeout = Number.isFinite(drainTimeoutMs) ? Math.max(0, drainTimeoutMs) : DEFAULT_DRAIN_TIMEOUT_MS;
+  let transportFailed = false;
   for (let i = 0; i < plan.batches.length; i += 1) {
     // An external abort (user stop, superseded pass) must never issue another engine call.
-    if (signal.aborted) {
+    // A transport failure (fetch failed / terminated) must not be hammered either:
+    // remaining batches fall back uncalled instead of opening new channels on a dead transport.
+    if (signal.aborted || transportFailed) {
       outcomes.push({ ids: null, fellBack: true, reason: "error" });
       continue;
     }
     const controller = new AbortController();
     let timedOut = false;
+    let interruptedFired = false;
+    let replyPromise: Promise<string> | undefined;
     let rejectInterrupted: (error: Error) => void = () => undefined;
     const interrupted = new Promise<never>((_resolve, reject) => {
       rejectInterrupted = reject;
     });
     const onExternal = () => {
+      interruptedFired = true;
       controller.abort();
       rejectInterrupted(new Error("selection aborted"));
     };
     const timer = setTimeout(() => {
       timedOut = true;
+      interruptedFired = true;
       controller.abort();
       rejectInterrupted(new Error("selection timed out"));
     }, timeout);
@@ -179,7 +197,6 @@ export async function runSelection(
       // Start the runner before racing it. If it has already returned a reply when it aborts the
       // external signal, that completed reply wins; a still-pending runner is interrupted normally.
       // This also keeps synchronous runner exceptions in the same fallback path.
-      let replyPromise: Promise<string>;
       try {
         replyPromise = Promise.resolve(run(selectionPrompt(plan.batches[i], maxIds), controller.signal));
       } catch (error) {
@@ -192,11 +209,35 @@ export async function runSelection(
           ? { ids: null, fellBack: true, reason: "unparseable" }
           : { ids, fellBack: false, reason: "ok" },
       );
-    } catch {
+    } catch (error) {
+      if (isTransportError(error)) transportFailed = true;
       outcomes.push({ ids: null, fellBack: true, reason: timedOut ? "timeout" : "error" });
     } finally {
       clearTimeout(timer);
       signal.removeEventListener("abort", onExternal);
+      // Drain a race loser before the next batch: Promise.race settles, but the
+      // underlying respond() may still be generating server-side. Starting the
+      // next batch while it runs opens a second channel on the same handle —
+      // the channelUnknown / fetch-failed failure mode. Await settlement,
+      // bounded by drainTimeout so a signal-ignoring runner cannot hang the
+      // pass forever.
+      if (interruptedFired && replyPromise !== undefined) {
+        let drainTimer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const drainedError = await Promise.race([
+            replyPromise.then(
+              () => undefined,
+              (drainError: unknown) => drainError,
+            ),
+            new Promise<undefined>((resolve) => {
+              drainTimer = setTimeout(() => resolve(undefined), drainTimeout);
+            }),
+          ]);
+          if (isTransportError(drainedError)) transportFailed = true;
+        } finally {
+          if (drainTimer !== undefined) clearTimeout(drainTimer);
+        }
+      }
     }
   }
   return outcomes;

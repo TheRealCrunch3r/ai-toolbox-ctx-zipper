@@ -26,6 +26,7 @@ import { extractOffloadHashes, recordTelemetry } from "./telemetry";
 import { injectRelevantOffloads, offloadLargeToolResults } from "./toolOffload";
 import { cachedCount } from "./tokenAccounting";
 import { diag, diagWarn } from "./diag";
+import { runPredictExclusive, runPredictExclusiveStream } from "./predictLock";
 import {
   buildChat,
   cleanPersistedSummary,
@@ -353,6 +354,14 @@ export async function handlePredictionLoop(ctl: LoopHandlerControllerPort) {
           // between marathon shape and overflow that logs alone would otherwise require cross-referencing.
           (loopTracker.rounds > 0 ? ` This reply had already run ${loopTracker.rounds} round(s).` : ""),
       });
+      return;
+    }
+
+    // Live regression (28.12 12:38): the peg-native grammar rejected the model's tool-call output and the host cancelled predicting on the channel (EngineProtocolStreamError, 500 "does not match the expected peg-native format"). Placed after the overflow check: overflows arrive in the same engine-protocol envelope. Phrase and swallow — partial output stays on screen.
+    if (isPegNativeError(error)) {
+      ctl.debug("Peg-native predict-stream failure:", message);
+      console.log("[CtxZipper][diag] PegNativeError: " + String(message).slice(0, 300));
+      ctl.createStatus({ status: "error", text: "The model produced output the engine could not parse as a tool call — often a sign it ran out of room to finish it. This reply was stopped; send another message to continue." });
       return;
     }
 
@@ -991,7 +1000,9 @@ async function runPrediction(
     // the stats footer below carries the generation numbers, so dropping it keeps both paths
     // consistent. One loop now serves both token sources — an LLM handle and a generator plugin
     // both stream fragments through respond()'s iterator.
-    const prediction = source.respond(chat, { signal: ctl.abortSignal });
+    // Same per-handle predict mutex as compaction's predict calls: the lock
+    // must be held for the whole stream, not just the call that opens it.
+    const prediction = runPredictExclusiveStream(source, () => source.respond(chat, { signal: ctl.abortSignal }));
     let contentBlock: ContentBlockControllerPort | undefined;
     let reasoningBlock: ContentBlockControllerPort | undefined;
     for await (const fragment of prediction) {
@@ -1177,10 +1188,14 @@ async function runPrediction(
       if (ctl.abortSignal.aborted) throw toAbortError(ctl.abortSignal);
       // Boundary cast: the SDK's act() demands its own Tool[] (a union that includes the
       // non-exported RemoteTool). The port shape is the structural minimum every real tool satisfies.
-      await source.act(chat, tools as unknown as Parameters<typeof source.act>[1], {
-        ...actOptions,
-        signal: attempt.signal,
-      });
+      // Same per-handle predict mutex as the respond() and compaction paths:
+      // act() opens a channel too, so it must not overlap another predict.
+      await runPredictExclusive(source, () =>
+        source.act(chat, tools as unknown as Parameters<typeof source.act>[1], {
+          ...actOptions,
+          signal: attempt.signal,
+        }),
+      );
     } catch (error) {
       // Abort the failed attempt itself before the outer handler decides whether a retry is safe.
       attempt.abort();
@@ -1326,6 +1341,15 @@ function isJsonParseError(error: unknown, depth = 0): boolean {
 function isTerminatedError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
   return /\bterminated\b/i.test(message);
+}
+
+/** LM Studio's peg-native grammar rejected the model's output (live 28.12 12:38: EngineProtocolStreamError wrapping a 500, "The model produced output that does not match the expected peg-native format"). The host cancels predicting on the channel, so phrase and swallow like a terminated fetch. Only consulted after the abort and overflow guards. */
+function isPegNativeError(error: unknown): boolean {
+  if (error === null || typeof error !== "object") return false;
+  const candidate = error as { name?: unknown; message?: unknown };
+  if (typeof candidate.message !== "string") return false;
+  if (/peg-native/i.test(candidate.message)) return true;
+  return candidate.name === "EngineProtocolStreamError" && /Engine protocol predict stream/i.test(candidate.message);
 }
 
 /** Links one SDK attempt to the host signal without sharing an abort controller across attempts. */
