@@ -1,3 +1,28 @@
+## [Unreleased]
+
+### Fixed
+
+- **Compaction mutex leak on abort/timeout (arc D, 82a3365):** a timed-out or aborted
+  selection batch left the abandoned `engine.respond` promise holding the per-handle
+  predict mutex, so the next batch queued behind a dead generation. A new exported
+  `settleOnAbort(prediction, signal)` helper bridges the AbortSignal to
+  `prediction.cancel()` (fired exactly once, rejections swallowed) at both call sites —
+  the selection runner and the summarizer timeout path — so the mutex always settles.
+- **Deliberation leaking into chat via summaries (arc C, e7c4a40):** `renderOne` fed
+  message bodies through verbatim, so thinking blocks that landed in `content` (tagged
+  `<thinking>`/`<reasoning>` spans or LM Studio LSEP deliberation) contaminated every
+  summary and, through it, the rendered chat messages. Bodies are now stripped at the
+  transcript input edge with the existing `stripDeliberationTags`, and
+  `BOOST_NO_DELIBERATION_DIRECTIVE` explicitly forbids emitting thinking tags or
+  planning prose.
+- **Compaction re-firing after a failed pass (arc B, 6c8aae2):** a failed pass left the
+  window above the trigger, so every following turn re-fired the whole pipeline. A
+  per-engine-handle guard now skips automatic passes while one is in flight or one failed
+  within a 60 s cooldown (new `skipped: "in-flight"` outcome reason); success clears the
+  quarantine and forced `#compact`/`#compress` passes bypass it. `settleOnAbort` also
+  duck-types `cancel()` so fakes without it no longer raise unhandled TypeErrors.
+
+Gates for all three: `tsc --noEmit` clean, eslint 0 errors, full suite 428/428.
 # Changelog
 
 All notable changes to this project will be documented in this file.
