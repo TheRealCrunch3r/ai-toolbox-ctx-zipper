@@ -760,6 +760,44 @@ const BOOST_SELECTION_MAX_TOKENS = 512;
  *  child signal passed to respond(); the per-handle mutex still serializes started calls. */
 const SUMMARIZER_TIMEOUT_MS = 120_000;
 
+/**
+ * Bridges an AbortSignal to a prediction's documented cancel() (stop reason
+ * `userStopped`, @lmstudio/sdk 2.1.0). Aborting a signal does NOT verifiably
+ * stop server-side generation — an abandoned engine.respond() promise would
+ * otherwise keep runPredictExclusive holding the per-handle mutex while the
+ * next batch queues behind a call nobody waits for. cancel() settles the
+ * promise, the mutex releases, and the queue moves on.
+ *
+ * Fires cancel at most once (double-abort safe), handles an already-aborted
+ * signal at call time, and swallows cancel() rejections (engine gone) — the
+ * call still settles on the prediction itself.
+ *
+ * The prediction is typed `any` on purpose: the union
+ * `OngoingPrediction | OngoingGeneratorPrediction` cannot be assigned to a
+ * single generic `PromiseLike<T>` (their `then` signatures differ), while
+ * both classes share `cancel(): Promise<void>` and the awaited result shape.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export async function settleOnAbort(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  prediction: any,
+  signal: AbortSignal,
+): Promise<any> {
+  let cancelled = false;
+  const cancelOnce = () => {
+    if (cancelled) return;
+    cancelled = true;
+    void prediction.cancel().catch(() => undefined);
+  };
+  if (signal.aborted) cancelOnce();
+  else signal.addEventListener("abort", cancelOnce, { once: true });
+  try {
+    return await prediction;
+  } finally {
+    signal.removeEventListener("abort", cancelOnce);
+  }
+}
+
 async function respondWithTimeout(
   source: TokenSource,
   chat: Chat,
@@ -777,7 +815,10 @@ async function respondWithTimeout(
   );
   try {
     return await runPredictExclusive(source, async () =>
-      source.respond(chat, { ...opts, signal: controller.signal }),
+      settleOnAbort(
+        source.respond(chat, { ...opts, signal: controller.signal }),
+        controller.signal,
+      ),
     );
   } finally {
     clearTimeout(timer);
@@ -1073,7 +1114,12 @@ export async function summarize(
         // to the full content when it is empty or missing.
         let reply;
         try {
-          reply = await runPredictExclusive(engine, () => engine.respond(Chat.from([{ role: "user", content: prompt }]), { signal, maxTokens: BOOST_SELECTION_MAX_TOKENS }));
+          reply = await runPredictExclusive(engine, () =>
+            settleOnAbort(
+              engine.respond(Chat.from([{ role: "user", content: prompt }]), { signal, maxTokens: BOOST_SELECTION_MAX_TOKENS }),
+              signal,
+            ),
+          );
         } catch (error) {
           // Selection's own batch quarantine stops further BATCHES, but the
           // pass would still fall through to fallback summarization below —
