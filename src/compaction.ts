@@ -384,7 +384,12 @@ export function countLeadingSystemMessages(messages: Array<EngineMessage>): numb
 
 function renderOne(message: EngineMessage): string {
   const blocks = [`### ${message.getRole()}`];
-  const body = message.getText().trim();
+  // Arc C: deliberation that landed in `content` (tagged thinking blocks or
+  // LM Studio LSEP spans) must not reach the summarizer transcript — it would
+  // otherwise contaminate every summary and, through it, the chat messages
+  // rendered from those summaries. Same strip pass the summary output side
+  // already applies; regex/index based, so surrogate pairs are never cut.
+  const body = stripDeliberationTags(message.getText()).trim();
   if (body !== "") {
     blocks.push(body);
   }
@@ -745,7 +750,7 @@ export function cleanPersistedSummary(text: string): string {
 // its window on deliberation. 4800 tokens is generous for the fixed-section state documents.
 const BOOST_SUMMARY_MAX_TOKENS = 4800;
 const BOOST_NO_DELIBERATION_DIRECTIVE =
-  "Formatting rule: do not think aloud. No planning prose and no thinking/reasoning tags - reply with the requested document only.";
+  "Formatting rule: do not think aloud. No planning prose and no thinking/reasoning tags - never emit <thinking>, <think>, or <reasoning> tags or deliberation text; reply with the requested document only.";
 // Boost Mode C (selection): the same bounded-generation doctrine as Boost A. The answer is a tiny
 // JSON array of 1-based IDs - a full batch of excerpts needs well under 100 tokens - so 512 is
 // generous headroom for a little prose and pure runaway insurance: a deliberating model can no
