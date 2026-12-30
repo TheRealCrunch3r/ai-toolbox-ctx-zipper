@@ -121,7 +121,14 @@ export function createFileCache(vaultPath: string, namespace = ""): SummaryCache
         const entries = await loadStore();
         entries[storageKey(key)] = value;
         enforceFileCacheBounds(entries);
-        await writeJsonAtomic(target, entries).catch(() => undefined); // disk trouble must not kill a prediction round
+        // Disk trouble must not kill a prediction round — but a lost summarize round is paid for
+        // again next pass, so the failure is named instead of swallowed.
+        await writeJsonAtomic(target, entries).catch(error => {
+          console.warn(
+            "[CtxZipper][diag] summary cache write failed; this round's results will be re-paid next pass:",
+            error instanceof Error ? error.message : String(error),
+          );
+        });
       });
     },
     async setMany(pairs) {
@@ -130,7 +137,14 @@ export function createFileCache(vaultPath: string, namespace = ""): SummaryCache
         const entries = await loadStore();
         for (const [key, value] of pairs) entries[storageKey(key)] = value;
         enforceFileCacheBounds(entries);
-        await writeJsonAtomic(target, entries).catch(() => undefined); // disk trouble must not kill a prediction round
+        // Disk trouble must not kill a prediction round — but a lost summarize round is paid for
+        // again next pass, so the failure is named instead of swallowed.
+        await writeJsonAtomic(target, entries).catch(error => {
+          console.warn(
+            "[CtxZipper][diag] summary cache write failed; this round's results will be re-paid next pass:",
+            error instanceof Error ? error.message : String(error),
+          );
+        });
       });
     },
     async pruneStale(keepPrefix) {
@@ -151,7 +165,12 @@ export function createFileCache(vaultPath: string, namespace = ""): SummaryCache
         dropped += enforceFileCacheBounds(kept);
         if (dropped > 0) {
           // Persist only when the prune actually removed something — a no-op prune costs no write.
-          await writeJsonAtomic(target, kept).catch(() => undefined);
+          await writeJsonAtomic(target, kept).catch(error => {
+            console.warn(
+              "[CtxZipper][diag] summary cache prune write failed; the pruned entries stay on disk:",
+              error instanceof Error ? error.message : String(error),
+            );
+          });
         }
       });
       return dropped;

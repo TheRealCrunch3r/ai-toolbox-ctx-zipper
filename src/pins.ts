@@ -218,7 +218,14 @@ export async function ingestPins(
     const result = enforcePinBudget(record, budgetChars);
     setBoundedMapEntry(memoryPins, memoryKeyForRecord, record, MAX_MEMORY_PIN_RECORDS);
     file[key] = record;
-    await writeJsonAtomic(pinsFile(dir), file).catch(() => {});
+    // Disk trouble must not cost the user their message, but a silently lost pin write is exactly
+    // the degradation that is impossible to diagnose after the fact — name it.
+    await writeJsonAtomic(pinsFile(dir), file).catch(error => {
+      console.warn(
+        "[CtxZipper][diag] pins persistence failed; standing pins stay memory-only until the next successful write:",
+        error instanceof Error ? error.message : String(error),
+      );
+    });
 
     if (added > 0) {
       console.log(`[CtxZipper][diag] pins harvested: ${added} new, ${record.entries.length} standing`);

@@ -115,8 +115,13 @@ export async function loadRecord(vaultPath: string, key: string): Promise<Compac
 export async function saveRecord(vaultPath: string, key: string, record: CompactionRecord): Promise<void> {
   const dir = stateDir(vaultPath);
   setBoundedMapEntry(memoryState, memoryKey(dir, key), record, MAX_MEMORY_RECORDS);
-  // Intentionally best-effort: a failing write (read-only profile, full disk) must never cost the user their message — in that case this run simply degrades to plain in-memory behavior.
-  await saveState(dir, key, record).catch(() => {});
+  // Intentionally best-effort: a failing write (read-only profile, full disk) must never cost the user their message — in that case this run simply degrades to plain in-memory behavior. The degradation is logged, though: silent state loss contradicts the diag discipline used everywhere else.
+  await saveState(dir, key, record).catch(error => {
+    console.warn(
+      "[CtxZipper][diag] archive state persistence failed; this run degrades to memory-only:",
+      error instanceof Error ? error.message : String(error),
+    );
+  });
 }
 
 /** Local timestamp in the YYYY-MM-DD-HHMMSS shape used for transcript file names. */

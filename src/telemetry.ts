@@ -180,7 +180,14 @@ export async function recordTelemetry(
     const neverRefetched = record.leftWindow.filter(hash => !refetchSet.has(hash)).length;
     setBoundedMapEntry(memoryTelemetry, memoryKeyForRecord, record, MAX_MEMORY_TELEMETRY_RECORDS);
     file[key] = record;
-    await writeJsonAtomic(`${dir}/${TELEMETRY_FILE_NAME}`, file).catch(() => {});
+    // Disk trouble must not cost the user their message, but a silently lost telemetry write is
+    // exactly the degradation that is impossible to diagnose after the fact — name it.
+    await writeJsonAtomic(`${dir}/${TELEMETRY_FILE_NAME}`, file).catch(error => {
+      console.warn(
+        "[CtxZipper][diag] telemetry persistence failed; records stay memory-only until the next successful write:",
+        error instanceof Error ? error.message : String(error),
+      );
+    });
 
     if (added > 0 || refetchedNow > 0) {
       console.log(
