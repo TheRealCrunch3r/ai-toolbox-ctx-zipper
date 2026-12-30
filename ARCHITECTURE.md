@@ -12,7 +12,7 @@ Deep dive into how ctx-zipper compacts a chat in place. User-facing behavior liv
 | `compaction.ts` | Compaction engine: measurement (`measure()`), split selection (`findSplitIndex` — backward budget walk counted in parallel windows of 8 since 16.12, identical result, early exit preserved), state-document summarization + merge (reasoning-free channel preference, deliberation-preamble strip, and linear deliberation-tag/LSEP stripping at the single model call), sequential S2 chunk loop (generation stays sequential — KV-memory doctrine) |
 | `archiveStore.ts` | Verbatim JSONL transcript store per conversation; dedup by `index`/`seq`; 50-MiB cap with **pause-not-delete** semantics (`MAX_STORE_BYTES = 50 * 1024 * 1024`); process-level watermark (16.12) — strictly-higher appends skip the whole-file dedup/seq scan; overlap, restart or missing file falls through to the full read |
 | `toolOffload.ts` | Tool results above 8000 bytes leave the context before measurement — written to `<content-hash>.txt`, replaced by a pointer with preview — and page-in is selective: `injectRelevantOffloads` BM25-scores the newest user turn against the incrementally-maintained offload corpus (full bodies) and reads a file only for actual matches (score-before-read, 16.12), swapping matching file heads back under an 8000-char budget; shared, deduplicated store capped at 50 MiB with mtime-based eviction (`Retention:` log lines) |
-| `toolCap.ts` | Per-tool reply ceiling (`maxToolResultTokens`) applied **before** the model sees a result — compaction runs ahead of the reply, not inside it |
+| `toolCap.ts` | Per-tool reply ceiling (`maxToolResultTokens`) applied **before** the model sees a result — an oversized result returns the honest spent-budget marker (never a silent blank), and an aborted invocation is abandoned with its allowance refunded; compaction runs ahead of the reply, not inside it |
 | `cache.ts` | Chunk-summary cache keyed by content hash; sealed-chunk keys stay prefix-stable across append-only growth; cache hits suppress repeat model calls (verified: `b2.calls === 0`); keys namespaced by SUMMARIZER_TRANSCRIPT_VERSION (v5, 12.27) so format changes force one clean refill instead of mixed-format merges |
 | `attachmentSheets.ts` | First-encounter fact-sheets for file attachments: verbatim facts (numbers/paths/identifiers) from readable text, hash-addressed cache under `.context-zipper-factsheets`, explicit unextractable markers with reasons; injected between pins and compressed state only for attachments below the compaction cut (P5, 13.12) |
 | `usage.ts` | `get_context_usage` tool + the `#usage` command report — one builder (`buildUsageReport`) serves both callers so the two can never drift; window %, archive/recall figures, last-compaction stats from the outcome log; rides the same recallAttached gate as `zipper_recall`, rebuilt every reply (P1b, 13.12) |
@@ -72,8 +72,8 @@ pushed into the result (the empty-summary trap found in ai_toolbox's observer mo
 template failures (e.g. a 500 `Conflicting thinking settings: enable_thinking=false with reasoning_effort=high`
 Jinja rejection) are caught and degrade to an unmeasured pass (`{ used: 0, limit: 0 }`): the trigger is
 unevaluable on a blind figure, so compaction is **disabled** until measurement recovers (orange warning
-every 3rd consecutive failure) and `toolBudget()` falls back to its unmeasured default (4000 tokens)
-instead of zeroing — `[CtxZipper][diag] measure() failed` makes the fallback observable. Cancellation
+every 3rd consecutive failure) and `toolBudget()` falls back to its unmeasured default (12000 tokens)
+instead of zeroing — `[CtxZipper][diag] measure() failed` and the `toolBudget: DEGRADED` lines make the fallback observable. Cancellation
 (`AbortError`) propagates instead of degrading; the bare-render fallback for schema refusals runs only
 when the error shape names a refusal. Failure/schema-blind streak counters are per source (engine handle),
 not module-global. `toolBudget()` reuses the measurement `prepareChat` already took of the exact
@@ -107,7 +107,7 @@ string; no blind retry on deterministic overflow).
 
 ## Gates & test canon
 
-`npm run typecheck` · `npm run lint` · `npm run build` · `vitest run` — last verified green 27.12.2026:
+`npm run typecheck` · `npm run lint` · `npm run build` · `vitest run` — last verified green 30.12.2026:
 **49 files / 433 tests** (per-suite counts via `npm test`; incl. the measurement-relay bridge suite, the archiveStore watermark pins and the 16 hashtag-command pins). The cross-plugin channel since 13.12 is `src/measurementRelay.ts`: every round publishes `{v, measuredUsed, limit, stampMs, schemaIncluded?}` to the plugin data area; ai_toolbox reads it when fresh and falls back to its estimation routine otherwise. Live-verified in LMS on the installed build — incl. the overflow-match fix (server-log evidence, single widened-pattern occurrence in production.js proving the dedupe, clean registration, zero post-install errors). ctx-zipper's own gates are the four commands above.
 
 Terms used here are defined in [GLOSSARY.md](GLOSSARY.md).

@@ -26,6 +26,7 @@
   lives inside `runPredictExclusive`'s exclusive fn, so the per-handle mutex always releases
   within the timeout even when the engine ignores the abort; `respond()` still fires only after
   lock acquisition, preserving channel serialization. `respondWithTimeout` exported for tests.
+- **Quarantine spares cancellations and forced passes (30.12):** the arc B quarantine no longer marks a handle on a user cancellation (the next turn is a fresh attempt against a window that did not fail) or on a forced `#compact`/`#compress` pass (the entry gate already bypasses quarantine for explicit user intent); a summarizer TIMEOUT still quarantines as a genuine failure.
 - **Unattributable degraded tool budget (bug report 30.12):** `UNMEASURED_TOOL_BUDGET_TOKENS`
   raised 4000 to 12000 (one oversized result could exhaust the entire reply budget), and both
   early returns now emit a `toolBudget: DEGRADED` diag line so fallback budgets are traceable.
