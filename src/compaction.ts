@@ -18,6 +18,19 @@ import {
 } from "./predictLock";
 
 /**
+ * The shape this plugin consumes from an engine predict result: the model's text, the optional
+ * reasoning-free channel the SDK parses out, and the stop stats the boost-truncation retry checks.
+ * The SDK's `OngoingPrediction | OngoingGeneratorPrediction` union cannot be assigned to a single
+ * `PromiseLike<T>` (their `then` signatures differ), so the boundary types are declared here and
+ * settleOnAbort's generic defaults to this shape — no `any` crosses the prediction boundary.
+ */
+export interface SummarizerReply {
+  content: string;
+  nonReasoningContent?: string;
+  stats?: { stopReason?: string };
+}
+
+/**
  * The compaction core: decides where the live history gets cut, what the model still sees verbatim,
  * and what collapses into a consolidated state document.
  *
@@ -777,58 +790,91 @@ const SUMMARIZER_TIMEOUT_MS = 120_000;
  * signal at call time, and swallows cancel() rejections (engine gone) — the
  * call still settles on the prediction itself.
  *
- * The prediction is typed `any` on purpose: the union
+ * The prediction parameter is typed `unknown` and cast at the boundary: the union
  * `OngoingPrediction | OngoingGeneratorPrediction` cannot be assigned to a
  * single generic `PromiseLike<T>` (their `then` signatures differ), while
  * both classes share `cancel(): Promise<void>` and the awaited result shape.
+ * The generic `T` (default `SummarizerReply`) types what callers consume, so
+ * no `any` ever crosses this boundary and every downstream access stays checked.
  */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-export async function settleOnAbort(
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  prediction: any,
+export async function settleOnAbort<T = SummarizerReply>(
+  prediction: unknown,
   signal: AbortSignal,
-): Promise<any> {
+): Promise<T> {
   let cancelled = false;
   const cancelOnce = () => {
     if (cancelled) return;
     cancelled = true;
     // Duck-typed: the real engine classes always carry cancel(), but test doubles and
     // older fakes may not — a missing cancel() must not become an unhandled TypeError.
-    if (typeof prediction?.cancel === "function") {
-      void Promise.resolve(prediction.cancel()).catch(() => undefined);
+    const cancelable = prediction as { cancel?: () => Promise<void> } | undefined;
+    if (typeof cancelable?.cancel === "function") {
+      void Promise.resolve(cancelable.cancel()).catch(() => undefined);
     }
   };
   if (signal.aborted) cancelOnce();
   else signal.addEventListener("abort", cancelOnce, { once: true });
   try {
-    return await prediction;
+    return await (prediction as PromiseLike<T>);
   } finally {
     signal.removeEventListener("abort", cancelOnce);
   }
 }
 
-async function respondWithTimeout(
+/** Exported for regression tests only (mutex-settle guarantee on summarizer timeout); production
+ *  callers go through runPrompt. */
+export async function respondWithTimeout(
   source: TokenSource,
   chat: Chat,
   opts: { maxTokens?: number },
   parentSignal: AbortSignal,
   timeoutMs: number = SUMMARIZER_TIMEOUT_MS,
-) {
+): Promise<SummarizerReply> {
   const controller = new AbortController();
   const onParentAbort = () => controller.abort();
   if (parentSignal.aborted) controller.abort();
   else parentSignal.addEventListener("abort", onParentAbort, { once: true });
-  const timer = setTimeout(
-    () => controller.abort(new Error(`Summarizer timed out after ${timeoutMs} ms`)),
-    timeoutMs,
-  );
+  // The timer does two jobs: it aborts the controller (cooperative cancellation) AND arms a hard
+  // deadline. Aborting alone is not enough — if the engine ignores the signal and the prediction
+  // promise never settles, `return await prediction` inside settleOnAbort hangs forever, the
+  // runPredictExclusive finally never runs, and the per-handle predict mutex is held for the
+  // lifetime of the process: every later predict on this handle queues behind a dead promise.
+  // The deadline race guarantees this function returns within timeoutMs, so the mutex always
+  // releases. settleOnAbort cancels the abandoned prediction fire-and-forget; a late result is
+  // discarded, and its eventual rejection is pre-handled below so it can never surface as an
+  // unhandled rejection.
+  let expire!: (error: Error) => void;
+  const deadline = new Promise<never>((_resolve, reject) => {
+    expire = reject;
+  });
+  deadline.catch(() => undefined);
+  const timer = setTimeout(() => {
+    const error = new Error(`Summarizer timed out after ${timeoutMs} ms`);
+    controller.abort(error);
+    expire(error);
+  }, timeoutMs);
   try {
-    return await runPredictExclusive(source, async () =>
-      settleOnAbort(
+    // The race lives INSIDE the exclusive function on purpose: runPredictExclusive's
+    // finally { release() } only runs when fn() returns, so racing outside would let
+    // respondWithTimeout reject while the per-handle mutex stays held by the stuck
+    // settleOnAbort await — every later predict would queue behind a dead promise.
+    // Racing inside guarantees fn() completes at the deadline, the mutex releases, and
+    // the abandoned prediction's late rejection is pre-handled below.
+    return await runPredictExclusive(source, () => {
+      // respond() must fire only AFTER the mutex is held: predictLock.ts serializes calls so one
+      // handle never sees two concurrent channels (a timed-out batch still generating while the
+      // next starts). Creating the prediction before acquisition would open the second channel
+      // outside the critical section — the exact overlap the mutex exists to prevent. Inside fn,
+      // an already-expired deadline still settles fast: settleOnAbort cancels fire-and-forget on
+      // the aborted controller and the race rejects on `deadline` at once.
+      const inner = settleOnAbort(
         source.respond(chat, { ...opts, signal: controller.signal }),
         controller.signal,
-      ),
-    );
+      );
+      // Pre-handle the abandoned prediction's late rejection: the race may already be lost.
+      inner.catch(() => undefined);
+      return Promise.race([inner, deadline]);
+    });
   } finally {
     clearTimeout(timer);
     parentSignal.removeEventListener("abort", onParentAbort);
@@ -1121,10 +1167,10 @@ export async function summarize(
         // answer is tiny, so the cap is pure runaway insurance. Prefer the reasoning-stripped text
         // when the SDK parsed reasoning out (same doctrine as runPrompt's Boost A), falling back
         // to the full content when it is empty or missing.
-        let reply;
+        let reply: SummarizerReply;
         try {
           reply = await runPredictExclusive(engine, () =>
-            settleOnAbort(
+            settleOnAbort<SummarizerReply>(
               engine.respond(Chat.from([{ role: "user", content: prompt }]), { signal, maxTokens: BOOST_SELECTION_MAX_TOKENS }),
               signal,
             ),
