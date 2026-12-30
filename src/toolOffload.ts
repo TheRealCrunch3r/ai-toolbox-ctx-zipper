@@ -512,8 +512,18 @@ export function setBm25DocBudgetForTest(docs: number): void {
   maxCachedDocs = docs;
 }
 
-/** Re-insert so Map order stays oldest-first: the head of the cache is the least-recently-used root. */
+/** Re-insert so Map order stays oldest-first: the head of the cache is the least-recently-used root.
+ *  Also enforces the counter invariant (bm25CacheDocs == Σ docs.size over the map) on every
+ *  (re)insertion: a root evicted while this load was in flight had its docs removed from the count
+ *  with it (evictOverBudget), and a plain re-insert would leave the count short — later re-eviction
+ *  would decrement twice, drive the counter negative, and disable eviction for the process lifetime
+ *  (bm25CacheDocs <= maxCachedDocs would then always hold). The delta form also keeps a replaced
+ *  corpus (same root, newer object) from double-counting. */
 function touchCorpus(root: string, corpus: Bm25Corpus): void {
+  const existing = bm25Cache.get(root);
+  if (existing !== corpus) {
+    bm25CacheDocs += corpus.docs.size - (existing?.docs.size ?? 0);
+  }
   bm25Cache.delete(root);
   bm25Cache.set(root, corpus);
 }
