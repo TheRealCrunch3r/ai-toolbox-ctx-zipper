@@ -1006,7 +1006,14 @@ async function prepareChat(
     // overflow, but that is the behaviour they had before this plugin existed.
     // Arc B: quarantine this handle so the next turns do not re-fire a pipeline that just
     // failed against an unchanged window. The user's message still goes through below.
-    markCompactionQuarantine(source, undefined);
+    // Two exclusions: a user cancellation is not a pipeline failure (the next turn is a fresh
+    // attempt against a window that did not fail), and forced passes are never quarantined —
+    // the entry gate already bypasses quarantine for explicit user intent, and marking here
+    // would contradict that documented contract. A summarizer TIMEOUT is still a genuine
+    // failure and quarantines as before (its internal controller is separate from this signal).
+    if (!ctl.abortSignal.aborted && mode !== "force") {
+      markCompactionQuarantine(source, undefined);
+    }
     ctl.debug("Compaction failed:", error);
     console.log("[CtxZipper][diag] Compaction FAILED:", error instanceof Error ? (error.stack || String(error)) : String(error));
     announce?.setStyle({ type: "customLabel", label: "Context", color: "red" });
