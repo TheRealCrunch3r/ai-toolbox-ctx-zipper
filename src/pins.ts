@@ -67,6 +67,10 @@ async function loadPinFile(dir: string): Promise<PinFile> {
   const file: PinFile = {};
   if (parsed !== undefined) {
     for (const [key, value] of Object.entries(parsed)) {
+      // Keys come from the file: a hand-edited/corrupt "__proto__" entry must not run the
+      // inherited setter and replace the record's prototype (poisoning later key lookups).
+      // "constructor" is skipped for the same defensive reason.
+      if (key === "__proto__" || key === "constructor") continue;
       if (isPinRecord(value)) {
         file[key] = { ...value, entries: value.entries.map(entry => ({ ...entry })) };
       }

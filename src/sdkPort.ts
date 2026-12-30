@@ -113,7 +113,19 @@ function canonicalAcyclic(value: unknown, seen: Set<object>): unknown {
     const source = value as Record<string, unknown>;
     const target: Record<string, unknown> = {};
     for (const key of Object.keys(source).sort()) {
-      target[key] = canonicalAcyclic(source[key], seen);
+      const canonical = canonicalAcyclic(source[key], seen);
+      if (key === "__proto__") {
+        // Own-property write: a plain assignment would run the inherited setter and replace the
+        // snapshot's prototype with tool-chosen data, corrupting archived message snapshots.
+        Object.defineProperty(target, key, {
+          value: canonical,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      } else {
+        target[key] = canonical;
+      }
     }
     result = target;
   }
