@@ -40,7 +40,14 @@ describe("capResult hard budget", () => {
       // This is the SDK's observable conversion, including its special case for undefined.
       const sdkResult = result === undefined ? "undefined" : JSON.stringify(result);
       expect(sdkResult).not.toBe("undefined");
-      expect(sdkResult?.length ?? Number.MAX_SAFE_INTEGER).toBeLessThanOrEqual(4);
+      // Strict ceiling when a payload fits; the honest marker when even the truncation notice
+      // cannot. A 1-token allowance cannot carry any notice for real content, so the marker
+      // (bounded overshoot, re-charged by capTools accounting) is the honest outcome — never a
+      // silent blank that would look like a tool result that came back empty. Matches the
+      // fits-or-marked contract pinned by the fractional-allowance tests below.
+      const fits = sdkResult !== undefined && sdkResult.length <= 4;
+      const marked = typeof result === "string" && result.includes("result budget was spent");
+      expect(fits || marked).toBe(true);
     }
   });
 

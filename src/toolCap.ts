@@ -114,9 +114,21 @@ function capDeep(value: unknown, budget: { left: number }, seen = new Set<object
       if (Array.isArray(value)) {
         return value.map(item => capDeep(item, budget, seen));
       }
+      // A tool-chosen "__proto__" key must land as an own property: plain assignment would run the
+      // inherited setter (silently dropping string values, letting object values replace the
+      // envelope's prototype). defineProperty keeps every other key on the normal path.
       const rebuilt: Record<string, unknown> = {};
       for (const [key, item] of Object.entries(value)) {
-        rebuilt[key] = capDeep(item, budget, seen);
+        if (key === "__proto__") {
+          Object.defineProperty(rebuilt, key, {
+            value: capDeep(item, budget, seen),
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
+        } else {
+          rebuilt[key] = capDeep(item, budget, seen);
+        }
       }
       return rebuilt;
     } finally {
@@ -169,6 +181,12 @@ export function capResult(result: unknown, maxTokens: number): unknown {
     if (capped !== null && typeof capped === "object" && !Array.isArray(capped) && allStringsBlanked(capped)) {
       return spentBudgetMarker(droppedTokens);
     }
+    // A tiny allowance can blank an oversized string to "" (capText's no-fit case). An empty result
+    // must never masquerade as a tool that returned nothing: when the source had content but the
+    // capped value came back empty, the marker wins.
+    if (capped === "" && serializedLength(result) > 2) {
+      return spentBudgetMarker(droppedTokens);
+    }
     return capped;
   }
 
@@ -197,6 +215,27 @@ export interface ToolCapOpts {
   maxPerResult: number;
   /** Upper limit for the combined output of all tools inside one reply. */
   budget: number;
+  /** Optional abort signal for the calls themselves. When it fires, the wrapper gives up on a
+   *  hung invocation (refunding its allowance) and rejects — a stalled MCP server can no longer
+   *  hold the whole reply hostage. The underlying call cannot be cancelled from here; only the
+   *  wait for its result is abandoned. */
+  signal?: AbortSignal;
+}
+
+/** Rejects once `signal` fires (or immediately if already fired); resolves never. Raced against
+ *  the tool invocation. Listeners are `once`-bound and die with the per-reply signal. */
+function abandonOnSignal(signal: AbortSignal): Promise<never> {
+  return new Promise<never>((_resolve, reject) => {
+    if (signal.aborted) {
+      reject(signal.reason instanceof Error ? signal.reason : new Error("Tool call abandoned"));
+      return;
+    }
+    signal.addEventListener(
+      "abort",
+      () => reject(signal.reason instanceof Error ? signal.reason : new Error("Tool call abandoned")),
+      { once: true },
+    );
+  });
 }
 
 /**
@@ -243,7 +282,11 @@ export function capTools<T extends { implementation: (...args: never[]) => unkno
       const allowance = Math.min(maxPerResult, Math.max(0, totalBudget - spent));
       spent += allowance;
       try {
-        const result = await invoke(...args);
+        // With a signal wired up, a hung invocation is abandoned at the signal instead of stalling
+        // the reply forever; the catch below refunds the reserved allowance on abandonment.
+        const result = opts.signal
+          ? await Promise.race([invoke(...args), abandonOnSignal(opts.signal)])
+          : await invoke(...args);
         const bounded = capResult(result, allowance);
         spent = Math.max(0, spent - allowance + measureTokens(bounded));
         return bounded;

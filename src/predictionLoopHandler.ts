@@ -287,7 +287,9 @@ export async function handlePredictionLoop(ctl: LoopHandlerControllerPort) {
       ctl,
       source,
       prepared.chat,
-      capTools(offeredTools, { maxPerResult: maxToolResultTokens, budget }),
+      // The host signal is threaded into the wrappers: when the user aborts, a hung tool call is
+      // abandoned (allowance refunded) instead of stalling the reply until the MCP server wakes up.
+      capTools(offeredTools, { maxPerResult: maxToolResultTokens, budget, signal: ctl.abortSignal }),
       replyTag,
       prepared.ctx,
       loopTracker,
@@ -435,7 +437,13 @@ export async function handlePredictionLoop(ctl: LoopHandlerControllerPort) {
 const RESERVE_FLOOR_TOKENS = 8000;
 
 /** Tool budget for sources whose window cannot be measured (non-LLM handles, degraded measurement). */
-const UNMEASURED_TOOL_BUDGET_TOKENS = 4000;
+// Fallback budget for degraded paths (non-LLM source, or measurement unavailable). 4000 equaled
+// the per-result ceiling, so ONE oversized tool result exhausted the whole reply budget and every
+// later call in the reply was replaced with the spent-budget marker (the 30.12 result-drop bug).
+// 12,000 leaves room for three full-size results before the marker kicks in. Trade-off: on a
+// genuinely small window this can overshoot — acceptable because the degraded path only runs when
+// the window is UNKNOWN, and the alternative (4000) made multi-call agentic replies useless.
+const UNMEASURED_TOOL_BUDGET_TOKENS = 12_000;
 
 /**
  * The model-aware part is deliberate and modest: the reserve scales with the model's OWN window (limit)
@@ -454,6 +462,12 @@ async function toolBudget(
   reservePercent = 25,
 ): Promise<number> {
   if (!isLLM(source)) {
+    // DEGRADED path: no measurement exists, so this fallback is the reply's only ceiling. Name it
+    // in the log — an unattributable fallback budget is what made the 30.12 result drops
+    // impossible to trace after the fact.
+    console.log(
+      `[CtxZipper][diag] toolBudget: DEGRADED source=non-LLM budget=${UNMEASURED_TOOL_BUDGET_TOKENS}`,
+    );
     return UNMEASURED_TOOL_BUDGET_TOKENS;
   }
   // The reserve has to cover the model's whole reply, and an agentic reply is many rounds of thinking
@@ -468,6 +482,11 @@ async function toolBudget(
   // would be 0 and capTools would replace EVERY tool result over one transient engine wobble.
   // Unmeasurable means "unknown", so fall back to the same default a non-LLM source gets.
   if (!isMeasurementAvailable(measured)) {
+    // DEGRADED path: measurement failed (engine wobble, legacy {0,0}, corrupt relay). Same reason
+    // as the non-LLM branch above — the fallback must be attributable in the log.
+    console.log(
+      `[CtxZipper][diag] toolBudget: DEGRADED source=measurement-unavailable budget=${UNMEASURED_TOOL_BUDGET_TOKENS}`,
+    );
     return UNMEASURED_TOOL_BUDGET_TOKENS;
   }
   const { used, limit } = measured;
