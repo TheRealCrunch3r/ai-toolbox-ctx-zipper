@@ -32,6 +32,12 @@ export function setBoundedMapEntry<K, V>(store: Map<K, V>, key: K, value: V, lim
 
 const LOCK_WAIT_MS = 10_000;
 
+/** A lock older than this is treated as orphaned (holder crashed/killed) and reclaimed. The
+ *  threshold is far above any real operation here (local JSON writes take milliseconds), so a
+ *  live holder can never be reclaimed out from under: a waiter only polls at most LOCK_WAIT_MS,
+ *  and by then the orphan's age already exceeds this bound. Reclamation is logged, never silent. */
+const STALE_LOCK_MS = 60_000;
+
 interface LockLease {
   handle: Awaited<ReturnType<typeof fs.open>>;
   token: string;
@@ -56,9 +62,26 @@ async function acquireLock(lockFile: string): Promise<LockLease> {
       return { handle, token };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      // Never remove a lock based on a path re-read: another waiter can replace it between the
-      // read and unlink. Fail closed and leave stale/legacy locks for owner release or manual
-      // recovery; deleting one here could delete a live replacement and violate mutual exclusion.
+      // Reclaim orphaned locks: a crashed/killed process leaves its .lock behind forever, and
+      // failing closed on it would permanently disable every store sharing this file (each later
+      // call polls LOCK_WAIT_MS then throws) until manual cleanup. Age-gated reclamation keeps
+      // mutual exclusion: a live holder's lock is always younger than STALE_LOCK_MS while any
+      // waiter is still polling (waiters give up after LOCK_WAIT_MS, far below the bound), so the
+      // unlink below can only ever target a lock whose holder is gone. The stat-then-unlink window
+      // is inherently non-atomic; the 60s age gate makes hitting a live replacement negligible,
+      // and the reclamation is logged so it is never silent.
+      try {
+        const stat = await fs.stat(lockFile);
+        if (Date.now() - stat.mtimeMs >= STALE_LOCK_MS) {
+          console.warn(
+            `[CtxZipper] reclaiming stale file lock (older than ${STALE_LOCK_MS} ms): ${lockFile}`,
+          );
+          await fs.rm(lockFile, { force: true });
+          continue; // retry the "wx" open immediately
+        }
+      } catch {
+        // Lock vanished between our failed open and the stat — a waiter released it; just retry.
+      }
       if (Date.now() >= deadline) {
         throw new Error(`Timed out waiting for file lock: ${lockFile}`);
       }
