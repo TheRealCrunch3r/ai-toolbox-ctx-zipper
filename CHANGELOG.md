@@ -1,4 +1,4 @@
-## [Unreleased]
+## [0.2.3] - 2026-12-30
 
 ### Fixed
 
@@ -22,7 +22,38 @@
   quarantine and forced `#compact`/`#compress` passes bypass it. `settleOnAbort` also
   duck-types `cancel()` so fakes without it no longer raise unhandled TypeErrors.
 
-Gates for all three: `tsc --noEmit` clean, eslint 0 errors, full suite 428/428.
+- **Summarizer timeout held the predict mutex forever (arc E, 30.12):** the deadline race now
+  lives inside `runPredictExclusive`'s exclusive fn, so the per-handle mutex always releases
+  within the timeout even when the engine ignores the abort; `respond()` still fires only after
+  lock acquisition, preserving channel serialization. `respondWithTimeout` exported for tests.
+- **Unattributable degraded tool budget (bug report 30.12):** `UNMEASURED_TOOL_BUDGET_TOKENS`
+  raised 4000 to 12000 (one oversized result could exhaust the entire reply budget), and both
+  early returns now emit a `toolBudget: DEGRADED` diag line so fallback budgets are traceable.
+- **Prototype pollution via tool-chosen keys:** `__proto__`/`constructor` in tool results
+  (`capDeep`), SDK port payloads and pin-file keys are now own-property writes / skipped.
+- **Silent blank tool result under a tiny budget:** replaced with the honest
+  "result budget was spent" marker (fits-or-marked contract, matching the fractional-allowance tests).
+- **Hung tool invocation stalled the reply:** `capTools` accepts an `AbortSignal`; an abandoned
+  call refunds its reserved allowance; wired to the host abort signal at the call site.
+- **Orphaned lock files blocked stores forever:** age-gated (60 s) reclamation in the lock
+  waiter with a logged unlink; `releaseLock`'s token check contains replacement races.
+- **bm25 cache counter drift:** `touchCorpus` enforces the counter == sum(docs.size) invariant
+  on every (re)insertion, self-healing the evicted-mid-flight negative counter that permanently
+  disabled eviction.
+- **Six swallowed persistence errors** (`pins`/`telemetry`/`archive`/`cache`) now log named
+  `[CtxZipper][diag]` warnings instead of `.catch(() => {})`.
+- **compaction.ts lint debt:** the `any` prediction boundary is typed via the new
+  `SummarizerReply` interface + `settleOnAbort<T>` generic - all 22 `no-unsafe-*` warnings gone;
+  eslint now 0 errors / 0 warnings repo-wide.
+
+Gates: arcs B/C/D verified at 428/428 (29.12); this release adds 5 regression tests (`src/tests/fixesRegression.test.ts`) - full suite 433/433 (49 files), `tsc --noEmit` clean, eslint 0 errors / 0 warnings.
+
+### Changed
+- Upgraded `@lmstudio/sdk` 1.5.0 to 2.1.0 (`^2.1.0`; lockfile pins exactly 2.1.0). No source changes were needed: the used SDK surface is unchanged (zero removed top-level exports in the d.ts diff, typecheck clean).
+- Documentation and code comments refreshed from SDK 1.5 to 2.1.0 where re-verified against the installed 2.1.0 `dist/index.d.ts`; unverified claims were made version-neutral or marked pending. The upgrade carried no dedicated bump of its own; it ships here in 0.2.3.
+- Live LM Studio behaviour on SDK 2.1.0 remains unverified; the test suite runs against the `src/sdkPort.ts` fake seam.
+
+
 # Changelog
 
 All notable changes to this project will be documented in this file.
@@ -30,13 +61,6 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-
-## [Unreleased]
-
-### Changed
-- Upgraded `@lmstudio/sdk` 1.5.0 to 2.1.0 (`^2.1.0`; lockfile pins exactly 2.1.0). No source changes were needed: the used SDK surface is unchanged (zero removed top-level exports in the d.ts diff, typecheck clean).
-- Documentation and code comments refreshed from SDK 1.5 to 2.1.0 where re-verified against the installed 2.1.0 `dist/index.d.ts`; unverified claims were made version-neutral or marked pending. No version bump (still v0.2.2).
-- Live LM Studio behaviour on SDK 2.1.0 remains unverified; the test suite runs against the `src/sdkPort.ts` fake seam.
 
 ## [0.2.2] - 2026-12-27
 
