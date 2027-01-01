@@ -5,6 +5,7 @@ Table view of the version history. The detailed, Keep-a-Changelog-format log liv
 | Version | Date | Highlights |
 |---|---|---|
 
+| **v0.2.4** | 2027-01-02 | Audit hardening (02.01): bounded mutex-acquire wait in `respondWithTimeout` (stuck-handle backstop, audit finding A), bounded `countTokens` wait in `cachedCount` (`COUNT_TIMEOUT_MS` = 15 s, finding B), dead in-flight quarantine guard removed (finding C). Suite unchanged: 433 tests / 49 files green. |
 | **v0.2.3** | 2026-12-30 | Audit-fix release (30.12): compaction summarizer-timeout mutex hardening (arc E), degraded tool budget raised to 12000 with DEGRADED diagnostics, `__proto__`/`constructor` guards, honest spent-budget marker, abort-wired `capTools` with allowance refund, orphaned-lock reclamation (60 s age gate), bm25 counter-invariant `touchCorpus`, six persistence warns, compaction.ts `any`-boundary typing (eslint 0/0). Suite 433 tests / 49 files (was 428 / 48). |
 | **v0.2.2** | 2026-12-27 | Scoped measurement relay: required `historyHash` scope (SDK processing-context id, else canonical history fingerprint), locked + awaited publication before tool rounds -- ai_toolbox must match scope/window and reject pre-turn readings; `toolBudget` diagnostic line. Suite 403 tests / 45 files (was 374 / 45). |
 | **v0.2.1** | 2026-12-27 | Version bump only — no functional code changes; suite unchanged at 374 tests / 45 files. |

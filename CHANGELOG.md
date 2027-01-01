@@ -1,3 +1,14 @@
+## [0.2.4] - 2027-01-02
+
+### Fixed
+
+- **Unbounded mutex-acquire wait in `respondWithTimeout` (audit finding A):** the summarizer deadline race only arms once the per-handle predict mutex is HELD. A predecessor prediction that never settled (engine ignoring `cancel()`) would hang the call before the race was ever reached — for the lifetime of the process. A generous acquire-liveness backstop (`timeoutMs * 4 + 60 s`, i.e. 540 s at the 120 s default) now fails the pass loudly; the inner deadline race and the mutex-release invariant are unchanged, and both race losers are pre-handled so a late settlement can never surface as an unhandled rejection. If the backstop fires, the stuck predecessor still holds the mutex — recovery requires an LM Studio restart, as the error message states.
+- **Unbounded `countTokens` wait in `cachedCount` (audit finding B):** a hung engine tokenizer could block chunk boundary computation forever with no abort path. Tokenizer calls are now raced against `COUNT_TIMEOUT_MS` (15 s). On timeout the cache entry is evicted and counted as a failure — a timed-out count is never cached, so the next evaluation retries loudly instead of serving the stuck promise. Shared-promise dedup and FIFO eviction semantics are unchanged.
+
+### Removed
+
+- **Dead in-flight half of the compaction quarantine (audit finding C):** nothing ever registered a pass promise in the `compactionInFlight` map, so the in-flight check could never fire — the comment above it promised protection that did not exist. The map and its check are gone; the predict mutex in `predictLock.ts` already serializes real engine calls. The 60 s failure-cooldown half is unchanged, the report-facing `skipped: "in-flight"` outcome enum is preserved for report compatibility, and the sole call site was updated to the new single-argument `markCompactionQuarantine(source)` signature.
+
 ## [0.2.3] - 2026-12-30
 
 ### Fixed
