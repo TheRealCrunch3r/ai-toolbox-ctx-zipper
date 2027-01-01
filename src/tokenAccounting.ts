@@ -17,6 +17,11 @@ export interface TokenCountPort {
  *  compacted-away messages leave dead keys behind, so the cache must stay bounded rather than grow forever. */
 export const COUNT_CACHE_LIMIT = 5000;
 
+/** Upper bound on one countTokens call (audit finding B, 01.01). The tokenizer is local and fast;
+ *  this only fires on a hung engine, where an unbounded wait would block chunkBoundaries forever
+ *  with no abort path. On timeout the entry is evicted and the error propagates — the retry is loud. */
+export const COUNT_TIMEOUT_MS = 15_000;
+
 const cache = new Map<string, Promise<number>>();
 
 /** P8 observability counters — measurement BEFORE any eviction-policy change. The FIFO cap is a guess;
@@ -77,7 +82,19 @@ export async function cachedCount(source: TokenCountPort, renderedText: string):
   }
   misses += 1;
 
-  const pending = (async () => source.countTokens(renderedText))();
+  const counted = (async () => source.countTokens(renderedText))();
+  // Bounded wait: race the tokenizer call against COUNT_TIMEOUT_MS so a hung engine surfaces as a
+  // loud, evictable failure instead of an unabortable hang. The failure path below evicts the
+  // entry and counts it, so a later evaluation retries instead of serving the stuck promise.
+  let expireCount!: (error: Error) => void;
+  const countDeadline = new Promise<never>((_resolve, reject) => {
+    expireCount = reject;
+  });
+  countDeadline.catch(() => undefined);
+  const countTimer = setTimeout(() => {
+    expireCount(new Error(`countTokens timed out after ${COUNT_TIMEOUT_MS} ms — engine tokenizer appears hung`));
+  }, COUNT_TIMEOUT_MS);
+  const pending = Promise.race([counted, countDeadline]).finally(() => clearTimeout(countTimer));
   pending.catch(() => { failed += 1; cache.delete(key); }); // noisy by design: a failed count retries, it does not stick
   cache.set(key, pending);
   if (cache.size > COUNT_CACHE_LIMIT) {

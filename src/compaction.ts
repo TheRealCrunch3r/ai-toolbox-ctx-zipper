@@ -853,6 +853,21 @@ export async function respondWithTimeout(
     controller.abort(error);
     expire(error);
   }, timeoutMs);
+  // Acquire-liveness backstop (audit finding A, 01.01): the deadline above only arms once the
+  // mutex is HELD. acquirePredict chains behind the previous fn's tail, so a predecessor that
+  // never settles (engine ignoring cancel()) would hang this call BEFORE the race is ever
+  // reached. A legitimate acquire settles within the predecessor's own timeoutMs — even with a
+  // few queued predecessors — so this generous outer bound can only fire when the handle is
+  // stuck: fail this pass loudly instead of hanging for the lifetime of the process.
+  let expireStuck!: (error: Error) => void;
+  const stuck = new Promise<never>((_resolve, reject) => {
+    expireStuck = reject;
+  });
+  stuck.catch(() => undefined);
+  const stuckMs = timeoutMs * 4 + 60_000;
+  const stuckTimer = setTimeout(() => {
+    expireStuck(new Error(`[CtxZipper] predict handle appears stuck — mutex not acquired within ${stuckMs} ms (a predecessor prediction never settled); failing this pass loudly instead of hanging`));
+  }, stuckMs);
   try {
     // The race lives INSIDE the exclusive function on purpose: runPredictExclusive's
     // finally { release() } only runs when fn() returns, so racing outside would let
@@ -860,7 +875,7 @@ export async function respondWithTimeout(
     // settleOnAbort await — every later predict would queue behind a dead promise.
     // Racing inside guarantees fn() completes at the deadline, the mutex releases, and
     // the abandoned prediction's late rejection is pre-handled below.
-    return await runPredictExclusive(source, () => {
+    const exclusive = runPredictExclusive(source, () => {
       // respond() must fire only AFTER the mutex is held: predictLock.ts serializes calls so one
       // handle never sees two concurrent channels (a timed-out batch still generating while the
       // next starts). Creating the prediction before acquisition would open the second channel
@@ -875,8 +890,12 @@ export async function respondWithTimeout(
       inner.catch(() => undefined);
       return Promise.race([inner, deadline]);
     });
+    // Pre-handle: if the stuck backstop wins the race, the exclusive promise may still settle later.
+    exclusive.catch(() => undefined);
+    return await Promise.race([exclusive, stuck]);
   } finally {
     clearTimeout(timer);
+    clearTimeout(stuckTimer);
     parentSignal.removeEventListener("abort", onParentAbort);
   }
 }

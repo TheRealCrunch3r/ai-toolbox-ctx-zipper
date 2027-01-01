@@ -58,22 +58,23 @@ import { capTools } from "./toolCap";
 import { claimAnnouncement, getUpdateStatus, LOCAL_VERSION } from "./updateChecker";
 
 /**
- * Arc B (29.12 audit): in-flight guard for the compaction pipeline. When a pass fails, the
- * window still sits above the trigger, so the NEXT turn re-fires the whole pipeline —
- * minutes of doomed model calls per message, no progress. One pass runs per engine handle at
- * a time; after a FAILURE the handle is quarantined for COOLDOWN_MS so the user's message
+ * Arc B (29.12 audit), amended 02.01 (audit finding C): failure-cooldown guard for the
+ * compaction pipeline. When a pass fails, the window still sits above the trigger, so the
+ * NEXT turn re-fires the whole pipeline — minutes of doomed model calls per message, no
+ * progress. After a FAILURE the handle is quarantined for COOLDOWN_MS so the user's message
  * still goes through (the degraded path above) while the window cools down. Success, skips,
  * and forced (#compact/#compress) passes are never quarantined: the user explicitly asked,
- * and a succeeded pass moves the window under the trigger anyway.
+ * and a succeeded pass moves the window under the trigger anyway. The former in-flight half
+ * (compactionInFlight) was removed 02.01: nothing ever registered a pass promise, and LM
+ * Studio serializes predictions per handle while the predictLock mutex serializes engine
+ * calls, so a second concurrent pipeline on one handle cannot stack behind the first.
  */
 const COMPACTION_FAILURE_COOLDOWN_MS = 60_000;
-const compactionInFlight = new WeakMap<object, Promise<void>>();
 const compactionFailedAt = new WeakMap<object, number>();
 
-/** True while a compaction pass is running for this engine handle, or one failed within the
- *  cooldown window. Only consulted for automatic passes; forced passes bypass it. */
+/** True when a compaction pass failed on this engine handle within the cooldown window.
+ *  Only consulted for automatic passes; forced passes bypass it. */
 export function isCompactionQuarantined(source: object): boolean {
-  if (compactionInFlight.has(source)) return true;
   const failedAt = compactionFailedAt.get(source);
   if (failedAt === undefined) return false;
   if (Date.now() - failedAt >= COMPACTION_FAILURE_COOLDOWN_MS) {
@@ -83,21 +84,15 @@ export function isCompactionQuarantined(source: object): boolean {
   return true;
 }
 
-/** Marks a failure for the cooldown window and records the live pass promise so concurrent
- *  turns for the same handle do not stack a second pipeline behind it. */
-export function markCompactionQuarantine(
-  source: object,
-  pass: Promise<void> | undefined,
-): void {
+/** Marks a failure for the cooldown window on this engine handle. */
+export function markCompactionQuarantine(source: object): void {
   compactionFailedAt.set(source, Date.now());
-  if (pass !== undefined) compactionInFlight.set(source, pass);
 }
 
 /** Clears the quarantine bookkeeping for this handle: called when a pass SUCCEEDS (the
  *  window moved under the trigger) and when a forced pass starts (explicit user intent). */
 export function clearCompactionQuarantine(source: object): void {
   compactionFailedAt.delete(source);
-  compactionInFlight.delete(source);
 }
 
 // Phase 4: these came from deriving the SDK's unexported controller types; the ports in
@@ -710,15 +705,15 @@ async function prepareChat(
     }
   }
 
-  // Arc B in-flight guard: a pass already running (or one that just failed within the
-  // cooldown window) for this engine handle means this turn sends the full history instead
-  // of stacking another doomed pipeline behind it. Forced passes bypass: explicit user intent.
+  // Arc B cooldown guard: a pass that failed within the cooldown window for this engine handle
+  // means this turn sends the full history instead of stacking another doomed pipeline behind
+  // it. Forced passes bypass: explicit user intent.
   if (mode !== "force" && isCompactionQuarantined(source)) {
     ctl.debug(
-      "Compaction skipped: a pass is in flight or failed within the cooldown window for this model.",
+      "Compaction skipped: a pass failed within the cooldown window for this model.",
     );
     diagWarn(
-      "[CtxZipper][diag][WARN] Compaction SKIPPED (in-flight/quarantine guard): pass running or recent failure on this handle.",
+      "[CtxZipper][diag][WARN] Compaction SKIPPED (quarantine guard): recent failure on this handle.",
     );
     return { chat: candidate, ctx: before, outcome: forced({ compacted: false, skipped: "in-flight" }) };
   }
@@ -1012,7 +1007,7 @@ async function prepareChat(
     // would contradict that documented contract. A summarizer TIMEOUT is still a genuine
     // failure and quarantines as before (its internal controller is separate from this signal).
     if (!ctl.abortSignal.aborted && mode !== "force") {
-      markCompactionQuarantine(source, undefined);
+      markCompactionQuarantine(source);
     }
     ctl.debug("Compaction failed:", error);
     console.log("[CtxZipper][diag] Compaction FAILED:", error instanceof Error ? (error.stack || String(error)) : String(error));
